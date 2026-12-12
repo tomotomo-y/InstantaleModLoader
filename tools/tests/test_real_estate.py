@@ -73,18 +73,11 @@ def find_mod(suffix):
 
 MOD = find_mod("_real_estate")
 
-#: LLM へ出ていく文章を捕まえる口はローダが持っている（`llm.wrap_outgoing`）。
-#: 偽の環境には送り口も `ctx.resolve` も無いので、掛けるのはやめて
-#: **渡された書き換えの関数だけ**を控え、こちらから直に呼ぶ。
-PROMPT_HOOK = {}
-
-
-def capture_outgoing(ctx, rewrite, **kwargs):
-    PROMPT_HOOK["rewrite"] = rewrite
-    return None
-
-
-loader_llm.wrap_outgoing = capture_outgoing
+#: 滞在の描写の頼みに足すのはローダの窓口の後の段（`prompts.window(late=True)`。TECH.md §5.18）。
+#: 偽の環境には送り口が無いので、窓口の中身（`llm.send_through`）にゲームの送信を1本ずつ通す。
+#: 前の版は送り口の書き換え（`llm.wrap_outgoing`）に渡された関数を控えて直に呼んでいた。
+STAY_SEND = "scripts.llm.llm_manager:send_request"
+STAY_SEND_EN = "scripts.llm.english.llm_manager:send_request"
 
 failures = []
 
@@ -525,6 +518,7 @@ class InstantaleApp:
         self.windows.append((left, right, left_label_text, situation))
         # 実機ではここで Kivy の描画に触る。Clock の外から来たら落ちる。
         self.windows_from_clock.append(bool(CLOCK.inside))
+        self.hud.visible_twin_inventory_data["TorF"] = True
         return None
 
     def close_shopping_window_process(self):
@@ -654,9 +648,15 @@ def install_fake_hud():
             # 2枚並びの窓の右の見出し（ゲームでは「所持品」で固定）。
             self.right_header = types.SimpleNamespace(text="所持品", children=[])
             self.children = [self.right_header]
+            # 2枚並びの窓の表示の辞書（ゲームは開くと TorF を立て、外側を押すと下ろす）
+            self.visible_twin_inventory_data = {"TorF": False}
 
         def update_button_texts(self, instance, value):
             self.painted.append(list(value))
+
+        def turnoff_window_visibility(self, instance, data):
+            # 外側を押したときの閉じ方。`close_shopping_window_process` は通らない（GAME.md §2.13.1.3）
+            data["TorF"] = False
 
     module.InstanTaleHUD = InstanTaleHUD
     module.InventoryItem = InventoryItem
@@ -742,6 +742,9 @@ class FakeCtx:
     def logger(self, name, **kw):
         return ml.ModContext.logger(self, name, **kw)
 
+    def once(self, write, *args, **kw):
+        return ml.ModContext.once(self, write, *args, **kw)
+
     def state_path(self, *parts):
         path = os.path.join(self.state_dir, *parts)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -761,6 +764,10 @@ class FakeCtx:
 
     def write_text(self, path, text):
         return ml.write_text(path, text, report=self.log_exc)
+
+    def resolve(self, target):
+        """ローダの窓口が送り口を包むときに引く（偽の ctx では何も引かない）。"""
+        return None, None, object()
 
     def wrap(self, target, **kw):
         """**同じ対象に何本でも積む。**
@@ -806,6 +813,8 @@ def install(hooks, targets):
 
 
 HUD_CLS = install_fake_hud()
+# 包む前の素の閉じ方。HUD の型は節をまたいで使い回すので、setup のたびにここへ戻してから包む
+HUD_TURNOFF = HUD_CLS.turnoff_window_visibility
 CLOCK = install_fake_kivy()
 install_fake_characters()
 
@@ -961,6 +970,7 @@ def setup(configure=None, keep_state=False, gold=100000):
     # 窓口の関所（日数・ロード・着いた後）も1つの世代に1枚なので、ctx を作り直すたびに忘れさせる
     # （残すと2回目の ctx に包みが渡らず、日数の後の精算が呼ばれない）。
     gates.reset_all()
+    HUD_CLS.turnoff_window_visibility = HUD_TURNOFF
 
     module = load_mod()
     if configure is not None:
@@ -988,6 +998,8 @@ def setup(configure=None, keep_state=False, gold=100000):
          classes["app"], "change_background_image_from_location_id"),
         ("scripts.hud.new_hud:InventoryItem.change_inventory", classes["item"],
          "change_inventory"),
+        ("scripts.hud.new_hud:InstanTaleHUD.turnoff_window_visibility", HUD_CLS,
+         "turnoff_window_visibility"),
     ))
     app, world, places = build_world(classes["app"], classes["world"])
     app.player.gold = gold
@@ -1079,7 +1091,7 @@ label = app.label_like("借りる")
 check("家賃が値札に出る", "{:,}".format(module.RENT_PRICE) in (label or ""), label)
 check("宿屋を見ていない世界では年齢から見積もる（31歳＝4ヵ月）",
       durations.game_inn_stay(app)["months"] == 4, durations.game_inn_stay(app)["months"])
-stay_len = durations.game_inn_stay(app)["months"] * module.DAYS_PER_MONTH
+stay_len = durations.game_inn_stay(app)["months"] * durations.DAYS_PER_MONTH
 check("値札の日数は宿泊4回ぶん",
       "{}日".format(stay_len * module.RENT_STAYS) in (label or ""), label)
 gold_before = app.player.gold
@@ -1221,7 +1233,7 @@ print("[滞在]")
 gold_before = app.player.gold
 day_before = app.world.days_elapsed
 months_now = durations.game_inn_stay(app)["months"]
-day_after = day_before + months_now * module.DAYS_PER_MONTH
+day_after = day_before + months_now * durations.DAYS_PER_MONTH
 app.press(module.STAY_LABEL)
 CLOCK.settle()
 check("ゲームの宿泊が宿屋と同じ月数で起きた",
@@ -1320,6 +1332,76 @@ check("窓を閉じたら管理人は品を持たない",
 check("預けた品は 330 の控えにだけ残る",
       len((contract_of(module, app) or {}).get("storage") or {}) == 1,
       (contract_of(module, app) or {}).get("storage"))
+# 控えに書き出せない品（属性が JSON にならない）を預けて閉じても、世界から消さない。
+app.go(home)
+app.press(module.STORAGE_LABEL)
+CLOCK.settle()
+odd_holder = app.windows[-1][1]
+odd = app.generate_item_from_dict(sample_item(), "item_23", app.player)
+odd.skill = object()
+classes["item"](odd, InventoryGrid(app.player)).change_inventory(InventoryGrid(odd_holder))
+CLOCK.settle()
+app.close_shopping_window_process()
+CLOCK.settle()
+check("控えに書き出せない品は閉じるときに主人公へ戻る",
+      any(v is odd for v in app.player.inventory.inventory.values())
+      and getattr(odd, "obtainer", None) is app.player,
+      list(app.player.inventory.inventory))
+check("  → 控えには載せない（前からの1点のまま）",
+      len((contract_of(module, app) or {}).get("storage") or {}) == 1,
+      (contract_of(module, app) or {}).get("storage"))
+check("  → 管理人は品を持たない", not odd_holder.inventory.inventory,
+      list(odd_holder.inventory.inventory))
+# 外側を押して閉じる経路は `close_shopping_window_process` を通らない（GAME.md §2.13.1.3）。
+# そこでも閉じたときの後始末が走る（実機では一度も `storage: closed` が出ていなかった）。
+app.go(home)
+app.press(module.STORAGE_LABEL)
+CLOCK.settle()
+side_holder = app.windows[-1][1]
+loose = app.generate_item_from_dict(sample_item(), "item_29", app.player)
+loose.skill = object()
+classes["item"](loose, InventoryGrid(app.player)).change_inventory(InventoryGrid(side_holder))
+CLOCK.settle()
+app.hud.turnoff_window_visibility(app.hud, app.hud.visible_twin_inventory_data)
+CLOCK.settle()
+check("外側を押して閉じても、控えに書き出せない品は主人公へ戻る",
+      any(v is loose for v in app.player.inventory.inventory.values())
+      and getattr(loose, "obtainer", None) is app.player,
+      list(app.player.inventory.inventory))
+check("  → 管理人は品を持たない", not side_holder.inventory.inventory,
+      list(side_holder.inventory.inventory))
+check("  → 控えは前からの1点のまま",
+      len((contract_of(module, app) or {}).get("storage") or {}) == 1,
+      (contract_of(module, app) or {}).get("storage"))
+# 作り直せない控えが1件あっても窓は開き、その控えは閉じた後も残る。
+_live_store = getattr(sys, module.STATE_STORE_ATTR)["worlds"]
+_live = _live_store.load(module.playthrough_key(app))
+_live["contracts"][0]["storage"]["broken_1"] = dict(sample_item(), name="組めない品", broken=True)
+real_generate = app.generate_item_from_dict
+
+def generate_or_fail(item_dict, item_id, obtainer):
+    if item_dict.get("broken"):
+        raise ValueError("cannot rebuild")
+    return real_generate(item_dict, item_id, obtainer)
+
+app.generate_item_from_dict = generate_or_fail
+windows_before = len(app.windows)
+app.go(home)
+app.press(module.STORAGE_LABEL)
+CLOCK.settle()
+app.generate_item_from_dict = real_generate
+check("作り直せない控えが1件あっても窓は開く", len(app.windows) == windows_before + 1,
+      app.windows[windows_before:])
+check("  → 作り直せる品は窓に出る", len(app.windows[-1][1].inventory.inventory) == 1,
+      list(app.windows[-1][1].inventory.inventory))
+app.close_shopping_window_process()
+CLOCK.settle()
+kept = (contract_of(module, app) or {}).get("storage") or {}
+check("  → 作り直せない控えは閉じた後も控えに残る",
+      len(kept) == 2 and any((v or {}).get("name") == "組めない品" for v in kept.values()), kept)
+_live = _live_store.load(module.playthrough_key(app))
+_live["contracts"][0]["storage"].pop(next(
+    k for k, v in _live["contracts"][0]["storage"].items() if (v or {}).get("name") == "組めない品"))
 
 print("[家賃]")
 term = contract_of(module, app).get("term")
@@ -1410,6 +1492,21 @@ app.facility_screen()
 app.press(module.OFFICE_LABEL)
 CLOCK.settle()
 check("窓口に「預かり品を引き取る」が出る", app.has("預かり品を引き取る"), app.labels())
+# 料金を引けなかったら、品だけ戻さない（預かりはそのまま）。
+held_before = set(app.player.inventory.inventory)
+module.ui.add_gold = lambda *args, **kwargs: None
+try:
+    app.press(app.label_like("預かり品を引き取る"))
+    CLOCK.settle()
+finally:
+    module.ui.add_gold = real_add_gold
+check("料金を引けなければ品は戻さない", set(app.player.inventory.inventory) == held_before,
+      list(app.player.inventory.inventory))
+check("  → 預かりはそのまま", len((read_state() or {}).get("seized") or {}) == 1,
+      (read_state() or {}).get("seized"))
+app.facility_screen()
+app.press(module.OFFICE_LABEL)
+CLOCK.settle()
 app.press(app.label_like("預かり品を引き取る"))
 CLOCK.settle()
 check("引き取り料が引かれた", app.player.gold == 10000 - module.RECLAIM_FEE,
@@ -1693,7 +1790,7 @@ print("[宿泊の長さはローダの窓口が決める]")
 # （`3ヵ月` に戻した後も1ヵ月で滞在していた。実機。VERIFICATION.md §3.62 #11）。
 module, ctx, app, places, classes = setup()
 window_months = durations.game_inn_stay(app)["months"]
-guess = window_months * module.DAYS_PER_MONTH * module.RENT_STAYS
+guess = window_months * durations.DAYS_PER_MONTH * module.RENT_STAYS
 app.press(module.OFFICE_LABEL)
 CLOCK.settle()
 check("値札は窓口の長さの4回ぶん",
@@ -1760,8 +1857,6 @@ app.go(places["inn"])
 room_menu(1)                                 # `1ヵ月` の頃の観測を控えに残す
 app.process_choice(classes["stay"](app, 1, "private_room"), "個室(100G)")
 CLOCK.settle()
-check("月単位のうちは30日で数える",
-      (read_state() or {}).get("stay_days") == 30, read_state())
 PLAN["length"] = "1週間"
 durations.declare(durations.INN_STAY, fake_length, owner="fake_315")
 try:
@@ -1781,6 +1876,13 @@ try:
 finally:
     durations.forget("fake_315")
     PLAN["length"] = "デフォルト"
+
+print("[誰も読まなくなった控えの項目は書くときに落とす]")
+retired = module.ordered_bucket({"contracts": [], "stay_days": 30, "stay_days_for": 1,
+                                 "stay_months": 3})
+check("stay_days / stay_days_for は落とし、ほかは残す",
+      "stay_days" not in retired and "stay_days_for" not in retired
+      and retired.get("stay_months") == 3 and retired.get("contracts") == [], retired)
 
 print("[自分の家の滞在で月数を学び直さない]")
 # ゲームは滞在の最中の画面に `まだ宿泊する`（`VacationStartManager`）を並べる。
@@ -1804,25 +1906,6 @@ check("家の中の「まだ宿泊する」からは覚えない",
       (read_state() or {}).get("stay_months") == 1, read_state())
 app.process_choice(classes["rest"](app, 1, module.STAY_QUALITY), "休養をとる")
 CLOCK.settle()
-
-print("[MOD が建てた宿では数えない]")
-# `331_facility_investment` の「無料で泊まる」のような、MOD の建物の中の宿泊。
-module, ctx, app, places, classes = setup()
-app.go(places["inn"])
-room_menu(2)
-app.process_choice(classes["stay"](app, 2, "private_room"), "個室(100G)")
-CLOCK.settle()
-before_days = (read_state() or {}).get("stay_days")
-app.go(places["office"])                     # 宿泊の活動の画面を畳む
-rent(app, module)
-mod_inn = home_of(app, module, places)
-app.go(mod_inn)                              # MOD が建てた建物の中
-app.short_stay_days = 90
-app.process_choice(classes["stay"](app, 3, "private_room"), "無料で泊まる")
-CLOCK.settle()
-check("MOD の建物の中の宿泊は数えない",
-      (read_state() or {}).get("stay_days") == before_days, read_state())
-app.short_stay_days = None
 
 print("[ゲームの採番で建てていた頃の控え]")
 # 版19 までの控え。建物の id がゲームの台帳から採った整数で、もう建て直せない。
@@ -2428,7 +2511,7 @@ print("[滞在の家賃は滞在の後で]")
 module, ctx, app, places, classes = setup()
 rent(app, module)
 term = contract_of(module, app)["term"]
-stay_len = durations.game_inn_stay(app)["months"] * module.DAYS_PER_MONTH
+stay_len = durations.game_inn_stay(app)["months"] * durations.DAYS_PER_MONTH
 app.elapse_days(term - stay_len)               # あと1回の滞在で期限が来る
 CLOCK.settle()
 due_before = contract_of(module, app)["due"]
@@ -2491,7 +2574,7 @@ def inn_stay_with_rent_due(short=False):
     rent(app, module)
     term = contract_of(module, app)["term"]
     months = durations.game_inn_stay(app)["months"]
-    app.elapse_days(term - months * module.DAYS_PER_MONTH)
+    app.elapse_days(term - months * durations.DAYS_PER_MONTH)
     CLOCK.settle()
     due_before = contract_of(module, app)["due"]
     app.go(places["inn"])
@@ -2524,21 +2607,21 @@ print("[滞在の描写に場所を添える]")
 # ゲームは描写を頼むとき、エリアの一覧は渡すのに**どこに泊まったかを渡さない**
 # （実測。GAME.md §2.17）。街に自分の家があると、
 # 宿屋に泊まったのに自宅で過ごした話になる（実機）。
-PROMPT_HOOK.clear()
 module, ctx, app, places, classes = setup()
-rewrite = PROMPT_HOOK.get("rewrite")
-check("ローダの書き換えの口に載せている", callable(rewrite), PROMPT_HOOK)
+check("ローダの窓口の後の段に載せている（頼みの名前は絞らない）",
+      module.OWNER + ":stay@prompts:late:*" in loader_llm.request_owners(), loader_llm.request_owners())
 
 STAY_PROMPT = ("今プレイヤーキャラの{}はこのエリアで数ヵ月の宿泊をし、疲労を回復した。"
                "【エリアの構造】\n{{'name': '始まりの泥濘'}}").format(PLAYER_NAME)
 
 
-def asked(text=STAY_PROMPT):
+def asked(text=STAY_PROMPT, target=STAY_SEND, manager="vacation_rest_overview_generator"):
     """ゲームが送る文章を1本通す。書き換えなければ None。"""
-    if not callable(rewrite):
-        return None
-    result = rewrite([text], "chat")
-    return result[0] if result else None
+    sent = []
+    loader_llm.send_through(target, False, lambda manager_name, message, structure=None: sent.append(message),
+                            (manager, [{"role": "user", "content": text}], None), {})
+    out = sent[0][0]["content"] if sent else text
+    return None if out == text else out
 
 
 app.go(places["inn"])
@@ -2580,6 +2663,40 @@ check("エリアの一覧が無い文章には触らない",
       asked("今プレイヤーキャラはこのエリアで数ヵ月の宿泊をした。") is None)
 check("滞在の頼み文でなければ触らない",
       asked("依頼の相手を選ぶ。【エリアの構造】\n{'name': '始まりの泥濘'}") is None)
+# 前の版（送り口で目印の前に1文を差し込む）と同じ字
+check("日本語: 足した1文は前の版と同じ字",
+      inn_line == STAY_PROMPT.replace(
+          "【エリアの構造】", "※今回の宿泊先はこのエリアの「泥濘の休み処」である。{}の家「{}」ではない。\n【エリアの構造】".format(
+              PLAYER_NAME, module.OWNED_NAME), 1)
+      and home_line == STAY_PROMPT.replace(
+          "【エリアの構造】", "※今回の滞在先は{}自身の家「{}」である。宿屋ではない。\n【エリアの構造】".format(
+              PLAYER_NAME, module.OWNED_NAME), 1), (inn_line, home_line))
+
+# 英語の滞在の頼み（英語表示の実機の記録を縮めた文）。目印の英語の形（【Area structure】）は窓口が地図から引き直す
+EN_STAY_PROMPT = ("The player character {} has now spent several months staying in this area and has recovered "
+                  "from their fatigue. Describe the overall feel of this lifestyle with a vivid depiction in about "
+                  "40 words.【Area structure】\n{{'name': '始まりの泥濘'}}").format(PLAYER_NAME)
+EN_HOUSE = module.t.lookup(module.DEFAULT_OWNED_NAME_TEXT, "en")
+en_home_line = asked(EN_STAY_PROMPT, target=STAY_SEND_EN)
+check("英語: 自分の家での滞在は英語の1文（物件の名前も英語の呼び名）", en_home_line == EN_STAY_PROMPT.replace(
+    "【Area structure】", "※ This time, the stay is at {}'s own house \"{}\". It is not an inn.\n【Area structure】".format(
+        PLAYER_NAME, EN_HOUSE), 1), en_home_line)
+app.go(places["inn"])
+en_inn_line = asked(EN_STAY_PROMPT, target=STAY_SEND_EN)
+check("英語: 宿屋での宿泊は宿屋の名前と、自分の家ではないことを英語で", en_inn_line == EN_STAY_PROMPT.replace(
+    "【Area structure】", "※ This time, the lodging is \"泥濘の休み処\" in this area. It is not {}'s house \"{}\".\n"
+    "【Area structure】".format(PLAYER_NAME, EN_HOUSE), 1), en_inn_line)
+check("英語: 二度は足さない", asked(en_inn_line, target=STAY_SEND_EN) is None)
+check("英語: 休暇の頼み（vacation）と交流の場面の頼みにも足す",
+      asked("The player character has now spent several months on vacation in this area.【Area structure】\n{}",
+            target=STAY_SEND_EN, manager="life_overview_generator") is not None
+      and asked("【Overall instructions】\nThe player character has spent several months staying in this area.\n\n"
+                "【Area structure】\n{}", target=STAY_SEND_EN, manager="vacation_scene_generator") is not None)
+check("英語: 滞在の頼み文でなければ触らない（店の品揃えの頼みも【Area structure】を持つ）",
+      asked("Right now, the player has executed the trade command.【Area structure】\n{}", target=STAY_SEND_EN,
+            manager="shop_item_generator_ordinary") is None)
+check("英語: 日本語の目印の文には英語の頼みとして当てない（日本語の頼みは日本語の送り口）",
+      asked(STAY_PROMPT, target=STAY_SEND_EN) is None)
 
 print("[活動の後の選択肢]")
 # 自分の家で活動を1つ終えると、手が空いてから滞在を締める。
@@ -2669,6 +2786,132 @@ check("宿屋の活動の後は覆わない",
       app.is_button_enabled is True
       and read_log().count("stay menu: covered") == covered_before
       and app.has("まだ宿泊する") and app.has("休養をとる"), app.labels())
+
+print("[英語] 画面の文は lang/en.json で引き、控えの名前は原文のまま、建物と管理人には建てた時の言語の呼び名（TECH.md §5.17）")
+from instantale_modloader import i18n  # noqa: E402
+
+with i18n.override("en"):
+    module, ctx, app, places, classes = setup()
+    check("役場の選択肢は英語", app.has("Rent or buy a house"), app.labels())
+    app.press("Rent or buy a house")
+    CLOCK.settle()
+    check("窓口を開いた一文も英語", any(str(text).startswith("Houses you can rent or buy in ") for text in app.texts),
+          app.texts[-3:])
+    label = app.label_like("Rent (")
+    check("借りるボタンは英語で、額と日数が入る",
+          label is not None and "{:,}G, ".format(module.RENT_PRICE) in label and label.endswith(" days)"),
+          app.labels())
+    check("建売のボタンも英語", app.has("Buy a house ("), app.labels())
+    check("やめるはゲームの表で引く（表の無い偽の環境では原文）", app.has(module.CANCEL_LABEL), app.labels())
+    app.press(label)
+    CLOCK.settle()
+    record = contract_of(module, app) or {}
+    check("控えの物件の名前は原文のまま", record.get("name") == module.RENT_NAME, record)
+    check("控えの立場は原文のまま", (record.get("keeper") or {}).get("role") == "大家", record.get("keeper"))
+    check("契約の一文は英語（既定の呼び名は訳す）",
+          any("You settled into Rented House in " in str(text) for text in app.texts), app.texts[-3:])
+    check("管理人の一文の立場も英語", any("holds the keys as the landlord." in str(text) for text in app.texts),
+          app.texts[-3:])
+    _fields = (record.get("keeper") or {}).get("fields") or {}
+    check("英語の世界の表の管理人は英語の表の人・職・素性・関係",
+          _fields.get("name") in [row[0] for row in module.landlord.KEEPER_POOL_EN]
+          and _fields.get("job") == "landlord"
+          and str(_fields.get("profile", "")).startswith("The landlord who rents ")
+          and _fields.get("relationship", {}).get("player", {}).get("relationship") == ["tenant"]
+          and _fields.get("relationship", {}).get("player", {}).get("affinity_text") == "Feels some affection",
+          _fields)
+    check("英語の世界の表の管理人の素性に入る呼び名も英語",
+          "Rented House" in str(_fields.get("profile", "")) and "借りている家" not in str(_fields.get("profile", "")),
+          _fields.get("profile"))
+    _built = modfacility.fields_of(record.get("facility") or "") or {}
+    check("英語の世界で建てた建物の名前は英語の呼び名（街のボタンに出る）",
+          _built.get("name") == "Rented House", _built)
+    check("英語の世界の建物の説明は英語", module._description_of("rent", "en") == module.DESCRIPTIONS["en"][0])
+    app.press("Rent or buy a house")
+    CLOCK.settle()
+    check("契約中の窓口も英語", app.has("Check the contract") and app.has("End the contract"), app.labels())
+    app.press("Check the contract")
+    CLOCK.settle()
+    check("契約の確認も英語", any(str(text).startswith("The lease on Rented House has ") for text in app.texts),
+          app.texts[-3:])
+    _card = ((holdings_window.collect(app).get(holdings_window.HOUSES) or {}).get("cards") or [{}])[0]
+    check("「家と施設」の札も英語",
+          _card.get("name") == "Rented House" and _card.get("badge") == ("Rented", "warn")
+          and _card.get("caption") == "Contract" and (_card.get("meter") or {}).get("left") == "Lease start"
+          and ("Storage", "Empty") in _card.get("rows", []), _card)
+    check("掃除の前方一致に英語の訳も入る",
+          "Rent (" in module.our_labels() and "Leave the house" in module.our_labels(), module.our_labels())
+check("日本語では原文のまま",
+      module.shown_house(module.RENT_NAME) == "借りている家"
+      and module.house_in(module.RENT_NAME, "ja") == "借りている家"
+      and module.house_in("手で付けた名前", "en") == "手で付けた名前"
+      and module.our_labels()[:len(module.OUR_LABEL_PREFIXES)] == module.OUR_LABEL_PREFIXES,
+      module.our_labels())
+_seen_locales = []
+_saved_shown_house = module.shown_house
+module.shown_house = lambda name: (_seen_locales.append(i18n.locale()), _saved_shown_house(name))[1]
+try:
+    check("日本語の画面のまま、英語の物件の名前を引ける（画面の言語は替えない）",
+          module.house_in(module.RENT_NAME, "en") == "Rented House"
+          and module.house_in(module.DEFAULT_OWNED_NAME_TEXT, "en") == "My House"
+          and i18n.locale() == "ja" and "en" not in _seen_locales,
+          (module.house_in(module.RENT_NAME, "en"), _seen_locales))
+finally:
+    module.shown_house = _saved_shown_house
+
+print("[英語] 生成 AI の管理人")
+_landlord = module.landlord
+check("日本語の表の管理人の素データは前と同じ形",
+      _landlord.keeper_fields("rent", "灰の街", "借りている家", "s", player="リン")["profile"]
+      == _landlord.RENT_PROFILE.format(area="灰の街", house="借りている家", player="リン",
+                                       note=_landlord.keeper_choice("s")[3])
+      and _landlord.keeper_fields("owned", None, None, "s")["job"] == "管理人"
+      and _landlord.keeper_relationship("rent")["player"]["affinity_text"] == "多少の好意がある")
+# 表に無い言語（ru・zh-Hant）は英語の素データ（前の版は日本語の素データ）
+check("表に無い言語の管理人の素データは英語の表", all(
+    _landlord.keeper_fields(kind, None, None, "s", lang=lang) == _landlord.keeper_fields(kind, None, None, "s", lang="en")
+    and _landlord.keeper_relationship(kind, lang) == _landlord.keeper_relationship(kind, "en")
+    and _landlord.standing_line(kind, lang=lang) == _landlord.standing_line(kind, lang="en")
+    for lang in ("ru", "zh-Hant") for kind in ("rent", "owned"))
+      and _landlord.keeper_fields("owned", None, None, "s", lang="zh-Hant")["job"] == "caretaker"
+      and _landlord.keeper_choice("s", lang="ru")[0] == _landlord.keeper_choice("s", lang="en")[0]
+      and _landlord.form_of(_landlord.ANSWER_LIMITS, "zh-Hant")["profile"] == 1500
+      and module._description_of("rent", "zh-Hant") == module.DESCRIPTIONS["en"][0])
+check("言語を省いた・日本語の素データは前と同じ（表の日本語の行）",
+      _landlord.form_of(_landlord.ANSWER_LIMITS)["profile"] == 600
+      and _landlord.form_of(_landlord.KEEPER_POOLS, "ja") is _landlord.KEEPER_POOL
+      and _landlord.job_of("rent") == "大家" and _landlord.player_role_of("owned", None) == "雇い主"
+      and module._description_of("owned") == module.OWNED_DESCRIPTION)
+_en_answer = {"name": "Selma", "category": "old woman", "speech_style": "Short and blunt.",
+              "personality": "Has lived on this street for years.",
+              "profile": "Keeps the keys while the resident is away."}
+with i18n.override("en"):
+    FakeLLM.load([dict(_en_answer)])
+    try:
+        module, ctx, app, places, classes = setup()
+        app.press("Rent or buy a house")
+        CLOCK.settle()
+        app.press(app.label_like("Rent ("))
+        CLOCK.settle()
+        _keeper = (contract_of(module, app) or {}).get("keeper") or {}
+        _fields = _keeper.get("fields") or {}
+        check("英語の世界の生成 AI のプロンプトに出力の言語の指示を足す",
+              len(FakeLLM.calls) == 1
+              and FakeLLM.calls[0]["text"].count(loader_llm.LANGUAGE_RULE.format(language="英語")) == 1,
+              FakeLLM.calls and FakeLLM.calls[0]["text"][-300:])
+        check("英語の答えに英語の立場の一文を添え、職と関係も英語",
+              _keeper.get("name") == "Selma" and _keeper.get("source") == "llm"
+              and _fields.get("profile") == ("Keeps the keys while the resident is away. "
+                                             "The one renting this house is {}, and you are their landlord."
+                                             .format(PLAYER_NAME))
+              and _fields.get("job") == "landlord"
+              and _fields.get("relationship", {}).get("player", {}).get("relationship") == ["tenant"], _fields)
+    finally:
+        FakeLLM.unload()
+check("英語の答えが立場に触れていれば立場の一文を足さない",
+      _landlord.keeper_fields_from(dict(_en_answer, profile="Looks after This House for the tenant."),
+                                   "rent", None, None, "s", lang="en")["profile"]
+      == "Looks after This House for the tenant.")
 
 print("[例外]")
 check("ctx.log_exc に例外が出ていない", not ctx.errors, ctx.errors)

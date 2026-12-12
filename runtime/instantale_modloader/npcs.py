@@ -54,6 +54,7 @@ README の「MOD を消せば完全に元通り」からは外れる性質なの
 """
 
 import copy
+import math
 import sys
 
 from . import frames, ids, ui
@@ -259,6 +260,189 @@ def save_npcs(app):
             if isinstance(data, dict):
                 merged.setdefault(str(npc_id), data)
     return merged
+
+
+# --------------------------------------------------------------------------
+# プレイヤーへの好感度（GAME.md §2.25）
+# --------------------------------------------------------------------------
+# 置き場所は `relationship["player"]["affinity"]`。実行時の Character では属性、
+# セーブの素データでは辞書の項目だが、中の形は同じ。
+
+def player_row(holder):
+    """人物の `relationship["player"]` の欄（好感度・感情の文・関係の印の辞書）。無ければ None。
+
+    実行時の Character（属性 `relationship`）でも、セーブの素データの辞書（項目 `relationship`）でも読む。
+    返すのは欄そのもので写しではないので、書き換えると人物の欄が変わる。
+    欄が無いときに作りはしない（作ると `affinity_text` などが欠けた欄になる。`set_affinity` の註）。
+    """
+    relationship = (holder.get("relationship") if isinstance(holder, dict)
+                    else getattr(holder, "relationship", None))
+    row = relationship.get("player") if isinstance(relationship, dict) else None
+    return row if isinstance(row, dict) else None
+
+
+#: 公開名 `player_row` の前の名前。中で使っている所と、名前で引いていた MOD のために残す。
+_player_row = player_row
+
+
+def affinity_value(holder):
+    """人物の好感度。実行時の Character でもセーブの辞書でも読む。読めなければ None。
+
+    ゲームと MOD が書くのは整数だけだが、float が入っていても None にはしない。
+    None を返すと、読めないものとして0から数え直して書き戻す MOD があり、値を失う。
+    float は小数点以下を切り捨てた int で返す（0 の方向。書き換えはしない）。
+    """
+    row = _player_row(holder)
+    value = row.get("affinity") if row is not None else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return None
+
+
+def affinity_of(app, npc_id):
+    """その NPC の好感度。実行時の人物を先に、読めなければセーブの素データ。
+
+    ロード直後の実行時の名簿（`world.characters`）はほとんど空なので（`npc_stores` の註）、
+    名簿に居ない相手は素データから読む。
+    """
+    value = affinity_value(ui.character_of(app, npc_id))
+    if value is None:
+        value = affinity_value(save_npcs(app).get(str(npc_id)))
+    return value
+
+
+def set_affinity(app, npc_id, value, character=None):
+    """好感度を書く。実行時の人物（`character` を渡せばそれも）と、素データの心当たり全部。
+
+    `player` の欄が無い所には書かない（好感度だけの欄を作ると `affinity_text` などが欠ける）。
+    ただし実行時の人物に欄が無く素データに欄があるときは、素データの欄を丸ごと写してから書く。
+    保存のときゲームは実行時の値を写すので、素データにだけ書くと保存で消える。
+    名簿に居ない相手は素データにしか居ないので両方に書く。
+    世界の骨格（`world_dict`）には書かない。骨格は世界のファイルに保存され、同じ世界で始めた別の主人公にも
+    効く（GAME.md §2.9.1）。好感度はその周回の主人公への感情なので、セーブの素データまでにとどめる。
+    書いた所の数を返す。
+    """
+    raw_rows = []
+    for where, holder in npc_stores(app):
+        if "characters" in where.rsplit(".", 1)[-1]:
+            continue                    # 実行時の名簿。素データではない
+        if "world_dict" in where:
+            continue                    # 世界の骨格
+        raw_rows.append(_player_row(holder.get(str(npc_id)) if isinstance(holder, dict) else None))
+    template = next((row for row in raw_rows if row is not None), None)
+    live = [character, ui.character_of(app, npc_id)]
+    for holder in live:
+        relationship = getattr(holder, "relationship", None) if holder is not None else None
+        if template is not None and isinstance(relationship, dict) and _player_row(holder) is None:
+            relationship["player"] = dict(template)
+    rows = [_player_row(holder) for holder in live] + raw_rows
+    written = 0
+    seen = set()
+    for row in rows:
+        if row is None or id(row) in seen:
+            continue
+        seen.add(id(row))
+        row["affinity"] = value
+        written += 1
+    return written
+
+
+# --------------------------------------------------------------------------
+# 死の印と人生の記録（`326_` / `336_` / `339_` / `327_` / `341_` に写されていた読み方）
+# --------------------------------------------------------------------------
+def is_dead(character) -> bool:
+    """人物が死んでいるか。読めなければ False（死んでいないと読む）。
+
+    死の印の置き場は人物の種類で違う。ゲームの人物は `config['is_dead']`（GAME.md §2.22）、
+    modnpc の取っ手（`modnpc.Npc`）は属性 `is_dead`（中身は同じ `config['is_dead']`）。
+    写しのうち両方を見ていたのは `336_` の救出だけで、ほかは `config` だけを見て取っ手の死を見落とした。
+    ここは両方を見る。セーブの素データの辞書（`save_npcs` の値）は項目 `config` を読む。
+
+    `339_` の写しは人物が引けないときも「生きていない」としていたが、ここは人物を受ける関数なので
+    None は False にする（引けないことを死とみなすかは呼び側が決める）。
+    属性の読み取りが投げたとき（`frames.attr` の番人の文字列）も印とはみなさない。
+    """
+    if character is None:
+        return False
+    if isinstance(character, dict):
+        config = character.get("config")
+    else:
+        mark = frames.attr(character, "is_dead", None)
+        if mark and not isinstance(mark, str) and not callable(mark):
+            return True
+        config = frames.attr(character, "config", None)
+    return isinstance(config, dict) and bool(config.get("is_dead"))
+
+
+#: 人生の記録を組むゲームの関数の在り処（`get_life_log_text(app, character)`）。
+LIFE_LOG_MODULE = "scripts.llm.context_manager"
+
+
+def _life_log_raw(app, character):
+    """ゲームの `get_life_log_text` の戻り値そのもの。引けない・投げたら None。
+
+    投げても記録しない（写しの3本とも黙って空に倒していた。頼みの組み立ての途中で毎回呼ばれる）。
+    """
+    build = getattr(sys.modules.get(LIFE_LOG_MODULE), "get_life_log_text", None)
+    if not callable(build):
+        return None
+    try:
+        return build(app, character)
+    except Exception:
+        return None
+
+
+def life_log(app, character) -> dict:
+    """人物の人生の記録を、ゲーム自身の作り方（`context_manager.get_life_log_text`）で組んだ辞書。
+
+    ゲームの戻り値は名前に反して `{"460日前-416日前": 文, …}` の辞書（GAME.md §2.25、VERIFICATION.md §3.54）。
+    辞書でなければ・引けなければ・投げたら `{}`（`327_` の `life_log_dict` と同じ答え）。
+    """
+    value = _life_log_raw(app, character)
+    return value if isinstance(value, dict) else {}
+
+
+def add_life_record(app, character, text, *, mark="", start=None, end=None) -> bool:
+    """人物の人生の記録（`character.life_log`）に1行足す。足したら True（1.24.0）。
+
+    | 引数 | |
+    |---|---|
+    | `text` | 記録の文。世界の言語（`i18n.context().world`）で書く。ゲームはこの記録を訳さずに LLM へ渡す |
+    | `mark` | 頭の印（`〈労働の記録〉` など）。`text` と同じく世界の言語の形を渡す（ゲームの訳の表は印だけの行を持たないので、ここでは訳さない） |
+    | `start` / `end` | 記録の日の範囲（ゲームの日）。省けば今日（`ui.game_day`） |
+
+    形はゲームが書く記録と同じ `{"day_start", "day_end", "summarized_count": 0, "content": 印 + 文 + 改行}`。
+    人物が記録を持たない・今日が読めないときは足さない。349・350・351 が同じ形を写していた。
+    """
+    logs = getattr(character, "life_log", None)
+    if not isinstance(logs, list) or not isinstance(text, str) or not text:
+        return False
+    day = ui.game_day(app) if start is None or end is None else None
+    start = day if start is None else start
+    end = day if end is None else end
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (start, end)):
+        return False
+    logs.append({"day_start": start, "day_end": end, "summarized_count": 0,
+                 "content": (mark or "") + text + "\n"})
+    return True
+
+
+def life_log_text(app, character, limit=None) -> str:
+    """人物の人生の記録を、頼みに載せる文にする。読めなければ空文字。
+
+    `336_` / `341_` の `life_log_text` と同じ答え。ゲームの戻り値を `str()` にする
+    （辞書なら Python の辞書の表記のまま）。空の値は空文字。
+    `limit` 字を超えたら `limit` 字で切って「…」を付ける（None は切らない）。
+    """
+    value = _life_log_raw(app, character)
+    if not value:
+        return ""
+    text = str(value)
+    return text if limit is None or len(text) <= limit else text[:limit] + "…"
 
 
 def index_stores(app):
@@ -516,3 +700,74 @@ def enroll(app, area, area_id, npc_id) -> list:
                 raw.append(npc_id)
                 wrote.append(label)
     return wrote
+
+
+# --------------------------------------------------------------------------
+# LLM に書かせた NPC の項目を均す（`320_` / `336_` の同房者 / `339_` の追手に同じ本体が写されていた）
+# --------------------------------------------------------------------------
+#: 名前の長さの上限（字）。名前はそのまま立ち絵のフォルダ名になる（GAME.md §2.15）。
+NAME_MAX = 24
+#: 立ち絵の見た目の種類（`look` の先頭の語）。LLM に選ばせる語彙。
+LOOK_CATEGORIES = ("young man", "young woman", "teenage boy", "teenage girl",
+                   "middle-aged man", "middle-aged woman", "old man", "old woman")
+#: `look` に残す語の数（種類を除く）。
+LOOK_TOKENS_MAX = 7
+
+
+def clean_text(value, limit=400):
+    """空白を1つに畳んで `limit` 字で切る。文字列でなければ空文字。"""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def clean_name(value, limit=NAME_MAX):
+    """名前はそのままファイルパスになる（GAME.md §2.15）。ファイル名に使えない字は落とす。"""
+    name = clean_text(value, limit * 2)
+    for bad in "\\/:*?\"<>|":
+        name = name.replace(bad, "")
+    return name.strip()[:limit]
+
+
+def clean_category(value, categories=LOOK_CATEGORIES):
+    """見た目の種類を語彙の中のどれかに均す。当たらなければ先頭の候補。"""
+    text = clean_text(value, 40).lower().strip()
+    for known in categories:
+        if known in text:
+            return known
+    return categories[0]
+
+
+def clean_look(value, category, limit=LOOK_TOKENS_MAX):
+    """カンマ区切りの英語の語をリストにする。先頭は `category`（同じ語は重ねない）。"""
+    tokens = [token.strip() for token in clean_text(value, 240).split(",")]
+    return [category] + [token for token in tokens if token and token.lower() != category][:limit]
+
+
+def area_notes(area):
+    """土地の説明。`descriptions` は dict（overview / area_description / facilities）にも文字列にもなりうる。無ければ空文字。"""
+    notes = frames.attr(area, "descriptions", None)
+    if isinstance(notes, dict):
+        for key in ("overview", "area_description", "facilities"):
+            value = notes.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return notes if isinstance(notes, str) else ""
+
+
+def exp_level(difficulty):
+    """難易度に当たる経験値レベル（1〜100）。ゲーム自身の対応表（`scripts.functions.get_npc_exp_level`）で引く。
+
+    呼べなければ実測の対（0→7 / 20→24 / 48→51 / 60→69）に沿う近似。
+    実セーブの生成直後の個体は `experience_level` が整数で入っている（GAME.md §2.23）ので、None にしない。
+    """
+    table = getattr(sys.modules.get("scripts.functions"), "get_npc_exp_level", None)
+    if callable(table):
+        try:
+            level = table(difficulty)
+            if isinstance(level, int) and not isinstance(level, bool):
+                return min(100, max(1, level))
+        except Exception:
+            from . import log_exc
+            log_exc("npcs: get_npc_exp_level failed")
+    return min(100, max(1, difficulty + 5))

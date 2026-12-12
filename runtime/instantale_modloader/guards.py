@@ -18,12 +18,12 @@ MOD がするのは、このマネージャを組んで `process_choice` に乗�
 時間で開けておくと、その間にゲーム自身が出した衛兵まで強くしてしまう（`316_` が以前に踏んだ）。
 組んだマネージャには弱参照で印を付けるので、起こさずに捨てたマネージャの印は残らない。
 
-`316_bounty_hunter`（追手）と `336_crime_overhaul`（脱獄の決行）が使う。
+`336_crime_overhaul` の追手（もと `316_bounty_hunter`）と脱獄の決行が使う。
 """
 import sys
 import weakref
 
-from . import log, log_exc, ui
+from . import _log_line, frames, log_exc, state, ui
 
 GUARD_ENEMY_TYPE = "guard"
 
@@ -36,24 +36,20 @@ _GATE_ATTR = "_instantale_guards_gate"
 
 
 def _state():
-    state = getattr(sys, _STATE_ATTR, None)
-    if not isinstance(state, dict):
-        state = {"armed": weakref.WeakKeyDictionary(), "inside": None, }
-        setattr(sys, _STATE_ATTR, state)
-    return state
+    return state.process_store(_STATE_ATTR, {"armed": weakref.WeakKeyDictionary(), "inside": None})
 
 
-def _write(text):
-    """窓口の記録は `modloader.log` へ（どの MOD が先に包んだかで行き先を変えない）。"""
-    try:
-        log(text, level="WARN" if text.startswith("WARN") else "INFO")
-    except Exception:
-        pass
+#: 窓口の記録は `modloader.log` へ（どの MOD が先に包んだかで行き先を変えない。`_log_line`）。
+_write = _log_line
 
 
 def is_number(value):
-    """数として読める値か。`bool` は弾く（`True` を難易度1にしない）。"""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """数として読める値か。`bool` は弾く（`True` を難易度1にしない）。
+
+    中身は `frames.is_number`（衛兵の戦闘の外でも使う判定なので frames に置いた）。
+    この名前は公開 I/F なので残す。
+    """
+    return frames.is_number(value)
 
 
 def difficulty_index(args):
@@ -150,7 +146,10 @@ def install(ctx):
     def enemy_instance(orig, self, enemy_dict=None, *args, **kwargs):
         """敵の実体。難易度からレベルと能力値が決まる。"""
         difficulty = _state()["inside"]
-        if difficulty is not None:
+        if difficulty is not None and "difficulty" in kwargs:
+            # 名前で渡された回（署名は `..., image_negative_prompt, difficulty, *args`。out/recon/targets.txt）
+            kwargs = dict(kwargs, difficulty=difficulty)
+        elif difficulty is not None:
             index = difficulty_index(args)
             if index is None:
                 _write("WARN guards: cannot find the difficulty among {} argument(s); "
@@ -159,13 +158,24 @@ def install(ctx):
                 args = args[:index] + (difficulty,) + args[index + 1:]
         return orig(self, enemy_dict, *args, **kwargs)
 
+    from . import llm
+    # 難易度の数だけを差し替えるので、言語別のモジュールの同じ関数にも当てる（GAME.md §2.12.3）
+    language = list(llm.language_targets(DESCRIPTION_TARGET))
     ctx.wrap(START_TARGET, required=False, safe=True)(start_battle)
-    ctx.wrap(DESCRIPTION_TARGET, required=False, safe=True)(guard_npc_generator)
+    for target in [DESCRIPTION_TARGET] + language:
+        ctx.wrap(target, required=False, safe=True)(guard_npc_generator)
     ctx.wrap(ENEMY_TARGET, required=False, safe=True)(enemy_instance)
+    # 戻り値と `targets` の記録は前と同じ中身。言語別の対象は `wrapped_language_targets` で引く
     targets = [START_TARGET, DESCRIPTION_TARGET, ENEMY_TARGET]
-    setattr(sys, _GATE_ATTR, {"generation": generation, "targets": targets})
-    _write("guards: wrapped {}".format(", ".join(targets)))
+    setattr(sys, _GATE_ATTR, {"generation": generation, "targets": targets, "language_targets": language})
+    _write("guards: wrapped {}".format(", ".join(targets + language)))
     return targets
+
+
+def wrapped_language_targets():
+    """今の世代で、言語別のプロンプトのモジュールで包んだ `guard_npc_generator` の名前（GAME.md §2.12.3）。"""
+    done = gate()
+    return list(done.get("language_targets") or []) if isinstance(done, dict) else []
 
 
 def reset():

@@ -205,6 +205,8 @@ class FakeCtx:
     # ログは本物の `ctx.logger` をそのまま借りる。
     # ここを自前で書くと、検査だけが別のログ処理を通ることになる。
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。
+    mod_name = os.path.basename(MOD_DIR)
 
     def logger(self, name, **kw):
         return ml.ModContext.logger(self, name, **kw)
@@ -232,8 +234,16 @@ class FakeCtx:
         return ml.read_json(path, default, report=self.log_exc)
 
     def wrap(self, target, **kw):
+        """同じ対象に2つ目が来たら、本物のローダと同じく後から当てた方を外側に重ねる
+        （`generate_random_quest` は育ちと街ごとの範囲の両方が包む）。"""
         def decorator(func):
-            self.hooks[target] = func
+            inner = self.hooks.get(target)
+            if inner is None:
+                self.hooks[target] = func
+            else:
+                def stacked(orig, *args, **kwargs):
+                    return func(lambda *a, **k: inner(orig, *a, **k), *args, **kwargs)
+                self.hooks[target] = stacked
             return func
         return decorator
 
@@ -727,6 +737,25 @@ check("上がった回に1行ずつ出る",
       app.texts == ["手応えが増している。"] * 2, app.texts)
 end_quest(ctx, app, "3")
 check("上限に達したら黙る", len(app.texts) == 2, app.texts)
+
+# 既定の1行は画面の言語で引く（lang/en.json。TECH.md §5.17）。手で書き換えた文は書いたまま。
+reset()
+module, ctx = fresh(fixed(3, MAX_BONUS=6, ANNOUNCE=module.DEFAULT_ANNOUNCE_TEXT))
+app = make_world(BAND)
+with ml.i18n.override("en"):
+    end_quest(ctx, app, "1")
+check("既定の1行は英語で出る",
+      app.texts == ["The quests posted in this land have grown more challenging than before."],
+      app.texts)
+end_quest(ctx, app, "2")
+check("日本語では原文のまま",
+      app.texts[1:] == ["この地に貼り出される依頼は、以前より歯応えのあるものになっている。"], app.texts)
+reset()
+module, ctx = fresh(fixed(3, MAX_BONUS=6, ANNOUNCE="手応えが増している。"))
+app = make_world(BAND)
+with ml.i18n.override("en"):
+    end_quest(ctx, app, "1")
+check("書き換えた1行は英語でも書いたまま", app.texts == ["手応えが増している。"], app.texts)
 
 # -- 安全 -----------------------------------------------------------------
 reset()

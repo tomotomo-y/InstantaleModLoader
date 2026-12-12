@@ -182,7 +182,11 @@ HP）」の4つが並んでいるので、キャラの欄は**枠の右端より
 
 import weakref
 
-from instantale_modloader import frames, ui
+from instantale_modloader import frames, i18n, ui
+# hud という名前の引数（upkeep(hud) など）が多いので、窓口のモジュールは別名で持つ
+from instantale_modloader import hud as hud_window
+
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "text_expand.log"
 
@@ -217,6 +221,9 @@ BUTTON_SIZE = 32
 # 押すと入れ替わる。
 LABEL_EXPAND = "拡張"
 LABEL_RESTORE = "戻す"
+# 上の2つの既定の文字。設定がこの値のままのときだけ訳す（手で書いた文字は書いたまま出す）。
+DEFAULT_LABEL_EXPAND = i18n.mark("拡張")
+DEFAULT_LABEL_RESTORE = i18n.mark("戻す")
 
 # 起動した直後から広げておくか。
 START_EXPANDED = False
@@ -591,33 +598,12 @@ def apply(ctx):
         次のフレームで `update_label_height` を呼ぶだけで、`texture_update()` は呼ばない（TECH.md §6.2）。
         折り返し幅を変えた時点で Kivy がテクスチャの作り直しを予約しており、
         それはこの予約より先に走るので、高さを出す時点の `texture_size` は新しい幅のものになっている。
+        予約はローダの `hud.settle_text`（`112_` / `117_` の分と HUD ごとに1つにまとめる。TECH.md §3.3.21）。
         """
-        def run():
-            try:
-                update_height = frames.attr(hud, "update_label_height")
-                if callable(update_height):
-                    update_height()
-            except Exception:
-                ctx.log_exc("text expand: could not settle the label height")
+        hud_window.settle_text(hud, write=note)
 
-        schedule(run)
-
-    def clamp(box):
-        """`pos_hint` を持たない枠を窓の内側へ。位置はゲームが入れるので次のフレームに。"""
-        win_width, win_height = window_size()
-        if not win_width or not win_height:
-            return
-        try:
-            if box.y + box.height > win_height:
-                box.y = win_height - box.height
-            if box.y < 0:
-                box.y = 0
-            if box.x + box.width > win_width:
-                box.x = win_width - box.width
-            if box.x < 0:
-                box.x = 0
-        except Exception:
-            ctx.log_exc("text expand: clamp failed")
+    # `pos_hint` を持たない枠を窓の内側へ寄せるのはローダの語彙。位置はゲームが入れるので次のフレームに呼ぶ。
+    clamp = ui.clamp_into_window
 
     def clamp_all(design):
         """伸びた枠を窓の内側へ。仲間は同じ量だけ動かす（別々に収めると揃わない）。
@@ -849,7 +835,9 @@ def apply(ctx):
     def button_text():
         if ICON != AS_TEXT:
             return ""         # アイコンで示すので文字は出さない
-        return LABEL_RESTORE if state["expanded"] else LABEL_EXPAND
+        if state["expanded"]:
+            return t(DEFAULT_LABEL_RESTORE) if LABEL_RESTORE == DEFAULT_LABEL_RESTORE else LABEL_RESTORE
+        return t(DEFAULT_LABEL_EXPAND) if LABEL_EXPAND == DEFAULT_LABEL_EXPAND else LABEL_EXPAND
 
     def toggle(hud):
         state["expanded"] = not state["expanded"]
@@ -1118,21 +1106,28 @@ def apply(ctx):
 
         # 押下先の付け替え。
         # 注入し直したとき、古い注入の切り替えを呼び続けないため。
+        # 塗り直しは本文の1文字ごとに来るので、この注入がこの HUD 用に結んだ手が付いたままなら
+        # 結び直さない（`114_` の `still_held` と同じ考え方）。
         previous = frames.attr(button, CALLBACK_ATTR)
-        if previous is not frames.MISSING and previous is not None:
-            try:
-                button.unbind(on_release=previous)
-            except Exception:
-                pass
-        def callback(_instance=None, _hud=hud):
-            return guarded(lambda: toggle(_hud))
+        if not (getattr(previous, "expand_state", None) is state
+                and getattr(previous, "expand_hud", None) is hud):
+            if previous is not frames.MISSING and previous is not None:
+                try:
+                    button.unbind(on_release=previous)
+                except Exception:
+                    pass
 
-        try:
-            button.bind(on_release=callback)
-            setattr(button, CALLBACK_ATTR, callback)
-        except Exception:
-            ctx.log_exc("text expand: could not bind the toggle button")
-            return
+            def callback(_instance=None, _hud=hud):
+                return guarded(lambda: toggle(_hud))
+            callback.expand_state = state
+            callback.expand_hud = hud
+
+            try:
+                button.bind(on_release=callback)
+                setattr(button, CALLBACK_ATTR, callback)
+            except Exception:
+                ctx.log_exc("text expand: could not bind the toggle button")
+                return
         try:
             button.text = button_text()
         except Exception:
@@ -1160,19 +1155,13 @@ def apply(ctx):
 
     # -- フック --------------------------------------------------------------
     # 本文が変わったとき（1文字ずつ来る）と、選択肢が塗り直されたとき。
-    # どちらもゲームに先に仕事をさせてから、
-    # こちらの後始末をする（`safe=True` の落とし先が `orig` の結果になる）。
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_display_text", safe=True)
-    def update_display_text(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
+    # どちらもゲームに先に仕事をさせてから、こちらの後始末をする。
+    # 包むのはローダの窓口 `hud` の1枚（TECH.md §3.3.21）。後始末が投げても窓口が握り、ゲームの結果はそのまま返る
+    def painted(call):
+        upkeep(call.obj)
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_button_texts", safe=True)
-    def update_button_texts(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
+    hud_window.on(ctx.mod_name or "113_ui_text_expand", ctx, (hud_window.TEXT, hud_window.BUTTONS),
+                  after=painted, write=note)
 
     ctx.log("text expand: {} widens the narration frame to x{} / x{} ({} corner); "
             "sizes go to out/{}".format(LABEL_EXPAND, WIDTH_SCALE, HEIGHT_SCALE,

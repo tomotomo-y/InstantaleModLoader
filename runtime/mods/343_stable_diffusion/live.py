@@ -9,6 +9,7 @@ r"""生成のたびに読み直す設定と規則（元 MOD のホットリロ�
 
     settings\mod_settings.json     寸法・サンプラー・安全弁（ローダの設定）
     state\stable_diffusion\prompt_rules.json   プロンプトの規則
+    state\stable_diffusion\expressions.json    追加の表情（表情差分）
 
 読み直すのは更新時刻と大きさの組が変わったときだけで、普段は属性を1回見るだけ。
 書く側はどちらも隣に書いてから `os.replace` で差し替えるので、半端なファイルは掴まない。
@@ -20,16 +21,18 @@ TAESD / VAE を渡さない指定。パイプラインが建つ瞬間にしか�
 `ctx` の値は `apply()` の間しか当てにならないので、
 場所（`runtime_dir`・自分のフォルダ名・`state_dir`）は組むときに控える。
 """
-import io
-import json
 import os
+import threading
 
 from instantale_modloader import config as loader_config
 from instantale_modloader import frames
+from instantale_modloader import read_json
 
+from . import faces
 from . import img2img
 from . import rules as rulebook
 from . import sizes
+from . import variants
 
 #: 熱く読み直す設定の名前。ここに無いものは `apply()` の値のまま。
 HOT_NAMES = ("PORTRAIT_SHORT", "PORTRAIT_MAX_LONG",
@@ -39,7 +42,8 @@ HOT_NAMES = ("PORTRAIT_SHORT", "PORTRAIT_MAX_LONG",
              "STAGE2_METHOD", "STAGE2_STEPS", "STAGE2_CFG", "STAGE2_SCHEDULER",
              "LCM_METHOD", "LCM_STEPS", "LCM_CFG", "LCM_SCHEDULER",
              "STRIP_LORA", "MODEL_SAFETY", "DIFFUSERS_RESIZE",
-             "KIND_PRESETS", "PORTRAIT_PRESET", "ENEMY_PRESET", "BACKGROUND_PRESET") + img2img.NAMES
+             "KIND_PRESETS", "PORTRAIT_PRESET", "ENEMY_PRESET", "BACKGROUND_PRESET",
+             "HUMAN_ENEMY_AS_PORTRAIT") + img2img.NAMES + faces.NAMES + variants.NAMES
 
 #: 種類ごとに割り当てるカスタムプリセットの設定名（版26）。
 KIND_PRESET_NAMES = (("portrait", "PORTRAIT_PRESET"), ("enemy", "ENEMY_PRESET"),
@@ -102,29 +106,31 @@ class Live(object):
         self._state_dir = ctx.state_dir
         self._runtime_dir = frames.attr(ctx, "runtime_dir", None)
         mod_dir = frames.attr(ctx, "mod_dir", None)
-        self._mod_name = os.path.basename(mod_dir) if mod_dir else None
+        self._mod_name = ctx.mod_name or None
         self._decls = self._read_decls(mod_dir)
         self._settings_path = (loader_config.store_path(self._runtime_dir)
                                if self._runtime_dir else None)
         self._rules_path = rulebook.rules_path(self._state_dir)
+        self._added_path = variants.added_path(self._state_dir)
+        # 会話の表情の一覧を引くとき（ローダの窓口 `expressions`）は LLM のスレッドからも読み直す
+        self._lock = threading.Lock()
 
         # 最初の値は apply() の ctx から（読み直しの経路と同じファイルの中身）。
         self.values = dict((name, ctx.setting(name)) for name in HOT_NAMES)
         self._settings_stamp = stamp_of(self._settings_path) if self._settings_path else None
         self.rules = rulebook.load(self._state_dir)
         self._rules_stamp = stamp_of(self._rules_path)
+        self.added = variants.load_added(self._added_path)
+        self._added_stamp = stamp_of(self._added_path)
         self._apply(self.values)
 
     @staticmethod
     def _read_decls(mod_dir):
+        # 読めない mod.json は宣言なし（読み直しを切る）。理由はローダの `read_json` が記録する
         if not mod_dir:
             return {}
-        try:
-            with io.open(os.path.join(mod_dir, "mod.json"), encoding="utf-8") as fh:
-                raw = json.load(fh).get("settings")
-        except Exception:
-            return {}
-        return loader_config.normalize_decls(raw)
+        data = read_json(os.path.join(mod_dir, "mod.json"), None)
+        return loader_config.normalize_decls(data.get("settings") if isinstance(data, dict) else None)
 
     def _apply(self, values):
         got = derive(values)
@@ -137,6 +143,10 @@ class Live(object):
         self.kind_presets = got["kind_presets"]
         #: 描き直しと続けて描くの、入になっている種類（`img2img.derive`）。
         self.img2img = img2img.derive(values)
+        #: 顔だけ描き直す（`faces.derive`）。
+        self.faces = faces.derive(values)
+        #: 表情差分（`variants.derive`）。描くかはローダの窓口 `expressions` で決まる。
+        self.variants = variants.derive(values, self.added)
 
     def hot(self):
         """読み直しができる状態か（場所が控えられていて、宣言も読めた）。"""
@@ -159,6 +169,18 @@ class Live(object):
                     for key, value in sorted(conf.items()))))
         if self.img2img["chain_auto"]:
             lines.append("img2img 続けて描く（通常の生成）: {}".format(", ".join(sorted(self.img2img["chain_auto"]))))
+        if self.faces["on"]:
+            lines.append("顔だけ描き直す: preset={}, strength={}".format(
+                self.faces["preset"] or "（立ち絵を描いたプリセット）", self.faces["strength"]))
+        lines.append("表情差分（表情を見せる MOD があるとき）: 描き直しの強さ SD1.5={}, SDXL・その他={}, モデルごとに変える=[{}], {}".format(
+            self.variants["sd15"], self.variants["strength"],
+            "; ".join("{}={}".format(c, s) for c, s in self.variants["by_model"]),
+            ", ".join("{}={}".format(e, t) for e, t in sorted(self.variants["tags"].items()))))
+        if self.variants["skipped"]:
+            lines.append("追加の表情で名前が使えない・重なる行を飛ばした: {}".format(", ".join(self.variants["skipped"])))
+        if self.variants["bad"]:
+            lines.append("表情差分の「モデルごとに変える」で読めない区切りを飛ばした: {}".format(
+                " / ".join(self.variants["bad"])))
         counts = sum(len(rows) for rows in self.rules.values())
         if counts:
             lines.append("rules: {} 行（{}）".format(
@@ -168,6 +190,10 @@ class Live(object):
 
     def refresh(self):
         """変わっていたら読み直す。読み直したものの名前を返す（無ければ空）。"""
+        with self._lock:
+            return self._refresh()
+
+    def _refresh(self):
         changed = []
         try:
             if self.hot():
@@ -181,6 +207,12 @@ class Live(object):
                 self._rules_stamp = stamp
                 self.rules = rulebook.load(self._state_dir)
                 changed.append("rules")
+            stamp = stamp_of(self._added_path)
+            if stamp != self._added_stamp:
+                self._added_stamp = stamp
+                self.added = variants.load_added(self._added_path)
+                self._apply(self.values)
+                changed.append("expressions")
         except Exception:
             self._log_exc("image quality: reload failed; keeping the previous values")
             return changed

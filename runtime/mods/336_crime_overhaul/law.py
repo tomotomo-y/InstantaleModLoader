@@ -13,25 +13,34 @@
 - 離れている土地だけ、離れていた日数 3ヵ月ごとに手配度が 10 戻る。戻るのは平常の 10 まで
 - ただし全ての土地の手配の重さの合計が全域手配の線以上の間は、
   合計がその線に届いたところで止める（追手は続く。そこから先は役場の罰金）。
-  線は追手を出す MOD（`316_`）がローダの窓口 `wanted` に置く。置かれていなければ全域手配は無いので止めない
+  線は追手（`hunter`）がローダの窓口 `wanted` に置く。置かれていなければ全域手配は無いので止めない。
+  同じ 336 の中だが窓口から読む（ほかの MOD が線を置いたときも同じ形で効く。いちばん低い線が返る）
 - 新しい罪は、戻った後の値にそのまま足される（数え直さない）
 - 日数は `elapse_days` の前後の暦の差。エリア移動の日数は出発地からも目的地からも離れていた日数として数える
 
-追手を倒したときの前金は `316_bounty_hunter` へ移した（追手を出す MOD が、その戦闘の報酬も持つ）。
+追手を倒したときの前金は追手（`hunter`）が払う（追手を出す機能が、その戦闘の報酬も持つ）。
 """
 import threading
 
-from instantale_modloader import arrivals, durations, prices, ui, wanted
+from instantale_modloader import arrivals, durations, i18n, npcs, prices, shopping, ui, wanted
 
 from . import rules
 
-SHOP_TARGET = "__main__:ShoppingStartManagerRemake.execute"
-#: ゲームの1ヵ月（`elapse_days(months * 30)`。GAME.md §2.17）。
-DAYS_PER_MONTH = 30
-SHOP_NOTICE_TEXT = "手配書の顔に気づいた店主は、怯えたように値を改めた。（買値 -{pct}%{sell}）"
-SHOP_NOTICE_SELL = "・売値 +{pct}%"
-SHOP_FRIEND_TEXT = "{name}は手配書の顔に気づいたが、いつもどおりの値で応じてくれた。"
-STATUTE_TEXT = "{area}では、騒ぎのほとぼりが冷めつつある。（手配度 {before} → {after}）"
+t = i18n.translator(__file__)
+
+#: 値段の内訳に出す見出し。
+WANTED_NOTE = i18n.mark("手配")
+STOLEN_NOTE = i18n.mark("盗品")
+
+SHOP_TARGET = shopping.TARGETS[shopping.ENTER]   # ローダの窓口 `shopping` が1枚だけ包む
+#: ゲームの1ヵ月（`elapse_days(months * 30)`。GAME.md §2.17。ローダの `durations.DAYS_PER_MONTH`）。
+DAYS_PER_MONTH = durations.DAYS_PER_MONTH
+SHOP_NOTICE_TEXT = i18n.mark("手配書の顔に気づいた店主は、怯えたように値を改めた。（買値 -{pct}%{sell}）")
+SHOP_NOTICE_SELL = i18n.mark("・売値 +{pct}%")
+SHOP_FRIEND_TEXT = i18n.mark("{name}は手配書の顔に気づいたが、いつもどおりの値で応じてくれた。")
+STATUTE_TEXT = i18n.mark("{area}では、騒ぎのほとぼりが冷めつつある。（手配度 {before} → {after}）")
+#: 店の主の名前が引けないときの呼び名（画面に出すときだけ訳す。ログは原文）。
+KEEPER_FALLBACK = i18n.mark("店主")
 
 
 def install(env):
@@ -47,13 +56,12 @@ def install(env):
     def keeper_of(app):
         """いま居る施設の主（人物）。主がいなければ None。"""
         facility = env.current_facility(app)
-        owner_id = getattr(facility, "owner", None)
-        return ui.character_of(app, str(owner_id)) if owner_id is not None else None
+        return ui.facility_owner(app, facility)[1] if facility is not None else None
 
     def friendly_keeper(app):
         """委縮しない店の主 `(主, 好感度)`。委縮するなら None。"""
         keeper = keeper_of(app)
-        affinity = rules.affinity_of(keeper) if keeper is not None else None
+        affinity = npcs.affinity_value(keeper) if keeper is not None else None
         if rules.keeper_unafraid(affinity, cfg.INTIMIDATION_FRIEND_AFFINITY):
             return keeper, affinity
         return None
@@ -90,13 +98,17 @@ def install(env):
         return changed
 
     prices.install(ctx, write)
-    prices.adjust(owner, price_layer, temporary=True, write=write)
+    def price_note(item, _key):
+        """値段の内訳に出す見出し（ローダの `prices.breakdown`）。"""
+        stolen = getattr(env, "stolen_entry", None)
+        return t(STOLEN_NOTE if stolen is not None and stolen(ui.find_app(), item) is not None else WANTED_NOTE)
 
-    @ctx.wrap(SHOP_TARGET, required=False, safe=True)
-    def shop_start(orig, self, *args, **kwargs):
-        """店に入ったときに委縮の度合いを1行知らせ、率をログに残す。"""
+    prices.adjust(owner, price_layer, temporary=True, write=write, note=price_note)
+
+    def shop_start(call):
+        """店に入ったときに委縮の度合いを1行知らせ、率をログに残す（店に入る前。ローダの窓口 `shopping`）。"""
         try:
-            app = getattr(self, "app", None) or ui.find_app()
+            app = call.app
             if cfg.INTIMIDATION_ENABLED and app is not None:
                 lawfulness = here_lawfulness(app)
                 rate = pressure(app) or 0.0
@@ -107,24 +119,26 @@ def install(env):
                         lawfulness, int(round(rate * 100)), taker))
                 elif friend is not None:
                     keeper, affinity = friend
-                    name = getattr(keeper, "name", None) or "店主"
+                    name = getattr(keeper, "name", None) or KEEPER_FALLBACK
                     write("shop: lawfulness {} but {} has affinity {} -> no fear".format(
                         lawfulness, name, affinity))
                     if cfg.INTIMIDATION_NOTICE:
-                        text = SHOP_FRIEND_TEXT.format(name=name)
+                        text = t(SHOP_FRIEND_TEXT, name=t(KEEPER_FALLBACK) if name == KEEPER_FALLBACK else name)
                         screen.schedule(lambda: screen.say(app, text))
                 elif rate > 0:
                     pct = int(round(rate * 100))
                     write("shop: lawfulness {} -> buy -{}%{}".format(
                         lawfulness, pct, " sell +{}%".format(pct) if cfg.INTIMIDATION_SELL else ""))
                     if cfg.INTIMIDATION_NOTICE:
-                        text = SHOP_NOTICE_TEXT.format(
-                            pct=pct, sell=SHOP_NOTICE_SELL.format(pct=pct)
-                            if cfg.INTIMIDATION_SELL else "")
+                        text = t(SHOP_NOTICE_TEXT,
+                                 pct=pct, sell=t(SHOP_NOTICE_SELL, pct=pct)
+                                 if cfg.INTIMIDATION_SELL else "")
                         screen.schedule(lambda: screen.say(app, text))
         except Exception:
             ctx.log_exc("crime incentive: cannot read the shop's fear")
-        return orig(self, *args, **kwargs)
+
+    # `loot` が先に登録しているので、前の包み（`law` が外側）と同じく、こちらの前の処理が先に走る。
+    shopping.on(owner + ":law", ctx, (shopping.ENTER,), before=shop_start, write=write)
 
     # -------------------------------------------------- 時効
     # 離れている土地の手配が、離れていた日数で戻る。日数はゲームが実際に進めた分
@@ -160,7 +174,7 @@ def install(env):
         period = max(1, int(cfg.STATUTE_PERIOD_MONTHS)) * DAYS_PER_MONTH
         entries = {str(raw_id): entry for raw_id, entry in history.items()}
         values = {area_id: ui.lawfulness_of(entry) for area_id, entry in entries.items()}
-        # 全域手配かどうかは居る土地も含めた合計で見る（`316_` と同じ数え方）。
+        # 全域手配かどうかは居る土地も含めた合計で見る（追手（`hunter`）と同じ数え方）。
         total = wanted.total_of(values)
         plans = []
         key = worlds.playthrough(app)
@@ -196,7 +210,7 @@ def install(env):
             write("statute: area {} ({}) {} -> {} after {} day(s){}".format(
                 area_id, area_label(app, area_id), old, new, days, " [moving]" if in_move else ""))
         if changes and cfg.STATUTE_NOTICE:
-            lines = [STATUTE_TEXT.format(area=area_label(app, area_id), before=old, after=new)
+            lines = [t(STATUTE_TEXT, area=area_label(app, area_id), before=old, after=new)
                      for area_id, old, new in changes]
             def show():
                 for line in lines:

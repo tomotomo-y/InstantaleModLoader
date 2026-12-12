@@ -35,7 +35,6 @@ MOD との突き合わせと、遊んでいる間の見張りだけを持つ。�
 from __future__ import annotations
 
 import datetime
-import json
 import os
 import sys
 import threading
@@ -65,7 +64,10 @@ REWRITE_MIN_EXPECTED = 5.0
 
 REWRITES_NAME = "rewrites.json"
 
-# 1プロセスに1つの状態。ローダは boot ごとに読み直されるので sys に置く。
+# 1プロセスに1つの状態。ローダは注入し直すたびに読み直される（遅れて当て直す boot では読み直されない）ので、
+# 注入をまたいで持つために sys に置く。
+# `state.process_store` にしないのは、見張りのスレッドとゲームのスレッドが同時に作っても1つに決まるよう、
+# 入れ物も鍵も `setdefault` で置くため（`process_store` は作るときに getattr と setattr を分けて呼ぶ）。
 _STATE_ATTR = "__instantale_drift__"
 
 
@@ -84,12 +86,8 @@ def _state() -> dict:
 
 
 def enabled(runtime_dir, flag=FLAG) -> bool:
-    try:
-        value = config.load_flags(runtime_dir).get(flag)
-    except Exception:
-        log_exc("drift: cannot read {}".format(flag))
-        value = None
-    return value if isinstance(value, bool) else True
+    """`loader.json` の `flag` が真偽値ならその値、無いか真偽値でなければ True。"""
+    return config._flag(runtime_dir, flag, True, "drift")
 
 
 # --------------------------------------------------------------------------
@@ -113,27 +111,20 @@ def store_dir(out_dir: str) -> str:
     return os.path.join(recon.snapshot_dir(out_dir), recon.DRIFT_DIR_NAME)
 
 
+def _report(msg: str) -> None:
+    log_exc("drift: " + msg)
+
+
+# 読み書きはローダの read_json / write_json に任せる（一時ファイル名・fsync・BOM の扱いを1か所にするため）。
 def _read(path: str) -> dict:
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except Exception:
-        log_exc("drift: cannot read {}".format(path))
-        return {}
+    from . import read_json
+    data = read_json(path, {}, report=_report)
+    return data if isinstance(data, dict) else {}
 
 
 def _write(path: str, data: dict) -> None:
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
-    except Exception:
-        log_exc("drift: cannot write {}".format(path))
+    from . import write_json
+    write_json(path, data, report=_report)
 
 
 def _builds(data: dict) -> list:
@@ -233,15 +224,27 @@ def check_signatures(out_dir: str) -> list:
             continue
         entry = {"target": target, "kind": item["kind"], "before": item.get("before"),
                  "now": item.get("now"), "mods": by_target.get(target, []),
+                 "gates": _gate_users(target),
                  "since": changes.get("since"), "until": report_until(changes)}
         st["signatures"].append(entry)
         reported.add(target)
         found.append(entry)
-        log("drift: {} {} since {}: {} -> {} (wrapped by {})".format(
+        log("drift: {} {} since {}: {} -> {} (wrapped by {}{})".format(
             target, "changed its arguments" if item["kind"] == "changed" else "is gone",
-            entry["since"], entry["before"], entry["now"], ", ".join(entry["mods"]) or "?"),
+            entry["since"], entry["before"], entry["now"], ", ".join(entry["mods"]) or "?",
+            "".join("; {} <- {}".format(name, ", ".join(owners))
+                    for name, owners in sorted(entry["gates"].items()))),
             level="WARN")
     return found
+
+
+def _gate_users(target) -> dict:
+    """その対象の関所に前後の処理を預けている MOD（`{関所の名前: [MOD, ...]}`）。読めなければ空。"""
+    try:
+        from . import gates
+        return dict(gates.subscribers().get(target) or {})
+    except Exception:
+        return {}
 
 
 # --------------------------------------------------------------------------
@@ -308,12 +311,8 @@ def flush_rewrites(out_dir: str) -> list:
 # 包みの外れ
 # --------------------------------------------------------------------------
 def _screen_name() -> str | None:
-    try:
-        from kivy.app import App
-        root = App.get_running_app().root
-        return getattr(root, "current", None)
-    except Exception:
-        return None
+    from . import ui
+    return ui.screen_name()
 
 
 _NOT_SEEN = object()
@@ -386,6 +385,7 @@ def report() -> dict:
         by_target = patch_registry.by_target()
         for item in st["signatures"]:
             item["mods"] = by_target.get(item["target"], item.get("mods") or [])
+            item["gates"] = _gate_users(item["target"]) or item.get("gates") or {}
     except Exception:
         pass
     return {"build": st.get("build"),
@@ -419,7 +419,7 @@ def start(ctx, out_dir: str) -> bool:
             if ctx.superseded() or _state().get("stopped"):
                 return
             changed = False
-            if not llm.rebuilding():
+            if not llm.rebuilding() and not llm.lending():
                 lock = _boot_lock()
                 if lock.acquire(blocking=False):
                     try:

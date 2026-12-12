@@ -177,7 +177,15 @@ def press_label(ctx, app, label):
 class Ctx(object):
     """ローダの `ctx` の代わり。`wrap` は対象ごとに関数を控えるだけ。"""
 
+    seq = 0
+
     def __init__(self, out_dir):
+        # 窓口（`twin_windows` / `talks` / `loads`）の包みは世代ごとに1枚。注入し直しと同じく ctx ごとに世代を変える。
+        Ctx.seq += 1
+        self.generation = Ctx.seq
+        # 窓口の持ち主名は本物の ctx と同じくフォルダ名（mod_dir の basename）。
+        self.mod_dir = os.path.dirname(MOD_PATH)
+        self.mod_name = os.path.basename(self.mod_dir)
         self.out_dir = out_dir
         self.state_dir = os.path.join(out_dir, "state")
         self.hooks = {}
@@ -521,6 +529,44 @@ check("402 の窓でなければ書かない",
 check("例外を残さない（閉じる）", ctx.errors == [], ctx.errors)
 shutil.rmtree(out_dir, ignore_errors=True)
 
+# 外側を押して閉じる経路は close_shopping_window_process を通らない（GAME.md §2.13.1.3）。
+TURNOFF = "scripts.hud.new_hud:InstanTaleHUD.turnoff_window_visibility"
+print("\n[外側を押して閉じても1行残す]")
+_hud_module = types.ModuleType("scripts.hud.new_hud")
+
+
+class InstanTaleHUD(object):
+    def __init__(self):
+        self.visible_twin_inventory_data = {"TorF": True}
+
+
+_hud_module.InstanTaleHUD = InstanTaleHUD
+sys.modules["scripts.hud.new_hud"] = _hud_module
+ctx, app, out_dir = open_window()
+app.hud = InstanTaleHUD()
+ctx.notes[:] = []
+ctx.hooks[TURNOFF](lambda self, instance, data: None, app.hud, app.hud, {"TorF": False})
+FakeClock.run_all()
+check("別の小窓が消えただけ（受け渡しの窓は見えたまま）なら書かない",
+      not any(n.startswith("closed the window:") for n in ctx.notes), ctx.notes)
+
+
+def native_turnoff(self, instance, data):
+    data["TorF"] = False
+
+
+ctx.hooks[TURNOFF](native_turnoff, app.hud, app.hud, app.hud.visible_twin_inventory_data)
+FakeClock.run_all()
+closed = [n for n in ctx.notes if n.startswith("closed the window:")]
+check("外側を押して閉じても閉じた後の画面を1行残す", len(closed) == 1, ctx.notes)
+ctx.hooks[CLOSE](native_close, app)
+FakeClock.run_all()
+check("  → 続けて後始末が来ても二重に書かない",
+      len([n for n in ctx.notes if n.startswith("closed the window:")]) == 1, ctx.notes)
+check("例外を残さない（外側で閉じる）", ctx.errors == [], ctx.errors)
+sys.modules.pop("scripts.hud.new_hud", None)
+shutil.rmtree(out_dir, ignore_errors=True)
+
 
 # ---------------------------------------------------------------- 渡した先で鍵が重なるとき
 # 持ち物の鍵は世界全体で一意。渡した先に同じ鍵の別の品が居るときは、
@@ -577,6 +623,13 @@ check("前の版の残骸（印の有無とも）は外して1つだけ組み直
       [b["text"] for b in app.buttons])
 check("例外を残さない（窓口のボタン）", ctx.errors == [], ctx.errors)
 shutil.rmtree(out_dir, ignore_errors=True)
+
+from instantale_modloader import i18n  # noqa: E402
+check("英語表示では受け渡しの文言が英語になり、日本語では原文のまま",
+      MOD.t(MOD.LABEL) == "＜アイテムの受け渡し＞" and MOD.t("プレイヤー") == "プレイヤー")
+with i18n.override("en"):
+    check("英語の文言", MOD.t(MOD.LABEL) == "<Transfer Items>" and MOD.t("プレイヤー") == "Player",
+          MOD.t(MOD.LABEL))
 
 
 print()

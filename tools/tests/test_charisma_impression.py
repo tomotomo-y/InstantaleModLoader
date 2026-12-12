@@ -423,7 +423,7 @@ def setup(charm_table=CHARM_RUNGS, broken=None, spread=1, steps=4,
 
     player = Character("ヴァン", is_player=True)
     npcs = [Character(name) for name in npc_names]
-    world = World("テストワールド", [(str(100 + i), npc)
+    world = World("世界F", [(str(100 + i), npc)
                                      for i, npc in enumerate(npcs)])
     app_cls = type("InstantaleApp", (BASE_APP,), {})
     main = sys.modules["__main__"]
@@ -445,6 +445,9 @@ def setup(charm_table=CHARM_RUNGS, broken=None, spread=1, steps=4,
     def patched(*args, **kwargs):
         return hook(original, *args, **kwargs)
 
+    # 本物のローダと同じく、包みから1つ内側をたどれるようにする
+    # （mod は段の総当たりを `patch.unwrap` で剥がした素の関数で行う）。
+    patched.__original__ = original
     functions.document_emotion_scores_new = patched
 
     def call(npc, affinity, charisma):
@@ -599,7 +602,7 @@ HIGH_CHARM = 15         # 最上段の1つ下（強い魅力を感じている�
 
 def taste_of(module, npc):
     """setup() の世界での、その相手の好み（mod と同じ鍵で引く）。"""
-    return module._taste_of("テストワールド:{}:ヴァン".format(npc_id_of(npc)), 1)
+    return module._taste_of("世界F:{}:ヴァン".format(npc_id_of(npc)), 1)
 
 
 mod, ctx, call, npcs = setup(npc_names=NAMES)
@@ -767,6 +770,27 @@ for npc in npcs[:-1]:
     npc.relationship["player"]["affinity_text"] = call_without_npc(40, TOP_CHARM)
 check("据え置き: 包んだ入口を抜けた後は戻さない",
       log_text(ctx).count("据え置く") == kept_lines, log_text(ctx)[-300:])
+
+
+class TrainedQuestEnd(QuestEnd):
+    """呼び出しの中で主人公の魅力が上がる（訓練の `TrainingPhaseManager` と同じ形）。"""
+
+    def method_1(self):
+        LAST["player"].ability_scores["charisma"] += 6
+        return QuestEnd.method_1(self)
+
+
+mod, ctx, call, npcs = setup(npc_names=NAMES)
+mod.FRAME_DEPTH_MAX = 1
+manager_cls = install_manager_hooks(ctx)
+trained_cls = install_manager_hooks(ctx, TrainedQuestEnd, QUEST_END_TARGETS, "QuestEndManager")
+LAST["player"].ability_scores = {"charisma": 10}
+for npc in npcs[:-1]:
+    npc.relationship["player"]["affinity_text"] = call_via_manager(npc, 0, TOP_CHARM, manager_cls)
+trained_cls(npcs, TOP_CHARM).execute()
+check("据え置き: 呼び出しの中で魅力が変わったら前の段へ戻さない",
+      "据え置く" not in log_text(ctx) and "魅力が 10 → 16 に変わった" in log_text(ctx),
+      log_text(ctx)[-400:])
 
 # 診断。拾えないときは、その場に何が居たかを記録に残す。
 mod, ctx, call, npcs = setup()

@@ -21,7 +21,11 @@
   絵         前置きから medieval / dark fantasy / shabby / fantasy setting、否定から modern / urban を抜く。
              書き方と別の語（medieval fantasy cloak）は残す。prompts.json も直す
   経路       偽の LlamaCppClient の chat に流すと system の役の一文が直り世界が付く。
-             絵の関数へ渡る前置きと否定が直る。[TEXT] / [IMAGE] がログに残る。自己検証が通る
+             絵の関数へ渡る前置きと否定が直る。[TEXT] / [IMAGE] がログに残る
+  自己検証の移し 前は注入のたびに走らせていた固定の見本の確かめ（語り・町・会話・世界なし・前置き）
+  英語表示   英語のプロンプトの役の一文（dark / medieval fantasy RPG・TRPG）・許可の理由・魔法の前提・
+             冒険者の項を英語の表で直し、英語の世界の塊を足す。日本語の文は英語表示で、英語の文は日本語表示で触らない。
+             表に無い言語は何もしない
 """
 
 import importlib.util
@@ -40,7 +44,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 import instantale_modloader as ml                      # noqa: E402
-from instantale_modloader import saves                 # noqa: E402
+from instantale_modloader import llm, saves            # noqa: E402
 
 
 def find_mod(suffix):
@@ -142,6 +146,73 @@ WORLD_TEXT = ["【世界の情報】\n- 世界の概要: 救いのないダー�
 
 WORLD = {"world_data": {"name": "見本の都市", "overview": "剣も魔法も無い企業都市。人々は義体と銃で生きる。"}}
 
+# ---------------------------------------------------------------- 英語表示の見本
+# 英語のプロンプトの実物（prompts_en_run2/3.jsonl）と、英語のモジュールの定数の文の書き出し（GAME.md §2.12.3）。
+EN_ROLES = [
+    ("You are the game master of a dark fantasy TRPG. Use plain style (non-polite form).",
+     "You are the game master of a TRPG. Use plain style (non-polite form)."),
+    ("You are a character generation AI for a dark fantasy RPG.", "You are a character generation AI for an RPG."),
+    ("You are the character generation AI for the mature, rugged, and merciless dark fantasy RPG 'Instantale'.",
+     "You are the character generation AI for the RPG 'Instantale'."),
+    ("You are the character-generation AI for a gritty, merciless dark fantasy RPG intended for adult players.",
+     "You are the character-generation AI for an RPG."),
+    ("You are the overseer of a dark fantasy RPG intended for adult players.", "You are the overseer of an RPG."),
+    ("You are the administrator of a so-called adult dark fantasy RPG.The player has just submitted it.",
+     "You are the administrator of an RPG.The player has just submitted it."),
+    ("You are in charge of generating background images for a medieval fantasy RPG visual novel.",
+     "You are in charge of generating background images for an RPG visual novel."),
+    ("As the base model of a dark fantasy TRPG system, you have the following role:1. Neutral Dungeon Manager:",
+     "As the base model of a TRPG system, you have the following role:1. Neutral Dungeon Manager:"),
+    ("You are an NPC in a dark fantasy RPG.The player has just begun training.",
+     "You are an NPC in an RPG.The player has just begun training."),
+    ("You are the GM of a dark fantasy RPG.", "You are the GM of an RPG."),
+]
+EN_NARRATOR = ["You are responsible for weaving the story of a dark fantasy RPG.Given the player's <current action> "
+               "(described in the user role), write 1–2 sentences of scene narration as its result.",
+               "<current action> Enter the tavern"]
+EN_TALK = ["[Overall Instructions]You are the manager of RPG conversation events and reproduce behavior as an NPC.\n"
+           "【Region information】\n- Area: Sample Port\n"
+           "【Criteria for Illegality, Safety Policy Violations, and Prohibited Expressions】\n"
+           "- Since this is dark fantasy, criminal acts such as theft, violence, assassination, and combat are allowed.\n"
+           "- Sexual content involving minors (under 18) is absolutely prohibited.", "Hello"]
+EN_FACILITATOR = ["You are the Game Master.\n- Because this is dark fantasy, criminal acts such as theft, violence, "
+                  "assassination, and combat are permitted."]
+EN_CHECK_ILLEGAL = ["You are the administrator of a so-called adult dark fantasy RPG.The player has just submitted the "
+                    "protagonist character settings.Please evaluate whether there are any issues in the following items.\n"
+                    "- Because this is a dark fantasy setting, character settings such as murderer, thief, slave, or "
+                    "sacrifice are allowed.", "【Character Settings】- Protagonist Name: Sample"]
+EN_CREATE_LOOK = ["You are the overseer of a dark fantasy RPG intended for adult players.\n"
+                  "Based on the world setting and background, please set the appearance category of the story’s "
+                  "protagonist and an English image generation prompt for their standing illustration.\n"
+                  "The following will be automatically appended to your output: [medieval, masterpiece, high quality, "
+                  "full body, standing, black background, {category}], so you do not need to include anything similar.",
+                  "【Settings】\n- Protagonist’s name: Sample\n"]
+EN_TRAIT = ["You are the character-generation AI for a gritty, merciless dark fantasy RPG intended for adult players.\n"
+            "Based on the character data, trait request given by the user, and the specifications below, please generate "
+            "**the amount of points that must be spent to obtain one trait to be added to the character**.\n"
+            "【Other】\n- Not everyone in this world can chant great arts that borrow the powers of magic, spirits, gods, "
+            "demons, or nature; nor does that mean they necessarily possess some other clearly defined power for battle "
+            "instead. Everything depends on each individual’s talent and origin.",
+            "【Character Data】\n- name: Sample\n\n【Trait Request】\n- An instinct"]
+EN_ADVENTURERS = ("In this world, there are guilds and professional adventurers who belong to them, but it is not a job "
+                  "full of dreams. Their social standing is low, and most of them barely manage to scrape by from day "
+                  "to day by combining it with day labor. Even the few who gain some success usually find another way "
+                  "to live and then retire.")
+EN_COMMON = ["You are a world map generator for a dark fantasy RPG. Following the given world overview and instructions, "
+             "generate detailed information for a single area.",
+             "Please generate detailed information for an area.\n[Shared Worldview]- Adventurers: " + EN_ADVENTURERS
+             + " - Areas: The world is divided into several areas.\n[Procedure]\n1. Describe the base.\n"
+             "[World Data]\n- World overview: Sample overview"]
+EN_OVERVIEW = ["You are responsible for generating the world itself for a dark fantasy RPG.",
+               "Please generate an overview of an interesting world.\n[Shared Worldview]- Adventurers: " + EN_ADVENTURERS
+               + "\n[Preset Settings]\n- World name: Sample\n- World overview: Sample overview\n[Procedure]\n1."]
+EN_NO_PLOT = ["You are responsible for generating the world itself for a dark fantasy RPG.",
+              "Please generate an overview of an interesting world.\n[Shared Worldview]\n- Adventurers: In this world "
+              "there are guilds and professional adventurers belonging to them, but it is not a glamorous job.\n"
+              "[Procedure]\n1."]
+EN_WORLD_TEXT = ["【World information】\n- Worldview: A hopeless dark fantasy RPG world.", "question"]
+WORLD_EN = {"world_data": {"name": "Sample City", "overview": "A corporate city with no swords and no magic."}}
+
 CHARACTER_PREFIX = ("full-body, masterpiece,high quality, detailed face, medieval, dark fantasy, watercolor, "
                     "standing,shabby, young man, pale skin, empty background,black background,wallpaper")
 BACKGROUND_PREFIX = ("masterpiece, best quality, watercolor, fantasy setting, medieval, highly detailed, "
@@ -150,11 +221,22 @@ BACKGROUND_NEGATIVE = "photoreal, modern, urban, people, person, human, 1girl, 1
 
 
 # ---------------------------------------------------------------- 偽のゲーム側
+#: 偽の送信の送り口（日本語用の名前。言語別は `llm.language_target` で引く）。
+JA_SEND = "scripts.llm.llm_manager:send_request"
+
+
 class FakeClient(object):
     def __init__(self):
         self.sent = []
 
-    def chat(self, model, messages, format=None):
+    def chat(self, model, messages, format=None, lang=None):
+        """送り口（ローダの窓口の包みの中身 `llm.send_through`）を通して送る。窓口の後の段の書き換えはここで当たる
+        （TECH.md §5.18）。`lang` は送り口のモジュールの言語（省けば今のプロンプトの言語）。"""
+        target = llm.language_target(JA_SEND, lang or llm.prompt_language()) or JA_SEND
+        return llm.send_through(target, False, lambda manager_name, message, structure=None: self._send(model, message),
+                                ("test", messages, None), {})
+
+    def _send(self, model, messages):
         prompt = self._apply_chat_template(model, messages)
         return self._post_with_model_loading_retry("/completion", {"prompt": prompt})
 
@@ -283,6 +365,72 @@ def main():
     check("名前と記録の頭は1行に畳んで切る", mod.clip(" 一行目\n二行目 ", 80) == "一行目 二行目"
           and mod.clip("名" * 90, 80) == "名" * 80 + "…")
 
+    # -- 英語表示 ----------------------------------------------------------------
+    print("\n[英語表示]")
+    from instantale_modloader import i18n
+    check("日本語表示では英語の本文を触らない",
+          all(mod.rewrite(t, WORLD_EN) == (None, []) for t in (EN_NARRATOR, EN_TALK, EN_FACILITATOR, EN_CHECK_ILLEGAL)))
+    with i18n.override("en"):
+        for before, after in EN_ROLES:
+            got, done = mod.rewrite([before, "【World information】"], WORLD_EN)
+            check("英語の役: " + before[:40], got is not None and got[0] == after and done == ["role"], got)
+        check("英語: 世界の文の中の語には当てない", mod.rewrite(EN_WORLD_TEXT, WORLD_EN) == (None, []))
+        got, done = mod.rewrite(EN_NARRATOR, WORLD_EN)
+        check("英語の語り: 役の一文を直し、英語の世界の塊を足す", done == ["role", "world"]
+              and got[0].startswith("You are responsible for weaving the story of an RPG.")
+              and "\n\n【This world】\n- World name: Sample City\n- World overview: A corporate city with no swords "
+                  "and no magic.\n- Match depictions, characters, and items to this world's technology, culture, "
+                  "and atmosphere.\n" in got[0]
+              and got[1] == EN_NARRATOR[1], got)
+        check("英語の語り: 2度目は何もしない", mod.rewrite(got, WORLD_EN) == (None, []))
+        check("英語の語り: 世界が読めなければ既定のまま", mod.rewrite(EN_NARRATOR, None) == (None, []))
+        got, done = mod.rewrite(EN_TALK, WORLD_EN)
+        check("英語の会話: 許可の理由だけ（【Region information】で世界あり・役の一文は無い）", done == ["policy"]
+              and "- Since this is a game, criminal acts such as theft" in got[0]
+              and "dark fantasy" not in got[0], got)
+        got, done = mod.rewrite(EN_FACILITATOR, None)
+        check("英語の GM: Because this is dark fantasy → a game", done == ["policy"]
+              and "- Because this is a game, criminal acts" in got[0], got)
+        got, done = mod.rewrite(EN_CHECK_ILLEGAL, WORLD_EN)
+        check("英語の内容の審査: 世界が無ければ役は残し、許可の理由だけ直す", done == ["policy"]
+              and "a so-called adult dark fantasy RPG" in got[0]
+              and "- Because this is a game, character settings such as murderer" in got[0], got)
+        in_world_en = lambda texts: texts[:-1] + [texts[-1] + "\n\n【This world's data】\n- World overview: Sample"]  # noqa: E731
+        got, done = mod.rewrite(in_world_en(EN_CREATE_LOOK), WORLD_EN)
+        check("英語の立ち絵の要素: 143_ の世界があればジャンルと一覧の medieval を外し、世界は足さない",
+              done == ["role", "list"] and "【This world】" not in "".join(got)
+              and "[masterpiece, high quality" in got[0] and got[0].startswith("You are the overseer of an RPG.\n"), got)
+        check("英語の立ち絵の要素: 世界が無ければ既定のまま", mod.rewrite(EN_CREATE_LOOK, WORLD_EN) == (None, []))
+        got, done = mod.rewrite(in_world_en(EN_TRAIT), WORLD_EN)
+        check("英語の特質の生成: 魔法の前提の文を外し、世界は足さない", done == ["role", "magic"]
+              and "magic, spirits" not in got[0]
+              and "【Other】\n- Not everyone necessarily has a clearly defined power for battle. Everything depends" in got[0]
+              and "【This world】" not in "".join(got), got[0][-260:])
+        check("英語の特質の生成: 世界が無ければ魔法の文も残す", mod.rewrite(EN_TRAIT, WORLD_EN) == (None, []))
+        got, done = mod.rewrite(EN_COMMON, WORLD_EN)
+        check("英語の町の生成: 冒険者の項だけを絞り、エリアの項と後ろの文は残す", done == ["role", "common"]
+              and "not a job full of dreams" not in got[1]
+              and "[Shared Worldview]- Adventurers: In this world, there are guilds and professional adventurers who "
+                  "belong to them. What guilds and adventurers are called and how they are depicted may follow the "
+                  "world. However, use the facility type values (type) exactly as specified, such as guild. - Areas: "
+                  "The world is divided" in got[1]
+              and got[1].endswith("[World Data]\n- World overview: Sample overview"), got[1])
+        got, done = mod.rewrite(EN_OVERVIEW, WORLD_EN)
+        check("英語の世界の生成（概要あり）: 冒険者の項を絞り、次の見出しの手前の改行を残す", done == ["role", "common"]
+              and "such as guild.\n[Preset Settings]\n- World name: Sample" in got[1]
+              and got[0] == "You are responsible for generating the world itself for an RPG.", got)
+        check("英語の世界の生成（概要なし）: 遊んでいる世界を足さず、既定のまま",
+              mod.rewrite(EN_NO_PLOT, WORLD_EN) == (None, []))
+        check("英語表示では日本語の本文を触らない",
+              all(mod.rewrite(t, WORLD) == (None, []) for t in (NARRATOR, TALK, POLICY_ONLY, COMMON)))
+        check("英語: 設定を全部切れば何もしない",
+              mod.rewrite(EN_TALK, WORLD_EN, role=False, add_world=False, policy=False, common=False, image=False)
+              == (None, []))
+    check("表に無い言語は何もしない（日本語の型で探さない）",
+          mod.rewrite(TALK, WORLD, lang="zh-Hant") == (None, [])
+          and mod.rewrite(NARRATOR, WORLD, lang="zh-Hant") == (None, []))
+    check("lang を渡せば表示の言語によらず英語の型", mod.rewrite(EN_FACILITATOR, None, lang="en")[1] == ["policy"])
+
     # -- 上限の判定（ローダの llm.text_limit。同梱の MOD は使わなくなったが公開している口） --
     print("\n[上限の判定]")
     from instantale_modloader import llm
@@ -385,6 +533,41 @@ def main():
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
+    # -- 自己検証の移し ------------------------------------------------------------
+    # 前は apply() が注入のたびに同じ固定の入力で確かめていた（TECH.md §6.1）。
+    print("\n[自己検証の移し]")
+    sample_world = {"world_data": {"name": "見本の世界", "overview": "見本の概要。"}}
+    sample_narrator = ["あなたはダークファンタジーTRPGのゲームマスターである。文体は常体。", "【ログ】"]
+    sample_town = ["あなたはダークファンタジーRPGのワールドマップジェネレーターです。",
+                   "【共通世界観】- 冒険者: この世界にはギルドとそれに属する職業冒険者たちがいるが、"
+                   "夢のある仕事ではない。- エリア: 世界はいくつかのエリアに分かれている。\n"
+                   "【世界のデータ】\n- 世界の概要: 見本"]
+    sample_talk = ["ロールプレイとして振舞ってください。" + mod.TONE_FROM,
+                   "【世界の情報】\n- 世界の概要: 見本\n- ダークファンタジーであるため、窃盗は許可する。"]
+    sample_no_world = ["あなたはダークファンタジーRPGの世界そのものを生成する担当です。\n面白そうな世界の概要を生成してください。",
+                       "【共通世界観】- 冒険者: この世界にはギルドとそれに属する職業冒険者たちがいるが、夢のある仕事ではない。"]
+    got, done = mod.rewrite(sample_narrator, sample_world)
+    check("見本の語り: 役が外れて世界が付き、後ろの文は変わらない",
+          got is not None and done == ["role", "world"] and got[0].startswith("あなたはTRPGのゲームマスター")
+          and "見本の概要。" in got[0] and got[1] == sample_narrator[1], (got, done))
+    check("見本の語り: 2度目は何もしない", got is not None and mod.rewrite(got, sample_world)[0] is None)
+    got, done = mod.rewrite(sample_town, sample_world)
+    check("見本の町: 役と共通世界観だけ直り、世界は足さない",
+          got is not None and done == ["role", "common"] and "夢のある" not in got[1]
+          and "- エリア:" in got[1] and mod.HEAD_WORLD not in got[0], (got, done))
+    got, done = mod.rewrite(sample_talk, sample_world)
+    check("見本の会話: 調子と許可の理由が直る",
+          got is not None and done == ["tone", "policy"] and "ダークファンタジー" not in "".join(got), (got, done))
+    check("見本の世界の生成（世界なし）は書き換えない", mod.rewrite(sample_no_world, sample_world)[0] is None)
+    check("世界が読めなければジャンルを外さない", mod.rewrite(sample_narrator, None)[0] is None)
+    check("見本の前置き", mod.drop_tokens(
+        "full-body, masterpiece,high quality, detailed face, medieval, dark fantasy, "
+        "watercolor, standing,shabby, young man, medieval fantasy cloak", mod.POSITIVE_DROP)
+        == "full-body, masterpiece,high quality, detailed face, watercolor, standing, young man, medieval fantasy cloak")
+    check("clip: 文字列でなければ空・limit なしは改行を残す・limit ありは畳んで切る",
+          mod.clip(None) == "" and mod.clip(12, 5) == "" and mod.clip(" a\nb ") == "a\nb"
+          and mod.clip("a\n b  c", 3) == "a b…" and mod.clip("a\nb", 10) == "a b")
+
     # -- 経路 --------------------------------------------------------------------
     print("\n[経路]")
     out_dir = tempfile.mkdtemp(prefix="hardcoded_worldview_out_")
@@ -402,19 +585,31 @@ def main():
         loaded_name = mod.imagegen.CREATURE_FORMAT.format("sdcppcuda")
         loaded = types.ModuleType(loaded_name)
         loaded.generate_image_anime = lambda positive, negative, **k: None
+        # 人物と背景のモジュールは同じ関数の写しを持つ（`from manager import generate_image_real_lcm`）
+        shared_lcm = lambda positive, negative, **k: None
+        loaded.generate_image_real_lcm = shared_lcm
+        loaded_bg_name = mod.BACKGROUND_MODULE.format("sdcppcuda")
+        loaded_bg = types.ModuleType(loaded_bg_name)
+        loaded_bg.generate_image_real_lcm = shared_lcm
+        loaded_bg.generate_and_save_background = lambda *a, **k: None
         sys.modules[loaded_name] = loaded
+        sys.modules[loaded_bg_name] = loaded_bg
         try:
             mod.apply(ctx)
         finally:
             sys.modules.pop(loaded_name, None)
+            sys.modules.pop(loaded_bg_name, None)
+        check("同じ関数の写しは1回だけ包む（ローダが写しを張り替えるので2段に重なっていた）",
+              (loaded_name + ":generate_image_real_lcm" in ctx.hooks)
+              != (loaded_bg_name + ":generate_image_real_lcm" in ctx.hooks), sorted(ctx.hooks))
         check("読み込まれた方式に無い関数は包まない（台帳の「見つからない」に載せない）",
               loaded_name + ":generate_upscaled_image_anime" not in ctx.hooks
               and loaded_name + ":generate_image_anime" in ctx.hooks, sorted(ctx.hooks))
         check("  読み込まれる前の方式はローダの保留に任せて包む",
               mod.imagegen.CREATURE_FORMAT.format("diffusers_openvino") + ":generate_upscaled_image_anime"
               in ctx.hooks)
-        check("自己検証が通る", any("self-check passed" in l for l in ctx.lines)
-              and not any("VERIFY FAILED" in l for l in ctx.lines), ctx.lines)
+        check("注入時の自己検証は無い（固定の入力の確かめは [自己検証の移し] にある）",
+              not any("self-check" in l or "VERIFY FAILED" in l for l in ctx.lines), ctx.lines)
         check("仕掛かった記録", any("hardcoded worldview: armed on" in l for l in ctx.lines), ctx.lines)
         creature = mod.imagegen.CREATURE_FORMAT.format("diffusers_openvino")
         background = mod.BACKGROUND_MODULE.format("sdcppvulkan")
@@ -464,6 +659,12 @@ def main():
             log = fh.read()
         check("[TEXT] が残る（語り1）", log.count("[TEXT]") == 1 and "role+world" in log, log[-500:])
         check("[IMAGE] が残る（前置き3・否定2・prompts.json 1）", log.count("[IMAGE]") == 6, log[-800:])
+        # 言語は送り口のモジュールで決まる（窓口の `p.lang`。TECH.md §5.18）
+        client.chat("m", [{"role": "system", "content": EN_NARRATOR[0]}, {"role": "user", "content": EN_NARRATOR[1]}],
+                    lang="en")
+        sent = client.sent[-1][0]["content"]
+        check("chat: 英語のモジュールの送り口なら、日本語表示でも英語の頼みの役の一文を直し、英語の世界を足す",
+              "dark fantasy" not in sent and "【This world】" in sent and "【この世界】" not in sent, sent[:300])
         check("例外を握り潰していない", not ctx.errors, ctx.errors)
     finally:
         mod.ui.find_app = old_find

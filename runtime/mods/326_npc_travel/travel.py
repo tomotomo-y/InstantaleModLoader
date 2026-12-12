@@ -7,6 +7,8 @@
 そのまま通せる。
 """
 
+from instantale_modloader import state as loader_state
+
 #: 旅の種類。`away` は別の街、`local` は同じ街の別の施設。
 AWAY = "away"
 LOCAL = "local"
@@ -16,7 +18,7 @@ AWAY_TYPES = ("guild", "inn")
 
 #: 主の居ない通路。同じ街の行き先にしない（GAME.md §2.7）。
 #: `free` はシーン記述エンジンが画面を持つ施設（GAME.md §2.21）で、
-#: 置いても会えるか分からないので同じく外す（実機で 4 件が引かれて気付いた）。
+#: 置いても会えるか分からないので同じく外す（VERIFICATION.md §3.53）。
 PASSAGE_TYPES = ("entrance", "exit", "ward", "location", "dungeon_location", "free")
 
 #: 街とみなす `size`（`325_` の TOWN_SIZES と同じ語彙）。
@@ -33,10 +35,11 @@ def new_bucket():
 
     `trips` は旅の途中の人、`hired` は旅先で雇われて解散待ちの人、
     `rest` は帰ってきて休んでいる人（次に出られる日）、
-    `seen` は街ごとに「街中の移動を最後に引いた日」。
+    `seen` は街ごとに「街中の移動を最後に引いた日」、
+    `returned` は帰した旅の写し（帰したことがセーブに届く前に落ちたら、次のロードで旅を戻す）。
     """
     return {"version": LEDGER_VERSION, "trips": {}, "hired": {}, "rest": {},
-            "seen": {}}
+            "seen": {}, "returned": {}}
 
 
 def table_of(bucket, name) -> dict:
@@ -66,17 +69,16 @@ def seen_of(bucket) -> dict:
     return table_of(bucket, "seen")
 
 
+def returned_of(bucket) -> dict:
+    return table_of(bucket, "returned")
+
+
 def _ordered(table, fields):
     ordered = {}
     for npc_id in sorted(table, key=lambda key: (len(str(key)), str(key))):
         row = table[npc_id]
-        if isinstance(row, dict):
-            ordered[npc_id] = {key: row[key] for key in fields if key in row}
-            for key in row:
-                if key not in fields:
-                    ordered[npc_id][key] = row[key]
-        else:
-            ordered[npc_id] = row
+        # 欄は決まった順に、知らない欄は後ろへ（ローダの `state.ordered`）
+        ordered[npc_id] = loader_state.ordered(row, fields) if isinstance(row, dict) else row
     return ordered
 
 
@@ -86,7 +88,8 @@ def order_bucket(bucket):
             "trips": _ordered(trips_of(bucket), TRIP_FIELDS),
             "hired": _ordered(hired_of(bucket), HIRED_FIELDS),
             "rest": _ordered(rest_of(bucket), REST_FIELDS),
-            "seen": _ordered(seen_of(bucket), ())}
+            "seen": _ordered(seen_of(bucket), ()),
+            "returned": _ordered(returned_of(bucket), RETURNED_FIELDS)}
 
 
 #: 旅の1行。並びは書くときの並び。
@@ -101,6 +104,10 @@ HIRED_FIELDS = ("name", "origin_area", "dest_area", "hired_day")
 
 #: 休んでいる人の1行。`until_day` 未満の日は出発の候補にしない。
 REST_FIELDS = ("name", "home_day", "until_day")
+
+
+#: 帰した旅の写しの1行。`trip` は帰す前の旅の1行そのもの。
+RETURNED_FIELDS = ("name", "home_day", "trip")
 
 
 def make_rest(name, day, rest_days):
@@ -194,7 +201,7 @@ def chance_over_days(monthly_percent, days) -> float:
 def pick_departures(rng, candidates, present, stay_min, chance):
     """出発する人を決める。
 
-    `candidates` … 条件（友好度・生存・非同行・旅に出ていない）を満たした id の並び
+    `candidates` … 条件（好感度・生存・非同行・旅に出ていない）を満たした id の並び
     `present`    … いまその街のギルドに居る（＝会話の一覧に出る）人数
     `stay_min`   … 残す人数。`present - 出発 >= stay_min` を必ず守る
     `chance`     … 1人あたりの出発確率（0..1）
@@ -280,23 +287,6 @@ def pick_spot(rng, spots):
     kinds = sorted({spot[2] for spot in here})
     kind = rng.choice(kinds)
     return rng.choice(sorted(spot for spot in here if spot[2] == kind))
-
-
-def affinity_value(relationship):
-    """`relationship["player"]["affinity"]` を int で。読めなければ None。
-
-    `relationship` は実行時の `Character.relationship` でもセーブの辞書でも同じ形
-    （GAME.md §2.25）。
-    """
-    if not isinstance(relationship, dict):
-        return None
-    player = relationship.get("player")
-    if not isinstance(player, dict):
-        return None
-    value = player.get("affinity")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return int(value)
 
 
 def format_context(template, **fields) -> str:

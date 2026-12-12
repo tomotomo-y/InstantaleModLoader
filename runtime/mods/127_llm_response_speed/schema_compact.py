@@ -309,6 +309,10 @@ def type_line(type_name, type_schema):
         return None
     properties = type_schema.get("properties")
     if not isinstance(properties, dict):
+        # 項目を持たない型（pydantic の Enum クラスが出す `{"enum": [...], "type": "string"}` など）は、
+        # 欄の型と同じ書き方で1行にする。落とすと、それを参照する欄に型の名前だけが残り、選べる値が消える
+        if any(key in type_schema for key in ("enum", "const", "anyOf", "items", "type", "$ref")):
+            return "{} = {}".format(type_name, describe_field(type_schema))
         return None
 
     required = type_schema.get("required")
@@ -426,7 +430,10 @@ EXPECTED = ('Location = {"name": string, "kind": "shop"|"inn"}\n'
 
 
 def verify():
-    """見本で正しさを確かめる。戻り値は失敗の説明（成功なら None）と縮み方の組。"""
+    """見本で正しさを確かめる。戻り値は失敗の説明（成功なら None）と縮み方の組。
+
+    固定の入力の計算なので、注入の時ではなく tools/tests/test_schema_compact.py が呼ぶ（TECH.md §6.1）。
+    """
     prompt = "出力は次の構造に従うこと: " + SAMPLE_SCHEMA + "\n以上を守ること。"
 
     # 見本は短いので、実際の長さの下限では触らないこと。

@@ -69,25 +69,13 @@ MOD を外せば街は素のまま（建物も、そこへ繋がる道も残ら�
 落ちたときの逃げ場はそちら（`ids.claim`）。
 """
 
-import contextlib
 import copy
 import os
 import sys
 
-from . import log_exc, patch, state, ui
+from . import _layered, i18n, log_exc, patch, state, ui
 
 
-#: 前に書いた定型の行の中身（種類 -> 中身）。同じ中身なら繰り返さない（`_changed`）。
-#: 注入し直すとこのモジュールごと読み直されるので空に戻り、新しいログの頭には必ず出る。
-_LAST_WRITTEN = {}
-
-
-def _changed(kind, content) -> bool:
-    """`kind` の行の中身が前に書いたものと違えば控えて True。同じなら False。"""
-    if _LAST_WRITTEN.get(kind) == content:
-        return False
-    _LAST_WRITTEN[kind] = content
-    return True
 # 保存の間だけ成り代わる辞書。名簿と同じく、反復では隠し id では引ける（`veil_plain`）。
 from .modnpc import _RosterView
 
@@ -121,8 +109,8 @@ HUB_TYPES = ("entrance", "ward")
 #: 素データの `config` の既定。実セーブの `location` は `level_of_detail` だけを持つ。
 DEFAULT_CONFIG = {"level_of_detail": 0}
 
-#: 移動のボタンの spec のクラス名（GAME.md §2.2）。
-MOVE_CLS = "MovePhaseManager"
+#: 移動のボタンの spec のクラス名（GAME.md §2.2）。名前は `ui` の1か所で持つ（ゲームの更新で変わったら1か所直す）。
+MOVE_CLS = ui.MOVE_PHASE_CLS
 
 #: 会話のボタンの spec のクラス名。ゲームは施設の選択肢の**最後**に足す。
 TALK_CLS = "DisplayTalkChoice"
@@ -167,36 +155,49 @@ def node_id_of(node):
 # --------------------------------------------------------------------------
 # 登録簿
 # --------------------------------------------------------------------------
-def registry():
-    """`{facility_id: 記録}`。書き換えてよいのはこのモジュールだけ。"""
-    reg = getattr(sys, REGISTRY_ATTR, None)
-    if not isinstance(reg, dict):
-        reg = {}
-        setattr(sys, REGISTRY_ATTR, reg)
-    return reg
+#: 控えの置き場所（`sys` の属性。注入をまたぐ）とフォルダ名。控えの読み書きは下の「控え」の節。
+STORE_ATTR = "_instantale_modfacility_store"
+STATE_DIRNAME = "modfacility"
+#: 建て直しの間だけ立つ「いまの周回の鍵」（世界×主人公。`state.playthrough_key`）。
+#: `World.__init__` の中では `app.world_dict` も `app.player` もまだ前の周回を指していることが
+#: あるので、鍵を引数の `save_data_dict` から決めて持ち回る。
+_KEY_OVERRIDE_ATTR = "_instantale_modfacility_key_override"
+
+#: 繋ぎ方は `modnpc` / `modfacility` で同じなので `state` に1つ（違うのは上の3つの名前だけ）。
+_stores = state.SysWorldStore(STORE_ATTR, STATE_DIRNAME, _KEY_OVERRIDE_ATTR)
 
 
-def _record(facility_id):
-    """その id の記録。無ければ作る。"""
-    reg = registry()
-    record = reg.get(facility_id)
-    if not isinstance(record, dict):
-        record = reg[facility_id] = {
-            "id": facility_id,
-            "layers": [],       # 積んだ順。同じ持ち主は1つだけ
-            "facility": None,   # 実体（`Facility`）
-            "built_in": None,   # その実体を組んだ世代（注入し直しで組み直すため）
-            "snapshot": None,   # 控えから読んだ素データの写し（次の spawn の材料）
-            "placed": None,     # (area_id, node_id, hub_id)
-            "logged": {},       # 持ち主 -> (世代, 層の数)。`registered` の行を書いた印
-        }
-    return record
+def _new_record(facility_id):
+    """その id の記録の初めの形。"""
+    return {
+        "id": facility_id,
+        "layers": [],       # 積んだ順。同じ持ち主は1つだけ
+        "facility": None,   # 実体（`Facility`）
+        "built_in": None,   # その実体を組んだ世代（注入し直しで組み直すため）
+        "snapshot": None,   # 控えから読んだ素データの写し（次の spawn の材料）
+        "placed": None,     # (area_id, node_id, hub_id)
+        "logged": {},       # 持ち主 -> (世代, 層の数)。`registered` の行を書いた印
+    }
 
 
-def layers(facility_id):
-    """その id に積まれている層。積んだ順。"""
-    record = registry().get(str(facility_id))
-    return list(record["layers"]) if isinstance(record, dict) else []
+#: 登録簿・控えの1件の読み書き・場面の通知・関所の確かめの本体（`modnpc` と同じ形。`_layered`）。
+#: `save_target` は下の `SAVE_TARGET` と同じ値（ここではまだ定義されていない）。
+_reg = _layered.LayeredRegistry(
+    "modfacility", REGISTRY_ATTR, INSTALLED_ATTR, _stores,
+    id_key="facility_id", obj_key="facility",
+    gate_mark="__instantale_modfacility_gate__", save_target="__main__:InstantaleApp.save_game",
+    off_text="off the town", new_record=_new_record)
+
+#: 前に書いた定型の行の中身（種類 -> 中身）。同じ中身なら繰り返さない（`_changed`）。
+#: 注入し直すとこのモジュールごと読み直されるので空に戻り、新しいログの頭には必ず出る。
+_LAST_WRITTEN = _reg.last_written
+_changed = _reg.changed
+
+#: `{facility_id: 記録}`。書き換えてよいのはこのモジュールだけ。
+registry = _reg.registry
+_record = _reg.record                # その id の記録。無ければ作る
+#: その id に積まれている層。積んだ順。
+layers = _reg.layers
 
 
 def layers_for(facility_id):
@@ -211,14 +212,8 @@ def has_layers(facility_id):
     return bool(layers(str(facility_id)))
 
 
-def entries(owner=None):
-    """登録されている id。`owner` を渡すとその MOD の分だけ。"""
-    out = []
-    for facility_id, record in registry().items():
-        if owner is None or any(layer["owner"] == owner
-                                for layer in record["layers"]):
-            out.append(facility_id)
-    return sorted(out)
+#: 登録されている id。`owner` を渡すとその MOD の分だけ。
+entries = _reg.entries
 
 
 def register(owner, facility_id=None, *, key=None, fields=None, choices=None,
@@ -233,7 +228,7 @@ def register(owner, facility_id=None, *, key=None, fields=None, choices=None,
     | `key` | MOD の中で建物を見分ける鍵 |
     | `fields` | 素データの初期値（`FACILITY_FIELDS` の項目名）。控えの写しが在ればそちらが勝つ |
     | `choices` | 建物の中の選択肢。`[{"key", "label", "on", "replaces"}, ...]` か、`fn(info)` がそれを返す |
-    | `exit_label` | 出口の文言。省くと `DEFAULT_EXIT_LABEL` |
+    | `exit_label` | 出口の文言。省くと `DEFAULT_EXIT_LABEL`。引数なしで文字列を返す関数も渡せる（出すたびに呼ぶ。今の言語の訳を出す口） |
     | `keep_inside` | 中に立ったまま保存してよいか。`True` か `fn(info) -> bool`。既定は入口へ移す |
     | `hub` | 繋ぎ先の種類。`"entrance"`（既定。街に着いてすぐの場所）か `"ward"`（入口の下の区画の1つ） |
     | `plain` | 真なら、中に立っている間だけ素データの写しを `world_dict` / `save_data_dict` に置く（`install_plain`）。ゲームが施設 id で素データを引く種類（闘技場）に |
@@ -295,27 +290,7 @@ def unregister(owner, facility_id=None, app=None, write=None):
     `facility_id` を省くとその MOD の層を全部外す。
     層が1つも残らなくなった id は、`app` を渡してあれば街から壊してから記録ごと捨てる。
     """
-    dropped = []
-    for target in ([str(facility_id)] if facility_id is not None else entries(owner)):
-        record = registry().get(target)
-        if not isinstance(record, dict):
-            continue
-        record["layers"] = [layer for layer in record["layers"]
-                            if layer["owner"] != owner]
-        dropped.append(target)
-        if not record["layers"] and app is not None:
-            try:
-                despawn(app, target, write=write)
-            except Exception:
-                log_exc("modfacility: cannot take {} off the town".format(target))
-        if app is not None:
-            _drop_persisted(app, owner, target)   # `despawn` の後
-        if record["layers"]:
-            continue
-        registry().pop(target, None)
-    if write and dropped:
-        write("modfacility: {} unregistered {}".format(owner, ", ".join(dropped)))
-    return dropped
+    return _reg.unregister(owner, facility_id, app, write, despawn, _drop_persisted)
 
 
 def purge(app=None, write=None):
@@ -324,15 +299,7 @@ def purge(app=None, write=None):
     ローダの `unload` はパッチを剥がすだけで、世界に書いた値は戻さない
     （TECH.md §3.10）。片付けたい MOD はこれを自分で呼ぶ。
     """
-    for facility_id in list(registry()):
-        if app is not None:
-            try:
-                despawn(app, facility_id, write=write)
-            except Exception:
-                log_exc("modfacility: cannot take {} off the town".format(facility_id))
-    registry().clear()
-    if write:
-        write("modfacility: the registry is empty")
+    _reg.purge(app, write, despawn)
 
 
 def forget(write=None):
@@ -480,11 +447,55 @@ def node_with(area, facility_id):
     return None
 
 
+def note_loading(app, save_data_dict):
+    """読み込んでいるセーブの立ち位置（土地とノード）を控える。控えたものを返す。
+
+    世界を組み立てている間、`app.player` は前の周回の主人公か None で、立ち位置の拠り所にならない。
+    そこで建てると土地の先頭のノードに落ち、セーブの `current_node` と食い違った
+    （ゲームは `current_node` で施設を引くので、出た先の店の売買が `KeyError` で落ちた）。
+    控えは `app.player` が入れ替わるまで効く（ゲームは世界を組んだ直後に主人公を作り直す）。
+    最初の保存でも捨てる（`forget_loading`）。
+    """
+    player = save_data_dict.get("player_data") if isinstance(save_data_dict, dict) else None
+    hint = None
+    if isinstance(player, dict):
+        area_id, node_id = player.get("current_area"), player.get("current_node")
+        if area_id not in (None, "") and node_id not in (None, ""):
+            hint = {"area": str(area_id), "node": str(node_id),
+                    "player": getattr(app, "player", None)}
+    _state()["loading"] = hint
+    return hint
+
+
+def forget_loading():
+    """読み込み中の立ち位置の控えを捨てる。"""
+    _state()["loading"] = None
+
+
+def loading_node(app, area):
+    """読み込んでいるセーブが主人公の居場所だと言うノード。
+
+    読み込み中でない・別の土地・そのノードが引けないときは None（呼ぶ側は今までの決め方に落ちる）。
+    """
+    hint = _state().get("loading")
+    if not hint or app is None or area is None:
+        return None
+    if getattr(app, "player", None) is not hint["player"]:
+        forget_loading()        # 主人公が作り直された。ここからは実体の立ち位置が拠り所
+        return None
+    if ui.area_id_of(area) != hint["area"]:
+        return None
+    for node in ui.nodes_of(area):
+        if node_id_of(node) == hint["node"]:
+            return node
+    return None
+
+
 def node_here(app, area, node_id=None):
     """いま拠り所にすべきノード。読めなければ None。
 
     **1つの土地が同じ形のノードを2つ以上持つ世界がある**
-    （実機。カスティアは入口・区画・役場・宿を持つノードを2つ持っていた）。
+    （実機。土地F2は入口・区画・役場・宿を持つノードを2つ持っていた）。
     ノードどうしは繋がっていないので、
     プレイヤーが歩いている側と違うノードに建てると**どこからも入れない**。
 
@@ -492,6 +503,7 @@ def node_here(app, area, node_id=None):
     プレイヤーがいま立っている施設が在るノード。
     **`current_area` は見ない** ― ロードの途中では前の世界のプレイヤーが
     残っていることがあり、そこから当てると別の街のノードを選びうる。
+    同じ理由で、読み込みの間はセーブの言うノードを主人公より先に見る（`loading_node`）。
     """
     if area is None:
         return None
@@ -499,6 +511,9 @@ def node_here(app, area, node_id=None):
         for node in ui.nodes_of(area):
             if node_id_of(node) == str(node_id):
                 return node
+    loading = loading_node(app, area)
+    if loading is not None:
+        return loading
     return node_with(area, player_facility_id(app)) if app is not None else None
 
 
@@ -529,9 +544,11 @@ def hub_of(area, app=None, node_id=None):
     土地の先頭のノードから探すと、ノードが2つある街で
     プレイヤーの居ない側に建つ（実機）。
     """
-    node, facility = hub_in_node(node_here(app, area, node_id))
-    if facility is not None:
-        return node, facility
+    here = node_here(app, area, node_id)
+    if here is not None:
+        # ノードが分かっているなら、そこに入口が無くても他のノードへ探しに行かない
+        # （行けないノードに繋ぐと、どこからも入れない建物になる。`misplaced` が防ぐ事故）
+        return hub_in_node(here)
     for node in ui.nodes_of(area):
         entrance_id = getattr(node, "entrance_facility", None)
         if entrance_id is None:
@@ -621,10 +638,15 @@ def misplaced(app, area, node, facility_id):
     """プレイヤーの行けないノードに建っているか。
 
     ノードどうしは繋がっていないので、**別のノードに在る建物には入れない**
-    （実機。ノードが2つあるカスティアで、買った家へ入る道がどこにも出なかった）。
+    （実機。ノードが2つある土地F2で、買った家へ入る道がどこにも出なかった）。
     居場所が読めないときは動かさない（読めないことを理由に壊さない）。
     中に立っているときも動かさない（足元を崩さない）。
+    読み込みの間はセーブの言うノードで決める（主人公はまだ前の周回のもので、足元もまだ無い）。
     """
+    loading = loading_node(app, area)
+    if loading is not None:
+        return node is not None and node_id_of(loading) != node_id_of(node) \
+            and hub_in_node(loading)[1] is not None
     here = player_facility_id(app)
     if not here or str(here) == str(facility_id):
         return False
@@ -678,6 +700,10 @@ def spawn(app, facility_id, area_id, *, node_id=None, hub_id=None, world=None,
                   "moving it to node {!r}".format(
                       facility_id, node_id_of(found_node),
                       node_id_of(node_here(app, area))))
+        if not record.get("placed"):
+            # 控えの置き場所が空（`forget` / `restore_world` の途中など）だと despawn は何も外さず、
+            # 古い建物を残したまま別のノードにもう1軒建てる。見つけた場所を控えてから壊す
+            record["placed"] = (str(area_id), node_id_of(found_node), "")
         despawn(app, facility_id, world=world, write=write)
         node_id = hub_id = None
     wanted = node_here(app, area)
@@ -1062,99 +1088,24 @@ def strip_plain_from(data):
 # --------------------------------------------------------------------------
 # 控え
 # --------------------------------------------------------------------------
-STORE_ATTR = "_instantale_modfacility_store"
-STATE_DIRNAME = "modfacility"
-#: 建て直しの間だけ立つ「いまの周回の鍵」（世界×主人公。`state.playthrough_key`）。
-#: `World.__init__` の中では `app.world_dict` も `app.player` もまだ前の周回を指していることが
-#: あるので、鍵を引数の `save_data_dict` から決めて持ち回る。
-_KEY_OVERRIDE_ATTR = "_instantale_modfacility_key_override"
-
-
-#: 繋ぎ方は `modnpc` / `modfacility` で同じなので `state` に1つ（違うのは上の3つの名前だけ）。
-_stores = state.SysWorldStore(STORE_ATTR, STATE_DIRNAME, _KEY_OVERRIDE_ATTR)
+# 置き場所の名前（`STORE_ATTR` / `STATE_DIRNAME` / `_KEY_OVERRIDE_ATTR`）と `_stores` は「登録簿」の節。
 bind_store = _stores.bind           # 控えを今の世代の `ctx` に繋ぐ（`install` が毎回呼ぶ）
 store = _stores.store               # 控え。`install` がまだなら None（控えずに動く）
 _current_key = _stores.current_key
 _bucket = _stores.bucket            # `(周回の鍵, 控え)` か `(None, None)`
 _jsonable = state.jsonable
 
+#: `with modfacility.keyed(key):` の間、控えをその周回の鍵で読み書きする（`modnpc.keyed` と対で使う）。
+keyed = _reg.keyed
 
-@contextlib.contextmanager
-def keyed(key):
-    """`with modfacility.keyed(key):` の間、控えをその周回の鍵で読み書きする。
-
-    `World.__init__` を MOD が直に包み、orig の後で `spawn` を呼ぶと、
-    ローダの関所（`world_init`）が立てた鍵はもう消えていて、控えは `app` から決めた鍵
-    （前の周回のことがある）へ書かれる。鍵を引数の `save_data_dict` から決めて
-    （`state.playthrough_key_of_dict`）ここで立てれば、読んでいる周回へ書ける。
-    抜けるときは入る前の値へ戻す（入れ子にしても外側の鍵を消さない）。
-    鍵が空なら何も立てない。`modnpc.keyed` と対で使う。
-    """
-    missing = object()
-    previous = getattr(sys, _KEY_OVERRIDE_ATTR, missing)
-    if isinstance(key, str) and key:
-        setattr(sys, _KEY_OVERRIDE_ATTR, key)
-    try:
-        yield key
-    finally:
-        if previous is missing:
-            try:
-                delattr(sys, _KEY_OVERRIDE_ATTR)
-            except AttributeError:
-                pass
-        else:
-            setattr(sys, _KEY_OVERRIDE_ATTR, previous)
-
-
-def _persist(app, owner, facility_id, **changes):
-    """1軒ぶんの控えを書く。`snapshot=`（素データの写し）／`spawned=`／`place=`。
-
-    控えの形は
-    `{持ち主: {id: {"snapshot": {...}, "spawned": bool, "place": [エリア, ノード, 繋ぎ先]}}}`。
-    """
-    if not owner:
-        return False
-    key, bucket = _bucket(app)
-    if key is None:
-        return False
-    entry = bucket.setdefault(owner, {}).setdefault(
-        str(facility_id), {"snapshot": None, "spawned": False, "place": None})
-    if "snapshot" in changes:
-        entry["snapshot"] = copy.deepcopy(changes["snapshot"])
-    if "spawned" in changes:
-        entry["spawned"] = bool(changes["spawned"])
-    if "place" in changes:
-        entry["place"] = list(changes["place"]) if changes["place"] else None
-    return store().save(key, bucket)
-
-
-def _drop_persisted(app, owner, facility_id):
-    key, bucket = _bucket(app)
-    if key is None:
-        return False
-    owned = bucket.get(owner)
-    if not isinstance(owned, dict) or str(facility_id) not in owned:
-        return False
-    owned.pop(str(facility_id), None)
-    if not owned:
-        bucket.pop(owner, None)
-    return store().save(key, bucket)
-
-
-def _persisted_entry(app, owner, facility_id):
-    key, bucket = _bucket(app)
-    if key is None:
-        return None
-    owned = bucket.get(owner)
-    entry = owned.get(str(facility_id)) if isinstance(owned, dict) else None
-    return entry if isinstance(entry, dict) else None
-
-
-def _layer_of(owner, facility_id):
-    for layer in layers(str(facility_id)):
-        if layer["owner"] == owner:
-            return layer
-    return None
+# 1軒ぶんの控えの読み書き。控えの形は
+# `{持ち主: {id: {"snapshot": {...}, "spawned": bool, "place": [エリア, ノード, 繋ぎ先]}}}`。
+# `snapshot` は素データの写し。
+_persist = _reg.persist
+_put_entry = _reg.put_entry
+_drop_persisted = _reg.drop_persisted
+_persisted_entry = _reg.persisted_entry
+_layer_of = _reg.layer_of
 
 
 #: 写しに入れない項目。置き場所は `place` の控えが持ち、接続は建て直しで張り直す。
@@ -1217,7 +1168,9 @@ def snapshot_all(app, write=None):
     正規の施設はゲームがセーブに書く。MOD の施設はそこに出さないので、
     同じ時点で同じ中身をこちらが控える（名前・説明・主・`config`）。
     """
-    done = []
+    # 写しを全軒ぶん控えに入れてから1回だけ書き出す（1軒ごとに書くと控えのファイル全体を軒数ぶん書き直す）。
+    key, bucket = _bucket(app)
+    taken = []
     for facility_id, record in list(registry().items()):
         if not is_mod_facility(facility_id) or record.get("facility") is None:
             continue
@@ -1229,13 +1182,39 @@ def snapshot_all(app, write=None):
             write("modfacility: snapshot of {}: {} value(s) not jsonable, dropped: {}".format(
                 facility_id, len(dropped), ", ".join(dropped[:6])))
         record["snapshot_dropped"] = dropped
-        if _persist(app, owner_of_id(facility_id), facility_id, snapshot=snap):
-            done.append(facility_id)
+        owner = owner_of_id(facility_id)
+        if key is None or not owner:
+            continue
+        _put_entry(bucket, owner, facility_id, {"snapshot": snap})
+        taken.append(facility_id)
+    done = taken if taken and store().save(key, bucket) else []
     # 控えは保存のたびに取るが、行は写した顔ぶれが変わったときだけ書く。
     # ゲームは行動のたびに保存するので、毎回書くと行動の数だけ同じ行が並んでいた。
     if write and done and _changed("snapshot", tuple(done)):
         write("modfacility: snapshot of {} taken".format(", ".join(done)))
     return done
+
+
+def _bring_back_config(facility, snapshot, write=None):
+    """控えの `config` を、もう建っている実体へ戻す。
+
+    持ち主の MOD が世界の読み込みの中で先に建てると（`331_` の `apply_holdings`）、
+    その時点では控えをまだ読んでおらず、`config` は既定のまま建つ。
+    `spawn` は建っている実体をそのまま返すので、そのままでは次の保存（`snapshot_all`）が
+    空の `config` で控えを上書きし、闘技場の `current_phase` / `enemy_data` が消える（VERIFICATION.md §3.126）。
+    実体の辞書は入れ替えない（売買や試合の写しが同じ辞書を指している。`install_plain`）。
+    """
+    saved = snapshot.get("config") if isinstance(snapshot, dict) else None
+    config = getattr(facility, "config", None)
+    if not isinstance(saved, dict) or not isinstance(config, dict):
+        return
+    changed = [key for key, value in saved.items() if config.get(key) != value]
+    if not changed:
+        return
+    config.update(copy.deepcopy(saved))
+    if write:
+        write("modfacility: brought back the saved config of {} ({})".format(
+            getattr(facility, "id", "?"), ", ".join(str(key) for key in changed)))
 
 
 def restore_world(app, world=None, save_data_dict=None, write=None):
@@ -1271,8 +1250,9 @@ def restore_world(app, world=None, save_data_dict=None, write=None):
                 spot = entry.get("place")
                 if entry.get("spawned") and isinstance(spot, (list, tuple)) and spot:
                     spot = (list(spot) + ["", "", ""])[:3]
-                    spawn(app, facility_id, spot[0], node_id=spot[1],
-                          hub_id=spot[2], world=world, write=write)
+                    built = spawn(app, facility_id, spot[0], node_id=spot[1],
+                                  hub_id=spot[2], world=world, write=write)
+                    _bring_back_config(built, record["snapshot"], write)
                 done.append((owner, facility_id))
     if write and done:
         write("modfacility: restored {} entr(y/ies) from the state of {!r}".format(
@@ -1350,6 +1330,12 @@ class Fac(object):
 
     def config_set(self, key, value):
         config = self._get("config")
+        facility = self.facility
+        if isinstance(config, dict) and facility is not None and getattr(facility, "config", None) is config:
+            # 建っている施設の config は書き足す（辞書を入れ替えない）。plain の施設は実体と素データの写しが
+            # 同じ辞書を持つ前提で、入れ替えるとゲームが写しへ書いた試合の進みが実体に届かなくなる（`install_plain`）
+            config[key] = value
+            return True
         config = dict(config) if isinstance(config, dict) else {}
         config[key] = value
         return self._set("config", config)
@@ -1383,33 +1369,15 @@ def fire(site, app, facility_id, *, facility=None, args=None, world=None,
 
     フックの例外は飲む（1本の MOD の失敗で関所を止めない）。
     飲んだことはローダのログに残す。
+    `info` は `{"site", "app", "facility_id", "facility", "args", "world", "owner"}`。
     """
-    results = []
-    for layer in layers_for(facility_id):
-        fn = (layer.get("on") or {}).get(site)
-        if not callable(fn):
-            continue
-        info = {"site": site, "app": app, "facility_id": str(facility_id),
-                "facility": facility, "args": args, "world": world,
-                "owner": layer["owner"]}
-        try:
-            results.append((layer["owner"], fn(info)))
-        except Exception:
-            log_exc("modfacility: {} hook of {} on {} failed".format(
-                site, layer["owner"], facility_id))
-            if write:
-                write("WARN modfacility: {} hook of {} on {} failed".format(
-                    site, layer["owner"], facility_id))
-    return results
+    return _reg.fire(site, app, facility_id, layers_for(facility_id), facility,
+                     args=args, world=world, write=write)
 
 
 def fire_all(site, app, *, args=None, world=None, write=None):
     """登録されている全部の施設に同じ場面を通知する。`on["world"]` 用。"""
-    results = []
-    for facility_id in list(registry()):
-        results.extend(fire(site, app, facility_id, args=args, world=world,
-                            write=write))
-    return results
+    return _reg.fire_all(fire, site, app, args=args, world=world, write=write)
 
 
 # --------------------------------------------------------------------------
@@ -1871,6 +1839,7 @@ def restore(app, hidden, *, write=None):
 MARK = "mod_facility"
 
 #: 出口の既定の文言。層が `exit_label` で変えられる。
+#: ゲームの選択肢と同じ字なので、ボタンに書くときはゲームの訳の表で引く（`i18n.game`）。値は原文のまま。
 DEFAULT_EXIT_LABEL = "出る"
 
 SCREEN_ATTR = "_instantale_modfacility_screen"
@@ -1884,19 +1853,16 @@ PRESS_DO = "do"
 
 def _state():
     """塗り直しと押下の控え。注入をまたぐ（`sys` に置く）。"""
-    found = getattr(sys, _STATE_ATTR, None)
-    if not isinstance(found, dict):
-        found = {"retry": False, "acting": False,
-                 # こちらが起こした「建物へ入る」移動の控え。
-                 # ゲームは自分で足した施設をよく知らないので、
-                 # 移動の後に `player.location` が書き換わらないことがある。
-                 "entered": None,
-                 # 最後に書いた居場所（変わったときだけ1行書くため）。
-                 "where": None,
-                 # 最後に書いた「足さなかった理由」（同上）。
-                 "blocked": None}
-        setattr(sys, _STATE_ATTR, found)
-    return found
+    return state.process_store(_STATE_ATTR, {
+        "retry": False, "acting": False,
+        # こちらが起こした「建物へ入る」移動の控え。
+        # ゲームは自分で足した施設をよく知らないので、
+        # 移動の後に `player.location` が書き換わらないことがある。
+        "entered": None,
+        # 最後に書いた居場所（変わったときだけ1行書くため）。
+        "where": None,
+        # 最後に書いた「足さなかった理由」（同上）。
+        "blocked": None})
 
 
 def screen_of():
@@ -1909,6 +1875,23 @@ def _screen(screen=None):
     return screen if screen is not None else screen_of()
 
 
+def exit_label_of(layer):
+    """層の出口の文言。関数なら呼んで引き直す。無い・空・投げた・文字列以外なら None。
+
+    文字列を渡した層は今までどおりその文字列（真でない値は無いものとして扱う）。
+    """
+    label = layer.get("exit_label")
+    if callable(label):
+        try:
+            label = label()
+        except Exception:
+            log_exc("modfacility: the exit_label of {} failed".format(layer.get("owner")))
+            return None
+        if not isinstance(label, str):
+            return None
+    return label or None
+
+
 def choices_of(app, facility_id, screen=None, write=None):
     """その建物の中の選択肢。`[{"key", "label", "on", "owner"}, ...]`。
 
@@ -1916,10 +1899,9 @@ def choices_of(app, facility_id, screen=None, write=None):
     宣言が関数なら、その時点の状態で組ませる（`fn(info)`）。
     """
     out = []
-    exit_label = DEFAULT_EXIT_LABEL
+    exit_label = i18n.game(DEFAULT_EXIT_LABEL)
     for layer in layers_for(facility_id):
-        if layer.get("exit_label"):
-            exit_label = layer["exit_label"]
+        exit_label = exit_label_of(layer) or exit_label
         declared = layer.get("choices")
         if callable(declared):
             info = {"site": "choices", "app": app,
@@ -1964,8 +1946,9 @@ def our_labels(app):
         if isinstance(name, str) and name:
             labels.add(name)
         for layer in layers_for(facility_id):
-            if layer.get("exit_label"):
-                labels.add(layer["exit_label"])
+            label = exit_label_of(layer)
+            if label:
+                labels.add(label)
         # 宣言が関数でも、いま組めばその文言が出る。
         # 文言に額のような動く部分（`売上を受け取る(1,848G)`）があると、
         # 焼かれたときの文言と今の文言が違って前方一致でも拾えないので、
@@ -1981,15 +1964,15 @@ def our_labels(app):
                         labels.add(head)
         except Exception:
             log_exc("modfacility: cannot list the labels of {}".format(facility_id))
+    # 原文と今の言語の訳の両方（別の言語で焼かれた出口も掃除できるように）
     labels.add(DEFAULT_EXIT_LABEL)
+    labels.add(i18n.game(DEFAULT_EXIT_LABEL))
     return sorted(labels)
 
 
 def is_facility_screen(buttons):
-    """施設の選択肢の画面か（ゲームの移動のボタンが1つでもある）。"""
-    if not isinstance(buttons, list):
-        return False
-    return any(ui.spec_cls_name(entry) == MOVE_CLS for entry in buttons)
+    """施設の選択肢の画面か。判定の本体は `ui.is_facility_screen`。"""
+    return ui.is_facility_screen(buttons)
 
 
 #: ゲームが施設の**最初の画面**に並べる入口の spec。
@@ -2003,8 +1986,8 @@ def is_facility_screen(buttons):
 BUSY_FLAGS = ui.BUSY_FLAGS
 
 
-#: 戦闘の旗。ゲームはこれを下ろし忘れる経路を持っている（`107_` の表）。
-BATTLE_FLAGS = ("in_battle", "in_boss_battle", "in_colosseum_battle")
+#: 戦闘の旗。ゲームはこれを下ろし忘れる経路を持っている（`107_` の表）。表はローダの1か所（`ui.BATTLE_FLAGS`）。
+BATTLE_FLAGS = ui.BATTLE_FLAGS
 
 
 def game_is_busy(app):
@@ -2013,8 +1996,9 @@ def game_is_busy(app):
     ゲームは会話の最中も施設の入口（`売買する` など）を選択肢に残す。
     画面の中身だけでは見分けられないので旗で見る（実機。
     自分の店で主人と話している最中に `売上を受け取る` と `出る` が並んだ）。
+    読み方は `ui.busy_flags` と同じ（旗を表の順に真偽で読む）。
     """
-    return [flag for flag in BUSY_FLAGS if getattr(app, flag, False)]
+    return ui.busy_flags(app, BUSY_FLAGS)
 
 
 def battle_leftovers(app, busy):
@@ -2303,10 +2287,9 @@ def declared_offer(app, view):
     here = inside(app)
     if not here and stranded(app):
         facility_id = player_facility_id(app)
-        label = DEFAULT_EXIT_LABEL
+        label = i18n.game(DEFAULT_EXIT_LABEL)
         for layer in layers_for(facility_id):
-            if layer.get("exit_label"):
-                label = layer["exit_label"]
+            label = exit_label_of(layer) or label
         return [choices.Choice(label, place=choices.at(max(len(buttons) - 1, 0)),
                                on_press=_on_press(PRESS_EXIT, facility_id, ""))]
     if not can_add_here(app, buttons):
@@ -2586,10 +2569,8 @@ BG_ID_TARGET = "__main__:InstantaleApp.change_background_image_from_location_id"
 PHASE_END_TARGETS = ("__main__:VacationEndManager.execute",)
 
 
-def installed():
-    """関所の状態。`{"generation", "owner", "targets"}` か、立っていなければ None。"""
-    done = getattr(sys, INSTALLED_ATTR, None)
-    return done if isinstance(done, dict) else None
+#: 関所の状態。`{"generation", "owner", "targets"}` か、立っていなければ None。
+installed = _reg.installed
 
 
 def gate_is_live():
@@ -2600,19 +2581,7 @@ def gate_is_live():
     前の世代の建物が街に残ったまま関所だけが無いことがある。
     `spawn` はここが真でなければ建てない（`modnpc` が実機で踏んだのと同じ理由）。
     """
-    try:
-        _owner, _name, current = patch.resolve(SAVE_TARGET)
-    except (LookupError, AttributeError):
-        return False
-    for _ in range(32):
-        if current is None:
-            return False
-        if getattr(current, "__wrapper_of__", None) == SAVE_TARGET \
-                and getattr(current, "__instantale_modfacility_gate__", False) \
-                and getattr(current, patch.GENERATION_MARK, None) == patch._generation:
-            return True
-        current = getattr(current, "__original__", None)
-    return False
+    return _reg.gate_is_live()
 
 
 def install(ctx, write=None):
@@ -2656,6 +2625,7 @@ def _install(ctx, write):
         # 控えは先に作って `hide` に埋めさせる。途中で投げても、そこまでに
         # 外したもの（選択肢・写し・立ち位置）は後ろの `restore` が戻す。
         hidden = {}
+        forget_loading()          # 保存まで来たら読み込みは済んでいる
         try:
             fire_all("save", self, args={"phase": "hide"}, write=write)
             snapshot_all(self, write=write)   # ゲームの保存と同じ時点で素データを写す
@@ -2688,7 +2658,14 @@ def _install(ctx, write):
         **立ち位置を検めるのは建て直した後**。
         戻ってきた建物の中に居るぶんには何もせず、
         街に無い施設を指しているときだけ入口へ直す（そのままではロードで落ちる）。
+
+        セーブの立ち位置は `orig` の前に控える。ほかの MOD が `World.__init__` の後で建てるのが
+        この関数の内側でも外側でも、同じノードに建つ（`note_loading`）。
         """
+        try:
+            note_loading(app, save_data_dict)
+        except Exception:
+            log_exc("modfacility: cannot note where the save stands")
         result = orig(self, save_data_dict, app, *args, **kwargs)
         key = state.playthrough_key_of_dict(save_data_dict, None)
         with keyed(key):

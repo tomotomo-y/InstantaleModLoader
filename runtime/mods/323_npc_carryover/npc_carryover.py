@@ -17,11 +17,7 @@ r"""別の世界から書き出した NPC を、この世界のロード時に1�
 
 この MOD が触るのは**動いているゲームの中の辞書**で、
 ファイルとしてのセーブが書かれるのはプレイヤーが保存したとき。
-ロードしてそのままゲームを終えると、置いた NPC は消える。
-
-> 実機: 素データは
-> `save_data_dict['npcs']` に入ったが、保存せずに終えたので
-> `savedata.json` は 43人のままだった。
+ロードしてそのままゲームを終えると、置いた NPC は消える（VERIFICATION_LOG.md §2.81）。
 
 予約を「果たした」ことにするのは置いた瞬間だが、
 **保存されたかどうかは別に控える**（`saved`）。
@@ -81,13 +77,16 @@ import io
 import json
 import os
 import random
-import sys
 
 import instantale_modloader as loader
-from instantale_modloader import choices, frames, loads, npcs, state as loader_state, ui
+from instantale_modloader import choices, frames, i18n, loads, npcs, saving, state as loader_state, ui
 from instantale_modloader.npcs import make_npc
 
 from . import carryover
+
+#: ゲーム内の知らせの訳（`lang/<言語>.json`。TECH.md §5.17）。
+#: 予約に残す見送りの理由（`reason`）と関係の印はデータなので訳さない。
+t = i18n.translator(__file__)
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
 #      `tools/check_mods.py` が AST で突き合わせる）------------------------
@@ -109,73 +108,66 @@ LOAD_KINDS = (loads.LOAD, loads.NEW_GAME)
 #: 置けないエリアの `size`。
 DUNGEON_SIZE = "dungeon"
 
-#: 初対面に戻すときの関係（実セーブの語彙。`320_` と同じ形）。
+#: 初対面に戻すときの関係（実セーブの語彙）。
+#: `affinity_text` は配列の形で持つ（文字列でも配列でもゲームは読む。GAME.md §2.25.1）。
 FRESH_RELATIONSHIP = {"player": {"affinity": 0,
                                  "affinity_text": ["警戒心がある"],
                                  "relationship": ["初対面"],
                                  "conversation_count": 0}}
 
-#: 記憶の置き場（`311_` と `403_` の `state/` のフォルダ名）と zip の中の鍵。
-MEMORY_STORES = (("npc_profiles", "profile"),
-                 ("npc_social_memory", "social"))
 
-#: `MEMORY_STORES` のうち、相手の id を鍵に持つほう（付け替えが要る）。
+def fresh_relationship():
+    """`FRESH_RELATIONSHIP` の深い写しの、感情と関係の語をゲームの訳（`i18n.game`）にしたもの。
+
+    英語の世界のセーブの関係は英語で書かれる（`Wary` / `Stranger`。TECH.md §5.17）。
+    日本語の世界では `FRESH_RELATIONSHIP` と同じ中身。
+    """
+    data = json.loads(json.dumps(FRESH_RELATIONSHIP))
+    for record in data.values():
+        for key in ("affinity_text", "relationship"):
+            if isinstance(record.get(key), list):
+                record[key] = [i18n.game(word) for word in record[key]]
+    return data
+
+#: `carryover.MEMORY_STORES` のうち、相手の id を鍵に持つほう（付け替えが要る）。
 SOCIAL_KEY = "social"
 
 #: ゲームの保存。ここを通ったら、置いた NPC はファイルにも残る。
-SAVE_TARGET = "__main__:InstantaleApp.save_game"
+SAVE_TARGET = saving.TARGET   # ローダの窓口 `saving` が1枚だけ包む
 
-ARRIVED = "{name}が旅の末に{where}へ流れて来たらしい。"
-SKIPPED = "{name}はこの世界に同名の人物が居るため現れなかった。"
-DEAD = "{name}は元の世界で既に亡くなっているため現れなかった。"
+ARRIVED = i18n.mark("{name}が旅の末に{where}へ流れて来たらしい。")
+SKIPPED = i18n.mark("{name}はこの世界に同名の人物が居るため現れなかった。")
+DEAD = i18n.mark("{name}は元の世界で既に亡くなっているため現れなかった。")
+#: 知らせの `{name}` に入れる名前の括り。
+QUOTED_NAME = i18n.mark("「{name}」")
+#: 知らせの `{where}`。「〈エリア名〉の〈施設名〉」。
+PLACE = i18n.mark("{area}の{spot}")
+#: エリアの名前が読めなかったときの `{area}`。
+SOMEWHERE = i18n.mark("どこかの町")
 
 #: 仲間の印（`relationship.player.relationship`。GAME.md §2.18）。持ち込むときに外す。
+#: 外すときはゲームの訳の表の形の全部（`i18n.game_forms`）と比べる。英語の世界の語は測っていない（表に行が無い）。
 PARTY_MARK = "同行中"
 
 #: 施設の名前が読めなかったときに `{where}` の後ろへ入れる語。
 #: 鍵は `carryover.PLACEABLE_TYPES`。
 #: 名前が在るならそちらを出す（「灰の交易都市の灯り亭」であって
 #: 「灰の交易都市の宿」ではない）。
-KIND_WORDS = {"guild": "ギルド", "inn": "宿"}
+KIND_WORDS = {"guild": i18n.mark("ギルド"), "inn": i18n.mark("宿")}
 
 #: 世代をまたいで持つものの置き場（TECH.md §3.5）。
 #:
 #: `apply()` は1プロセスで何度も呼ばれる。
-#: 閉包に持たせると、注入し直した瞬間に前の世代の中身が消える。
-#: 実機の1回目がまさにその形だった ―
-#: ロード（14:03:37）で言付けを積んだ後、画面が出る前に再注入（14:03:39）が
-#: 走り、新しい世代の空のリストが読まれた（`out/modloader.log`）。
+#: 閉包に持たせると、注入し直した瞬間に前の世代の中身が消える
+#: （ロードの後、画面が出る前に注入し直しが走ることがある。VERIFICATION_LOG.md §2.81）。
 #: 到着の知らせは**ロードの後・最初の選択肢の組み直し**まで持ち越すものなので、
 #: その間に世代が変わっても残る場所に置く。
 STORE_ATTR = "_instantale_npc_carryover"
 
 
-def area_size(app, area_id):
-    """土地の種類。実行時の `Area.size` は読めないのでセーブ側から（GAME.md §2.7。`326_` と同じ）。"""
-    for attr in ("save_data_dict", "world_dict"):
-        container = getattr(app, attr, None)
-        if not isinstance(container, dict):
-            continue
-        holders = [container]
-        inner = container.get("world_data")
-        if isinstance(inner, dict):
-            holders.append(inner)
-        for holder in holders:
-            areas = holder.get("areas")
-            entry = areas.get(str(area_id)) if isinstance(areas, dict) else None
-            size = entry.get("size") if isinstance(entry, dict) else None
-            if isinstance(size, str) and size:
-                return size
-    return str(frames.attr(ui.world_areas(app).get(str(area_id)), "size", "") or "")
-
-
 def _store():
-    """世代をまたぐ入れ物。プロセスに1つ。"""
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"words": []}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    """世代をまたぐ入れ物。プロセスに1つ（足りない鍵と型の変わった鍵だけ埋める。TECH.md §3.5）。"""
+    return loader_state.process_store(STORE_ATTR, {"words": []})
 
 
 def apply(ctx):
@@ -196,7 +188,8 @@ def apply(ctx):
         """
         found = []
         for area_id, area in (ui.world_areas(app) or {}).items():
-            if area_size(app, area_id) == DUNGEON_SIZE:
+            # 実行時の `Area.size` は読めないので、セーブ側から引くローダの1か所に任せる（GAME.md §2.7）。
+            if ui.area_size(app, area_id) == DUNGEON_SIZE:
                 continue
             for node in ui.nodes_of(area):
                 for key, facility in ui.facilities_of(node).items():
@@ -215,8 +208,7 @@ def apply(ctx):
         （実データ 33件中2件）。そこだけ宿が2倍出ることになる。
         土地 → 種別 → 施設 の順なら、**どの土地でもギルドと宿が半々**になる。
 
-        旅の者としてやって来る設定なので、宿に居ても不自然ではない
-        （ギルドを優先していた版は、素のデータでは宿が一度も選ばれなかった。§9.1）。
+        旅の者としてやって来る設定なので、宿に居ても不自然ではない（VERIFICATION.md §3.44）。
         """
         spots = placeable_spots(app)
         if not spots:
@@ -235,11 +227,11 @@ def apply(ctx):
         その町にギルドが1つでも「どこの」が伝わらないため。
         名前を持たない施設も居るので、読めなければ種別の語で埋める。
         """
-        where = frames.attr(area, "name", "") or "どこかの町"
+        where = frames.attr(area, "name", "") or t(SOMEWHERE)
         spot = frames.attr(facility, "name", "")
         if not isinstance(spot, str) or not spot.strip():
-            spot = KIND_WORDS.get(kind, "宿")
-        return "{}の{}".format(where, spot)
+            spot = t(KIND_WORDS.get(kind, KIND_WORDS["inn"]))
+        return t(PLACE, area=where, spot=spot)
 
     # ================================================== 項目を整える
     def drop_belongings(fields):
@@ -319,12 +311,13 @@ def apply(ctx):
         元の世界で仲間だった人は `['同行中']` のまま出ている。
         置き先では仲間の名簿に居ないのに、エリア移動の分岐はこの配列だけを読む（GAME.md §2.18）。
         """
-        player = (fields.get("relationship") or {}).get("player")
-        marks = player.get("relationship") if isinstance(player, dict) else None
-        if not isinstance(marks, list) or PARTY_MARK not in marks:
+        player = npcs.player_row(fields)
+        marks = player.get("relationship") if player is not None else None
+        party_marks = i18n.game_forms(PARTY_MARK)
+        if not isinstance(marks, list) or not any(mark in party_marks for mark in marks):
             return
-        kept = [mark for mark in marks if mark != PARTY_MARK]
-        player["relationship"] = kept or list(FRESH_RELATIONSHIP["player"]["relationship"])
+        kept = [mark for mark in marks if mark not in party_marks]
+        player["relationship"] = kept or list(fresh_relationship()["player"]["relationship"])
         write("    relationship: dropped {!r}".format(PARTY_MARK))
 
     def prepare(app, package, inherit, world):
@@ -345,7 +338,7 @@ def apply(ctx):
         fields.pop("initial_location", None)
         fields["display_position_in_battle"] = None
         if not inherit.get("relationship", INHERIT_RELATIONSHIP):
-            fields["relationship"] = json.loads(json.dumps(FRESH_RELATIONSHIP))
+            fields["relationship"] = fresh_relationship()
         drop_party_mark(fields)
         if not inherit.get("life_log", INHERIT_LIFE_LOG):
             fields["life_log"] = []
@@ -390,17 +383,16 @@ def apply(ctx):
         置き先に同じ名前の人物が居ればその id へ付け替え、
         居なければその項は落とす。
 
-        名前で引くのはこの MOD 全体の前提と同じ ―
-        取り込みの可否も名前の一致で決めている（§5・§6 手順1）。
+        名前で引くのはこの MOD 全体の前提と同じで、
+        取り込みの可否も名前の一致で決めている（`bring_in`）。
         置き先に同名の別人が居る場合は、その別人に関係が付く。
         名前より確かな手がかりがセーブに無いので、ここは割り切る。
         """
         relations = record.get("relations")
         if not isinstance(relations, dict) or not relations:
             return record, 0
-        from instantale_modloader.npcs import save_npcs
         by_name = {}
-        for other_id, other in save_npcs(app).items():
+        for other_id, other in npcs.save_npcs(app).items():
             name = other.get("name") if isinstance(other, dict) else None
             if isinstance(name, str) and name:
                 by_name.setdefault(name, str(other_id))
@@ -426,7 +418,7 @@ def apply(ctx):
         相手が入っていなければ何もしない（空のフォルダを作らない。TECH.md §3.11）。
         """
         done = []
-        for dirname, key in MEMORY_STORES:
+        for dirname, key in carryover.MEMORY_STORES:
             record = package.extra.get(key)
             if not isinstance(record, dict):
                 continue
@@ -469,8 +461,7 @@ def apply(ctx):
     # ================================================== 予約を果たす
     def placed_name(app, npc_id):
         """置いた後の名前。読めなければ空文字。"""
-        from instantale_modloader.npcs import save_npcs
-        record = save_npcs(app).get(str(npc_id))
+        record = npcs.save_npcs(app).get(str(npc_id))
         name = record.get("name") if isinstance(record, dict) else None
         return name if isinstance(name, str) else ""
 
@@ -489,8 +480,7 @@ def apply(ctx):
 
     def names_in_world(app):
         """いま世界に居る名前。素データから採る（実行時の名簿より確か）。"""
-        from instantale_modloader.npcs import save_npcs
-        return {npc.get("name") for npc in save_npcs(app).values()
+        return {npc.get("name") for npc in npcs.save_npcs(app).values()
                 if isinstance(npc, dict) and npc.get("name")}
 
     def bring_in(app, row, world):
@@ -503,17 +493,17 @@ def apply(ctx):
             write("  {}: cannot read {}".format(row.get("name"), path))
             return False, ""
         name = package.name
-        if (package.npc.get("config") or {}).get("is_dead"):
+        if npcs.is_dead(package.npc):
             # 元の世界で死んでいた（`config['is_dead']`。GAME.md §2.22）。生き返らせない。
             row["status"] = carryover.SKIPPED
             row["reason"] = "死亡"
             write("  {}: skipped; they are dead in the original world".format(name))
-            return False, DEAD.format(name="「{}」".format(name))
+            return False, t(DEAD, name=t(QUOTED_NAME, name=name))
         if name in names_in_world(app):
             row["status"] = carryover.SKIPPED
             row["reason"] = "同名の人物が居る"
             write("  {}: skipped; the world already has that name".format(name))
-            return False, SKIPPED.format(name="「{}」".format(name))
+            return False, t(SKIPPED, name=t(QUOTED_NAME, name=name))
 
         spot = pick_spot(app)
         if spot is None:
@@ -561,8 +551,8 @@ def apply(ctx):
         row["placed_facility"] = facility_id
         write("  {}: placed as {} at area {} / facility {} ({})".format(
             name, npc_id, area_id, facility_id, kind))
-        return True, ARRIVED.format(name="「{}」".format(name),
-                                    where=where_text(area, facility, kind))
+        return True, t(ARRIVED, name=t(QUOTED_NAME, name=name),
+                       where=where_text(area, facility, kind))
 
     def unsaved(app, rows, world):
         """置いたが保存されずに終わった予約。`pending` に戻した数を返す。
@@ -598,10 +588,14 @@ def apply(ctx):
 
     def run(app, world, label):
         """この世界に予約されているものを全部果たす。"""
-        rows = carryover.load_pending(state_dir)
+        try:
+            rows = carryover.load_pending(state_dir, strict=True)
+        except carryover.PendingUnreadable as exc:
+            write("WARN {}: the reservations cannot be read ({}); nothing brought in".format(label, exc))
+            return
         returned = unsaved(app, rows, world)
-        if returned:
-            carryover.save_pending(state_dir, rows)
+        if returned and not carryover.save_pending(state_dir, rows):
+            write("WARN {}: could not write the reservations back".format(label))
         mine = [row for row in rows
                 if row.get("status") == carryover.PENDING
                 and row.get("target_world") == world]
@@ -617,55 +611,78 @@ def apply(ctx):
                 continue
             if said:
                 words.append(said)
-        carryover.save_pending(state_dir, rows)
+        if not carryover.save_pending(state_dir, rows):
+            write("WARN {}: could not record the placed reservations".format(label))
         if ANNOUNCE and words:
             pending_words.extend(words)
 
     # ================================================== フック
     def on_load(call):
-        self, label = call.obj, call.label
+        # 例外は窓口 `loads` が記録する（TECH.md §3.3.21）。
+        app, label = call.app, call.label
+        if app is not None:
+            world = loader_state.world_key(app)
+            if world and world != loader_state.UNKNOWN_WORLD:
+                run(app, world, label)
+            else:
+                write("{}: the world has no name yet; "
+                      "nothing brought in".format(label))
+
+    owner = ctx.mod_name or "323_npc_carryover"
+    loads.on(owner, ctx, LOAD_KINDS, after=on_load, write=write)
+
+    def new_game_before(call):
+        """新しい主人公を始める前に、その世界で置いた予約を「終了」にする（`carryover.end_reservations`）。"""
+        world = getattr(call, "world", None)
+        if not world:
+            return
         try:
-            app = (self if getattr(self, "world_dict", None) is not None
-                   else ui.find_app())
-            if app is not None:
-                world = loader_state.world_key(app)
-                if world and world != loader_state.UNKNOWN_WORLD:
-                    run(app, world, label)
-                else:
-                    write("{}: the world has no name yet; "
-                          "nothing brought in".format(label))
-        except Exception:
-            ctx.log_exc("npc carryover: the load hook failed")
+            rows = carryover.load_pending(state_dir, strict=True)
+        except carryover.PendingUnreadable as exc:
+            write("WARN {}: the reservations cannot be read ({}); none ended".format(world, exc))
+            return
+        ended = carryover.end_reservations(
+            rows, world, datetime.datetime.now().isoformat(timespec="seconds"))
+        if not ended:
+            return
+        if carryover.save_pending(state_dir, rows):
+            write("{}: a new protagonist started; ended {} placed reservation(s): {}".format(
+                world, len(ended), "、".join(ended)))
+        else:
+            write("WARN {}: could not end the placed reservations".format(world))
 
-    loads.on(os.path.basename(getattr(ctx, "mod_dir", "") or "") or "323_npc_carryover", ctx, LOAD_KINDS, after=on_load, write=write)
+    # 同じ持ち主の登録は差し替わるので、`on_load`（後の処理）とは別の名で登録する。
+    loads.on(owner + ":new_game", ctx, (loads.NEW_GAME,), before=new_game_before, write=write)
 
-    @ctx.wrap(SAVE_TARGET, required=False, safe=True)
-    def save_game(orig, self, *args, **kwargs):
-        """保存が済んだら、置いた予約に印を付ける。
+    def save_after(call):
+        """保存が済んだら、置いた予約に印を付ける（ローダの窓口 `saving`）。
 
         ここを通るまでは、置いた NPC はメモリの中にしか居ない。
         """
-        result = orig(self, *args, **kwargs)
+        app = call.app
+        world = loader_state.world_key(app) if app is not None else ""
         try:
-            app = (self if getattr(self, "save_data_dict", None) is not None
-                   else ui.find_app())
-            world = loader_state.world_key(app) if app is not None else ""
-            rows = carryover.load_pending(state_dir)
-            stamped = []
-            for row in rows:
-                if (row.get("status") == carryover.PLACED
-                        and row.get("target_world") == world
-                        and not row.get("saved")):
-                    row["saved"] = datetime.datetime.now().isoformat(
-                        timespec="seconds")
-                    stamped.append(row.get("name"))
-            if stamped:
-                carryover.save_pending(state_dir, rows)
+            rows = carryover.load_pending(state_dir, strict=True)
+        except carryover.PendingUnreadable as exc:
+            write("WARN save: the reservations cannot be read ({}); not stamped".format(exc))
+            return
+        stamped = []
+        for row in rows:
+            if (row.get("status") == carryover.PLACED
+                    and row.get("target_world") == world
+                    and not row.get("saved")):
+                row["saved"] = datetime.datetime.now().isoformat(
+                    timespec="seconds")
+                stamped.append(row.get("name"))
+        if stamped:
+            if carryover.save_pending(state_dir, rows):
                 write("saved: {} now live in {}".format(
                     "、".join(str(name) for name in stamped), world))
-        except Exception:
-            ctx.log_exc("npc carryover: cannot record the save")
-        return result
+            else:
+                write("WARN save: could not stamp {} as saved".format(
+                    "、".join(str(name) for name in stamped)))
+
+    saving.on(owner, ctx, after=save_after, write=write)
 
     def refresh_choice_buttons(self, _buttons):
         # 言付けはロードの直後ではなく、画面が出来てから出す。

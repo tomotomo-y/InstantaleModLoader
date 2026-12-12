@@ -24,8 +24,10 @@ r"""MOD 同梱の設定画面（`mod.json` の `"tool"`）が共有する土台�
     _ROOT = os.environ.get("IML_ROOT") or ""
     for _tools in ([os.path.join(_ROOT, "tools")] if _ROOT else []) + [
             os.path.normpath(os.path.join(MOD_DIR, os.pardir, os.pardir, os.pardir, "tools"))]:
-        if os.path.isfile(os.path.join(_tools, "modtool.py")) and _tools not in sys.path:
-            sys.path.insert(0, _tools)
+        if os.path.isfile(os.path.join(_tools, "modtool.py")):     # 見つかった最初の候補で止める
+            if _tools not in sys.path:
+                sys.path.insert(0, _tools)
+            break
 
     import modtool
 
@@ -40,11 +42,36 @@ r"""MOD 同梱の設定画面（`mod.json` の `"tool"`）が共有する土台�
 `MOD_DIR` をモジュール変数に持たず、全部の関数が引数で受ける。
 オフラインの検査は1プロセスで複数の `tool.py` を読み込むので、
 状態を持つと2本目が1本目の場所を掴む。
+例外は画面の言語（下）で、決めた言語はプロセスの環境変数 `IML_LANG` に置く。
+
+##### 画面の言語（TECH.md §5.17）
+
+道具の画面はゲームの表示言語（`%LOCALAPPDATA%` 側の `config.json` の `ui_setting.language`）に合わせる。
+決めるのは `use_game_language()` の1か所で、決めた言語を環境変数 `IML_LANG` に入れる。
+ゲームの外ではローダの `i18n.locale()` がこの変数を読むので、`i18n.translator` がそのまま画面の言語で引く。
+`IML_LANG` が既に在ればそれを使う（試しで言語を替えるとき。`gui.py` から開いた道具は `gui.py` が決めた値を継ぐ）。
+
+`tool.py` が自分の文を訳すときは、`import modtool` の後にこう書く。
+
+    import modtool
+
+    modtool.use_game_language(MOD_DIR)            # 言語を決め、ローダを sys.path に載せる
+    from instantale_modloader import i18n         # noqa: E402
+    t = i18n.translator(__file__)                 # 表は MOD のフォルダの lang/en.json
+
+    t("世界")                                     # 画面の文は日本語の原文をキーに引く
+    modtool.text_of(info.get("name"))             # mod.json の {"ja": …, "en": …} は画面の言語で選ぶ
+
+表を作る・揃えるのは `python tools/i18n_extract.py --init <MOD>`（MOD のフォルダの .py を全部見る）。
+`use_game_language` を呼ばずに直接起動した道具は、`IML_LANG` が無ければ日本語のまま出る。
+この土台が組む部分（題・共通のボタン・宣言の設定の欄・確認の文）は `t()` で引いてある。
+土台の文の表は `tools/lang/en.json`。
 """
 
 import io
 import json
 import os
+import re
 import sys
 
 #: 窓の大きさと位置を残す先（設定画面が自分の窓を覚えるのと同じファイル）。
@@ -52,6 +79,23 @@ GUI_CONFIG = ("settings", "gui.json")
 
 #: `gui.json` の中で道具の窓を集めている項。鍵は MOD のフォルダ名。
 WINDOW_KEY = "tool_window"
+
+#: 道具の画面の言語を渡す環境変数（ローダの `i18n.LANG_ENV` と同じ名前）。
+LANG_ENV = "IML_LANG"
+
+#: ゲームの設定ファイル（`saves.data_dir()` の直下）。API 鍵も入っているので、読むのは画面の言語の項だけ。
+GAME_CONFIG = "config.json"
+
+#: 原文の言語。言語が決まらないときもこれ。
+SOURCE_LANG = "ja"
+
+#: `mod.json` の表示名の辞書が持つもう1つの言語。原文の言語でない画面はこちらを引く。
+OTHER_LANG = "en"
+
+
+def mark(text):
+    """何もせずに `text` を返す。定数に置いた原文を `tools/i18n_extract.py` に拾わせる印（TECH.md §5.17）。"""
+    return text
 
 
 # ----------------------------------------------------------------- 名前と場所
@@ -190,6 +234,123 @@ def world_name(save, fallback="", root="", mod_dir=""):
         return fallback
 
 
+# ----------------------------------------------------------------- 画面の言語
+def game_language(data_dir):
+    """ゲームの表示言語（`data_dir` の `config.json` の `ui_setting.language`）。読めなければ空文字。
+
+    `config.json` は API 鍵も持つので、この項のほかは取り出さず、中身を出力にも記録にも書かない。
+    """
+    if not data_dir:
+        return ""
+    setting = read_json(os.path.join(data_dir, GAME_CONFIG)).get("ui_setting")
+    lang = setting.get("language") if isinstance(setting, dict) else None
+    return lang.strip() if isinstance(lang, str) else ""
+
+
+def use_game_language(mod_dir="", root=""):
+    """道具の画面の言語を決めて環境変数 `IML_LANG` に入れ、その言語コードを返す。
+
+    決める順は「`IML_LANG` → ゲームの `config.json` の `ui_setting.language` → `ja`」。
+    `IML_LANG` を先に見るのは、試しで言語を替えるためと、`gui.py` が決めた値を開いた道具に継がせるため。
+    `config.json` の置き場はローダの `saves.data_dir()`（導入先の `config.json` は使われていない）。
+    ローダは `mod_dir` か `root` から探して `sys.path` に載せる（`add_loader_path`）。
+    `mod_dir` だけ渡せば `root` は `locate()` と同じく `IML_ROOT` か MOD の3つ上。
+    表の無い言語は、ローダの決まりのまま英語の表へ落ちる（TECH.md §5.17）。
+    """
+    if mod_dir and not root:
+        root = locate(mod_dir)[0]
+    # `IML_LANG` が在るときもローダは載せた。先に return していた版では、`gui.py` から開いた道具
+    # （`IML_LANG` を継ぐ）で、手本どおりの `from instantale_modloader import i18n` が落ちた。
+    add_loader_path(root, mod_dir)
+    current = (os.environ.get(LANG_ENV) or "").strip()
+    if current:
+        return current
+    try:
+        lang = game_language(saves_module(root, mod_dir).data_dir())
+    except Exception:
+        lang = ""
+    lang = lang or SOURCE_LANG
+    os.environ[LANG_ENV] = lang
+    return lang
+
+
+def screen_language():
+    """いまの画面の言語コード（ローダの `i18n.locale()`）。ローダが引けなければ `IML_LANG` か `ja`。"""
+    try:
+        from instantale_modloader import i18n
+    except ImportError:
+        return (os.environ.get(LANG_ENV) or "").strip() or SOURCE_LANG
+    return i18n.locale()
+
+
+def label_lang():
+    """宣言の表示名（`config.normalize_decls` が `ja` と `en` に均した辞書）を引く言語。
+
+    原文の言語の画面なら `ja`、ほかは `en`（表の無い言語は英語へ落ちる決まりと揃える）。
+    `config.full_label` / `config.choice_text` / `config.choice_value` の `lang` に渡す。
+    """
+    return SOURCE_LANG if screen_language() == SOURCE_LANG else OTHER_LANG
+
+
+def text_of(table, fallback=""):
+    """`mod.json` の `{"ja": …, "en": …}` から画面の言語の文。素の文字列はそのまま。
+
+    引く順は「画面の言語 → `en` → `ja`」（ローダの `Translator.pick` と同じ）。空なら `fallback`。
+    """
+    if isinstance(table, str):
+        return table or fallback
+    if not isinstance(table, dict):
+        return fallback
+    for code in (screen_language(), OTHER_LANG, SOURCE_LANG):
+        value = table.get(code)
+        if isinstance(value, str) and value.strip():
+            return value
+    return fallback
+
+
+def t(text, /, **values):
+    """土台と `gui.py` の画面の文を画面の言語で引く（表は `tools/lang/<言語>.json`。TECH.md §5.17）。
+
+    ローダの `i18n.translator` を呼ぶたびに引く。`modtool` を import しただけではローダを掴まない
+    決まり（「ローダを引く」）なので、モジュールの先頭では作らない。ローダが引けなければ原文を埋めて返す。
+    中で作る翻訳関数を `t` と名付けているのは、`tools/i18n_extract.py` が
+    `i18n.translator(...)` を代入した名前への呼び出しを原文として拾うため。
+    """
+    try:
+        from instantale_modloader import i18n
+    except ImportError:
+        try:
+            return text.format(**values) if values and isinstance(text, str) else text
+        except (KeyError, IndexError, ValueError):
+            return text
+    t = i18n.translator(__file__)
+    return t(text, **values)
+
+
+def shown_default(decl, value, mod_dir):
+    """文字列の設定が既定値と同じなら、既定値を MOD の表で画面の言語に引いて返す。他は `value` のまま。
+
+    MOD は既定値と同じ文字列をゲームの言語で出す（`DEFAULT_… = i18n.mark(…)` と比べて `t()` で引く）ので、
+    英語の画面で日本語の既定値を見せると、ゲームに出る文と食い違う。
+    欄から読み戻すときは `stored_default` で原文へ戻す（保存する値は原文のまま）。
+    """
+    if not mod_dir or decl.get("type") != "str" or not isinstance(value, str) or value != decl.get("default"):
+        return value
+    try:
+        from instantale_modloader import i18n
+    except ImportError:
+        return value
+    return i18n.translator(mod_dir).lookup(value)
+
+
+def stored_default(decl, text, mod_dir):
+    """`shown_default` の逆。欄の字が既定値の訳と同じなら既定値（原文）を返す。他は `text` のまま。"""
+    default = decl.get("default")
+    if decl.get("type") == "str" and isinstance(default, str) and text == shown_default(decl, default, mod_dir):
+        return default
+    return text
+
+
 # ----------------------------------------------------------------- 宣言と設定
 def manifest(mod_dir):
     """`mod.json`。読めなければ `{}`。"""
@@ -300,12 +461,19 @@ def coerce_all(mod_dir, raw, root=""):
     try:
         config = config_module(root, mod_dir)
     except Exception:
-        return None, "設定の読み方が引けません"
+        return None, t("設定の読み方が引けません")
     values = {}
     for key, decl in decls(mod_dir, root).items():
-        ok, value, why = config.coerce(decl, raw.get(key))
+        value = raw.get(key)
+        if decl.get("allow_null") and decl["type"] != "str" \
+                and isinstance(value, str) and not value.strip():
+            # 空欄は未指定（`None`）。入力欄は未指定を空欄で表す（`Form.set`）。
+            # str は空文字そのものが値なので除く（`gui.SettingsDialog._ok` と同じ分け方）。
+            value = None
+        # 理由の文は画面に出すので画面の言語で受ける（`shown=True`。ログに書く経路は原文のまま）
+        ok, value, why = config.coerce(decl, value, shown=True)
         if not ok:
-            return None, "{}: {}".format(config.full_label(decl), why)
+            return None, "{}: {}".format(config.full_label(decl, label_lang()), why)
         values[key] = value
     return values, ""
 
@@ -324,6 +492,23 @@ def read_json(path):
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def json_unreadable(path):
+    """そのファイルが在るのに辞書として読めないか（一時的なロック・破損）。無ければ False。
+
+    `read_json` は読めないファイルを空の辞書として返す。開いて見せるにはそれでよいが、
+    読んだ中身を土台にして書き戻すと、ファイルに在った分を空で上書きしてしまう。
+    書く前にこれで確かめ、真なら書かない。
+    """
+    if not os.path.exists(path):
+        return False
+    try:
+        with io.open(path, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return True
+    return not isinstance(data, dict)
 
 
 def write_json(root, path, data, indent=1):
@@ -475,6 +660,10 @@ def restore_window(root, mod_dir, window, fallback="900x640"):
 
 
 # ----------------------------------------------------------------- 試聴
+#: 試聴できない環境の一言（`Preview.play` の理由と、試聴の一行の案内に同じ文を出す）。
+NO_PREVIEW = mark("この環境では試聴できません（Windows の MCI が無い）")
+
+
 class Preview(object):
     r"""選曲画面の試聴。曲を1つだけ鳴らす。
 
@@ -512,15 +701,15 @@ class Preview(object):
     def _error(self, code):
         buf = self._buffer(256)
         self._winmm.mciGetErrorStringW(code, buf, len(buf))
-        return buf.value or "MCI エラー {}".format(code)
+        return buf.value or t("MCI エラー {code}", code=code)
 
     def play(self, path):
         """鳴らす。鳴らせたら空文字、鳴らせなければ理由。"""
         self.stop()
         if not self.available:
-            return "この環境では試聴できません（Windows の MCI が無い）"
+            return t(NO_PREVIEW)
         if not path or not os.path.isfile(path):
-            return "曲のファイルがありません: {}".format(path)
+            return t("曲のファイルがありません: {path}", path=path)
         code, _ = self._send('open "{}" type mpegvideo alias {}'.format(path, self.ALIAS))
         if code:
             return self._error(code)
@@ -560,13 +749,13 @@ def preview_bar(parent, pick):
 
     preview = Preview()
     bar = ttk.Frame(parent)
-    play_button = ttk.Button(bar, text="▶ 試聴", width=8)
+    play_button = ttk.Button(bar, text=t("▶ 試聴"), width=8)
     play_button.pack(side="left")
-    stop_button = ttk.Button(bar, text="■ 停止", width=8)
+    stop_button = ttk.Button(bar, text=t("■ 停止"), width=8)
     stop_button.pack(side="left", padx=(6, 10))
     label = ttk.Label(bar, style="Faint.TLabel",
-                      text="一覧で曲を選んで「▶ 試聴」（Space でも鳴らす・止める）" if preview.available
-                      else "この環境では試聴できません（Windows の MCI が無い）")
+                      text=t("曲を選んで「▶ 試聴」か Space") if preview.available
+                      else t(NO_PREVIEW))
     label.pack(side="left", fill="x", expand=True)
     poll = {"id": None, "name": ""}
 
@@ -575,7 +764,7 @@ def preview_bar(parent, pick):
         if preview.playing():
             poll["id"] = bar.after(500, watch)
         elif poll["name"]:
-            label.configure(text="鳴り終えました: " + poll["name"])
+            label.configure(text=t("鳴り終えました: {name}", name=poll["name"]))
             poll["name"] = ""
 
     def stop():
@@ -583,14 +772,14 @@ def preview_bar(parent, pick):
             bar.after_cancel(poll["id"])
             poll["id"] = None
         if preview.path:
-            label.configure(text="止めました: " + poll["name"])
+            label.configure(text=t("止めました: {name}", name=poll["name"]))
         preview.stop()
         poll["name"] = ""
 
     def play(toggle=False):
         chosen = pick()
         if not chosen:
-            label.configure(text="一覧で曲を選んでください")
+            label.configure(text=t("一覧で曲を選んでください"))
             return
         path, name = chosen
         if toggle and preview.path and os.path.normcase(preview.path) == os.path.normcase(path):
@@ -599,10 +788,10 @@ def preview_bar(parent, pick):
         stop()
         reason = preview.play(path)
         if reason:
-            label.configure(text="鳴らせません: {}（{}）".format(name, reason.strip()))
+            label.configure(text=t("鳴らせません: {name}（{reason}）", name=name, reason=reason.strip()))
             return
         poll["name"] = name
-        label.configure(text="試聴中: " + name)
+        label.configure(text=t("試聴中: {name}", name=name))
         poll["id"] = bar.after(500, watch)
 
     play_button.configure(command=play, state="normal" if preview.available else "disabled")
@@ -659,34 +848,49 @@ def setup_theme(window, root=""):
 #  道具側は `world_settings_main(MOD_DIR)` を呼ぶだけ。
 # ==========================================================================
 
+#: 句点の後ろで行を分ける場所。閉じ括弧の前（「…。」の中）と行末では分けない。
+_SENTENCE_END = re.compile("。[ 　]*(?![」』）)\n]|$)")
+
+
+def by_sentence(text):
+    """説明の文を一文一行にする（句点の後ろで行を分ける）。
+
+    `mod.json` の説明は1段落に続けて書いてある。そのまま折り返すと文の途中で行が変わり、
+    Tk は行頭の句読点も避けないので「。」から始まる行が出る。
+    文ごとに行を分けておくと、ほとんどの文が1行に収まる。
+    """
+    return _SENTENCE_END.sub("。\n", (text or "").strip())
+
+
 def shown(value, decl=None):
     """説明に添える値の見せ方。空は（空）、真偽は ON / OFF、表示名のある選択肢は表示名、他はそのまま。
 
     空文字をそのまま出すと説明が「既定: 」で終わって、
     値が無いのか説明が切れているのか分からない。
+    未指定（`allow_null` の `None`）も同じく（空）。入力欄では空欄で表すため。
     """
     if isinstance(value, bool):
         return "ON" if value else "OFF"
-    if value == "":
-        return "（空）"
+    if value is None or value == "":
+        return t("（空）")
     if decl is not None and decl["type"] == "choice":
-        return _choice_text(decl, value)
+        return choice_text(decl, value)
     return str(value)
 
 
-def _choice_text(decl, value):
-    """choice の値 -> 画面の文字（`config.choice_text`）。
+def choice_text(decl, value):
+    """choice の値 -> 画面の文字（`config.choice_text`）。表示名は画面の言語（`label_lang`）。
 
     宣言（`decls`）を読んだ時点でローダは `sys.path` に載っているので、ここでは引くだけ。
     """
     from instantale_modloader import config
-    return config.choice_text(decl, value)
+    return config.choice_text(decl, value, label_lang())
 
 
-def _choice_value(decl, text):
-    """画面の文字 -> choice の値の文字列（`config.choice_value`）。"""
+def choice_value(decl, text):
+    """画面の文字 -> choice の値の文字列（`config.choice_value`）。`choice_text` と同じ言語で戻す。"""
     from instantale_modloader import config
-    return config.choice_value(decl, text)
+    return config.choice_value(decl, text, label_lang())
 
 
 def world_store_path(root, state_dir, mod_dir, world):
@@ -726,7 +930,30 @@ def load_world_settings(found, path, base):
             # `bool` が `int` として通るため（`True` が 1 の項目に入る）。
             if value is not None and type(value) is type(decl["default"]):
                 values[key] = value
+            elif decl.get("allow_null") and _null_world_value(decl, record, key):
+                values[key] = value
     return values
+
+
+def _null_world_value(decl, record, key):
+    """`allow_null` の項目で、型の一致だけでは拾えない控えの値を受けるか。
+
+    既定が `None` だと上の型の比べ方では何も通らず、`0.5` を書いても捨てていた。
+    そのときは宣言の型で見る（`bool` は `int` として通さない）。
+    控えに明示した `null`（この世界だけ未指定）も受ける。
+    """
+    if key not in record:
+        return False
+    value = record[key]
+    if value is None:
+        return True
+    if decl["default"] is not None:
+        return False
+    kind = decl["type"]
+    if kind == "choice":
+        return value in (decl.get("values") or ())
+    want = {"int": int, "float": float, "str": str, "bool": bool}.get(kind)
+    return want is not None and type(value) is want
 
 
 def world_record(found, base, values):
@@ -737,6 +964,39 @@ def world_record(found, base, values):
     ここ1か所に置いてある。
     """
     return dict((k, v) for k, v in values.items() if k in found and v != base.get(k))
+
+
+def shown_values(values):
+    """型のある値を、入力欄が返す形（`bool` 以外は文字列）に揃える。入力欄の値と比べる前に通す。
+
+    未指定（`allow_null` の `None`）は空欄（`Form.set` と同じ）。
+    """
+    return dict((k, v if isinstance(v, bool) else _field_text(v)) for k, v in values.items())
+
+
+def _field_text(value):
+    """入力欄に入れる文字。`None` は空欄（`str(None)` の "None" を欄に出さない）。"""
+    return "" if value is None else str(value)
+
+
+def carry_shared(was, form_world, new_shared, new_world):
+    """保存する個別設定の値。一括設定を継いでいた項目は、新しい一括設定の値を継ぐ。
+
+        was         … {"shared": 一括設定, "world": その世界の値}（保存済み・押す前）
+        form_world  … 個別設定の入力欄の値（入力欄が返す形）
+        new_shared / new_world … 入力欄から型どおりに戻した値
+
+    継いでいた項目は、保存済みの個別の値が保存済みの一括の値と同じで、個別の欄に触っていない項目。
+    個別の欄は開いたときの一括設定の値を表示したまま残るので、そのまま差分を取ると、
+    一括設定だけ変えた保存で古い値がその世界の上書きとして書かれる（§3.12.1）。
+    """
+    shown_world = shown_values(was["world"])
+    out = dict(new_world)
+    for k in out:
+        if (k in new_shared and k in was["shared"] and k in was["world"]
+                and was["world"][k] == was["shared"][k] and form_world.get(k) == shown_world[k]):
+            out[k] = new_shared[k]
+    return out
 
 
 def saved_paths(found, was, now, shared_path, world_path):
@@ -758,7 +1018,7 @@ def saved_paths(found, was, now, shared_path, world_path):
         if before != after:
             # 全部一括設定と同じになった回は、控えを書くのではなく消している。
             written.append(world_path if after
-                           else world_path + "（一括設定と同じになったので削除）")
+                           else world_path + t("（一括設定と同じになったので削除）"))
     return written
 
 
@@ -787,7 +1047,7 @@ def save_world_settings(root, path, found, base, values):
     return write_json(root, path, record, indent=2)
 
 
-def _scrollable(parent):
+def scrollable(parent):
     """縦にスクロールする枠。項目が窓に収まらない MOD（`314_` は 16 項目）のため。
 
     Canvas の中に Frame を置き、幅は Canvas に合わせ、高さは中身に任せる。
@@ -837,7 +1097,7 @@ def _scrollable(parent):
     return inner
 
 
-class _Form(object):
+class Form(object):
     """宣言から作る入力欄の一組。bool は Checkbutton、choice は Combobox、他は Entry。
 
     `note_of(key)` は項目の説明の後ろに足す一言（既定や一括設定の値）。
@@ -849,22 +1109,37 @@ class _Form(object):
     型に戻すのは保存の直前に `coerce_all` が1箇所で行う。
     入力欄ごとに型を持たせると、打ちかけの「1」を数として読もうとして
     途中の状態を弾いてしまう。
+
+    `editors` は `{設定名: 関数(親, StringVar) → 部品}`。1行の値を表で編集する項目に、
+    Entry の代わりに置く（`345_` の暦）。値は `StringVar` の文字列のままなので、保存も比較も他の項目と同じ。
+
+    `mod_dir` を渡すと、文字列の設定の既定値を MOD の表で画面の言語に引いて欄に出す（`shown_default`）。
+    `get` は訳を原文に戻すので、保存と未保存の比較は原文のまま。
     """
 
-    def __init__(self, parent, found, note_of):
+    def __init__(self, parent, found, note_of, editors=None, mod_dir=None):
         import tkinter as tk
         from tkinter import ttk
 
         self.decls = found
+        self.mod_dir = mod_dir
         self.vars = {}
+        editors = editors or {}
+        # 説明の折り返しは枠の幅に合わせる（入力欄の列の幅）。
+        # 幅を決め打つと、ウィンドウを広げても細く折れ、狭い枠では右端で切れる。
+        notes = []
+        parent.bind("<Configure>", lambda e: [
+            label.configure(wraplength=max(240, e.width - parent.grid_bbox(0, 0)[2] - 24))
+            for label in notes], add="+")
         # 1列目（入力欄）だけ伸ばす。0列目のラベルは字の幅のまま。
         parent.columnconfigure(1, weight=1)
         # 1項目で2行使う（入力欄の行と、その下の説明の行）。だから row は 2 ずつ進む。
         # 見出し（`"group"`）が変わる所では、その前に見出しの1行を挟む。
         row = 0
         group = ""
+        lang = label_lang()
         for key, decl in found.items():
-            heading = decl.get("group", {}).get("ja", "")
+            heading = decl.get("group", {}).get(lang, "")
             if heading and heading != group:
                 # 2つ目からは線も引く（`gui.SettingsDialog` と同じ見え方）。
                 if row:
@@ -875,7 +1150,7 @@ class _Form(object):
                     row=row, column=0, columnspan=2, sticky="w")
                 row += 1
             group = heading
-            ttk.Label(parent, text=decl["label"]["ja"]).grid(
+            ttk.Label(parent, text=decl["label"][lang]).grid(
                 row=row, column=0, sticky="nw", padx=(0, 12), pady=(6, 0))
             if decl["type"] == "bool":
                 var = tk.BooleanVar()
@@ -884,25 +1159,38 @@ class _Form(object):
                 # 欄には表示名（`value_labels`）を出す。値との行き来は `get` / `set`。
                 var = tk.StringVar()
                 ttk.Combobox(parent, textvariable=var,
-                             values=[_choice_text(decl, v) for v in decl["values"]],
+                             values=[choice_text(decl, v) for v in decl["values"]],
                              state="readonly").grid(row=row, column=1, sticky="ew", pady=(6, 0))
+            elif key in editors:
+                var = tk.StringVar()
+                editors[key](parent, var).grid(row=row, column=1, sticky="ew", pady=(6, 0))
+            elif decl["type"] in ("int", "float"):
+                # 数の欄は伸ばさない（数桁の値に横幅いっぱいの欄は、文字列の欄と見分けがつかない）。
+                var = tk.StringVar()
+                ttk.Entry(parent, textvariable=var, width=14).grid(row=row, column=1, sticky="w", pady=(6, 0))
             else:
                 var = tk.StringVar()
                 ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky="ew", pady=(6, 0))
             self.vars[key] = var
-            # 宣言の説明と、呼び側が足す一言を1行に繋ぐ。
-            # 空の側を落としてから繋ぐので、片方だけでも余分な空白が出ない。
-            note = " ".join(t for t in (decl["note"]["ja"], note_of(key)) if t)
+            # 宣言の説明は一文一行にし、呼び側が足す一言（既定や一括設定の値）はその下の行に置く。
+            # 説明の末尾に続けると、値を探して文を読むことになる。
+            note = "\n".join(part for part in (by_sentence(decl["note"][lang]), note_of(key)) if part)
             if note:
-                # `wraplength` は px。折り返さないと `314_` の長い説明が窓を横に広げる。
-                ttk.Label(parent, text=note, style="Faint.TLabel", wraplength=640,
-                          justify="left").grid(row=row + 1, column=1, sticky="w", padx=(0, 8))
+                # `wraplength` は px（初めの値。枠の幅が決まれば上の `<Configure>` が合わせ直す）。
+                label = ttk.Label(parent, text=note, style="Faint.TLabel", wraplength=640,
+                                  justify="left")
+                label.grid(row=row + 1, column=1, sticky="w", padx=(0, 8), pady=(0, 6))
+                notes.append(label)
             row += 2
 
     def get(self):
-        """入力欄のいまの値。`bool` 以外は文字列（`coerce_all` に渡す形）。choice は表示名を値に戻す。"""
-        return dict((key, _choice_value(self.decls[key], var.get())
-                     if self.decls[key]["type"] == "choice" else var.get())
+        """入力欄のいまの値。`bool` 以外は文字列（`coerce_all` に渡す形）。choice は表示名を値に戻す。
+
+        文字列の欄に出した既定値の訳は既定値（原文）に戻す（`stored_default`）。
+        """
+        return dict((key, choice_value(self.decls[key], var.get())
+                     if self.decls[key]["type"] == "choice"
+                     else stored_default(self.decls[key], var.get(), self.mod_dir))
                     for key, var in self.vars.items())
 
     def set(self, values):
@@ -910,18 +1198,353 @@ class _Form(object):
 
         `str()` を通すのは、`int` を `StringVar` に入れると
         Tk 側で文字列化されて `get()` の戻りと食い違うため。
+        未指定（`allow_null` の `None`）は空欄にする（`coerce_all` が空欄を `None` に戻す）。
         """
         import tkinter as tk
         for key, var in self.vars.items():
             if isinstance(var, tk.BooleanVar):
                 var.set(values[key])
+            elif values[key] is None:
+                var.set("")
             elif self.decls[key]["type"] == "choice":
-                var.set(_choice_text(self.decls[key], values[key]))
+                var.set(choice_text(self.decls[key], values[key]))
             else:
-                var.set(str(values[key]))
+                var.set(_field_text(shown_default(self.decls[key], values[key], self.mod_dir)))
 
 
-def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
+# ----------------------------------------------------------------- 設定画面の土台
+#: 下の欄に最初に出す一言。
+RESTART_NOTE = mark("ゲームを起動し直すと効きます")
+
+#: 下の欄の「既定に戻す」の字（`SettingsFooter` の `reset_label` の既定）。
+RESET_LABEL = mark("既定に戻す")
+
+#: 閉じる前に聞く文（`confirm_unsaved` の `question` の既定）。
+UNSAVED_QUESTION = mark("変更を保存してから閉じますか？")
+
+
+def default_text(text, default):
+    """引数の文が既定の原文と同じときだけ画面の言語で引く。道具が渡した文は渡したまま出す。
+
+    `RESTART_NOTE` などの既定を引数に持つ口で使う（道具が自分で訳した文を、土台の表で引き直さない）。
+    """
+    return t(default) if text == default else text
+
+
+def as_shown(values):
+    """比べるための形。`bool` 以外は文字列にする（入力欄は文字列を返すので、読んだ値と揃える）。
+
+    未指定（`None`）は空欄の "" に揃える（`Form.set` が空欄で出すので、"None" と比べると開いただけで未保存になる）。
+    """
+    return dict((key, value if isinstance(value, bool) else _field_text(value))
+                for key, value in values.items())
+
+
+def text_style(theme, padx=8, pady=6):
+    """`tk.Text` に渡す色と枠。`setup_theme` の戻り（`gui`）の配色を借りる。借りられなければ空。
+
+    文の欄は ttk ではないので、設定画面の配色が自動では乗らない。
+    """
+    palette = getattr(theme, "PALETTE", None) if theme is not None else None
+    if not isinstance(palette, dict):
+        return {}
+    style = {"background": palette.get("surface"), "foreground": palette.get("text"),
+             "insertbackground": palette.get("text"), "relief": "flat", "bd": 0,
+             "highlightthickness": 1, "highlightbackground": palette.get("control_edge"),
+             "highlightcolor": palette.get("control_edge"), "padx": padx, "pady": pady}
+    return dict((key, value) for key, value in style.items() if value is not None)
+
+
+class SettingsFooter(object):
+    """宣言の設定の出し入れと、下の欄（一言・既定に戻す・保存・閉じる）。
+
+    画面に置く欄は道具ごとに違うので、値の出し入れは2つの関数で受ける:
+
+        get_values()        画面のいまの値 `{設定名: 値}`（文字列のままでよい）
+        set_values(values)  宣言の全項目を持つ `values` を画面に入れる
+
+    宣言はあるのに画面に置いていない項目は、ファイルに在る値のまま保存する
+    （置いていない項目を `None` にすると `coerce_all` が保存を断る）。
+    比べるのは宣言の在る項目だけ。
+
+    `saved_values` は**ファイルに在る値**（`load_settings`）。これを画面に入れた直後の画面の値を
+    「未保存の変更が無い」状態として覚える（読んだ値と画面の文字の見せ方が違っても、開いた途端に未保存にならない）。
+    保存した後は、その時点の画面の値を覚え直す。
+    画面に最初に出す値が違うとき（取り込んだ直後など）は `shown_values` に渡す。そのときは開いた時点で未保存の変更になる。
+    画面を道具の側で組み終えていて値を入れ直したくないときは `fill=False`（そのときの画面の値を覚える）。
+
+    道具に独自の保存物があるときは `before_save(values)`（False を返すと保存をやめる）と
+    `extra_dirty()`（独自の保存物に未保存の変更があれば True）で足す。
+    `after_save(values)` は保存が済んだ後に呼ぶ。
+    """
+
+    def __init__(self, window, frame, mod_dir, root_dir, found, saved_values, get_values, set_values, *,
+                 shown_values=None, fill=True, note=RESTART_NOTE, missing=(), reset_label=RESET_LABEL,
+                 before_save=None, after_save=None, extra_dirty=None):
+        from tkinter import ttk
+
+        self.window = window
+        self.mod_dir = mod_dir
+        self.root_dir = root_dir
+        self.found = found
+        self.get_values = get_values
+        self.set_values = set_values
+        self.before_save = before_save
+        self.after_save = after_save
+        self.extra_dirty = extra_dirty
+        self.last = self._complete(saved_values)    # ファイルに在る値。保存のたびに差し替える
+        if fill:
+            self.set_values(self.last)
+        self.saved = as_shown(self.everything())    # 未保存の変更が無いときの画面の値
+        if fill and shown_values is not None:
+            self.set_values(self._complete(shown_values))
+        note = default_text(note, RESTART_NOTE)
+        if missing:
+            note = t("{note}  ※ 宣言が無い項目: {names}", note=note, names=", ".join(missing))
+        self.status = ttk.Label(frame, style="Faint.TLabel", text=note)
+        self.status.pack(side="left")
+        ttk.Button(frame, text=t("閉じる"), command=self.close).pack(side="right")
+        ttk.Button(frame, text=t("保存"), style="Accent.TButton", command=self.save).pack(side="right", padx=(0, 6))
+        ttk.Button(frame, text=default_text(reset_label, RESET_LABEL), command=self.reset).pack(
+            side="right", padx=(0, 12))
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        window._iml_settings_footer = self      # 検査が保存・既定に戻す・閉じるを押す
+
+    def _complete(self, values):
+        """宣言の全項目を持つ形にする。無い項目は宣言の既定。"""
+        values = values or {}
+        return dict((key, values.get(key, decl["default"])) for key, decl in self.found.items())
+
+    def store_path(self):
+        return config_module(self.root_dir, self.mod_dir).store_path(os.path.join(self.root_dir, "runtime"))
+
+    def everything(self):
+        """保存する値。画面の値に、画面に置いていない項目のファイルの値を足す。宣言の在る項目だけ。"""
+        values = dict(self.last)
+        values.update((key, value) for key, value in self.get_values().items() if key in self.found)
+        return values
+
+    def dirty(self):
+        if as_shown(self.everything()) != self.saved:
+            return True
+        return bool(self.extra_dirty and self.extra_dirty())
+
+    def save(self):
+        from tkinter import messagebox
+        import time
+
+        values, bad = coerce_all(self.mod_dir, self.everything(), self.root_dir)
+        if bad:
+            messagebox.showerror(t("設定を確かめてください"), bad, parent=self.window)
+            return False
+        if self.before_save is not None and self.before_save(values) is False:
+            return False
+        try:
+            save_settings(self.root_dir, self.mod_dir, values, strict=True)
+        except Exception as exc:
+            messagebox.showerror(t("保存に失敗しました"), "{}\n{}: {}".format(
+                self.store_path(), type(exc).__name__, exc), parent=self.window)
+            return False
+        self.last = self._complete(values)
+        self.saved = as_shown(self.everything())
+        self.status.configure(text=t("保存しました {time}  {path}", time=time.strftime("%H:%M:%S"),
+                                     path=self.store_path()))
+        if self.after_save is not None:
+            self.after_save(values)
+        return True
+
+    def reset(self):
+        """画面を宣言の既定に戻す。ファイルの値と違えば、保存するまでは未保存の変更のまま。"""
+        self.set_values(self._complete({}))
+
+    def close(self):
+        close_window(self.window, self.root_dir, self.mod_dir, self.dirty, self.save)
+
+
+def confirm_unsaved(window, dirty, save, question=UNSAVED_QUESTION):
+    """未保存の変更があれば、保存するかを聞く。続けてよければ True。
+
+    変更が無い・「いいえ」（保存せずに続ける）・「はい」で保存できた、のときに True。
+    「キャンセル」と、保存できなかったときは False。`save()` は保存できたら真を返すこと。
+    `question` は既定の文のときだけ画面の言語で引く（道具が渡した文は渡したまま）。
+    """
+    from tkinter import messagebox
+
+    if not dirty():
+        return True
+    answer = messagebox.askyesnocancel(t("未保存の変更"), default_text(question, UNSAVED_QUESTION),
+                                       parent=window)
+    if answer is None:
+        return False
+    return bool(save()) if answer else True
+
+
+def close_window(window, root_dir, mod_dir, dirty, save):
+    """道具の窓を閉じる。窓の大きさを覚え、未保存の変更があれば保存するかを聞いてから。"""
+    save_window(root_dir, mod_dir, window)
+    if confirm_unsaved(window, dirty, save):
+        window.destroy()
+
+
+class SettingsWindow(object):
+    """宣言から組む設定画面の窓。場所・設定・窓の記憶・配色・題・下の欄の枠まで。
+
+        win = modtool.SettingsWindow(MOD_DIR, geometry="980x680", minsize=(820, 560), subtitle="…")
+        … win.outer に画面の中身を置く …
+        win.finish(get_values, set_values)     # 下の欄を付けて、ファイルの値を画面に入れる
+        return win.root
+
+    `finish` は中身を置いた後に呼ぶ（下の欄は `set_values` で画面に値を入れるため）。
+    """
+
+    def __init__(self, mod_dir, geometry="900x640", minsize=(820, 560), subtitle="", subtitle_wrap=920):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.mod_dir = mod_dir
+        info = manifest(mod_dir)
+        self.title = text_of(info.get("name")) or mod_name(mod_dir)
+        self.root_dir, self.state_dir, self.game_dir = locate(mod_dir)
+        self.found = decls(mod_dir, self.root_dir)
+        self.current = load_settings(self.root_dir, mod_dir)
+        self.root = tk.Tk()
+        self.root.title(self.title)
+        self.root.minsize(*minsize)
+        restore_window(self.root_dir, mod_dir, self.root, geometry)
+        self.theme = setup_theme(self.root, self.root_dir)
+        self.outer = ttk.Frame(self.root, padding=12)
+        self.outer.pack(fill="both", expand=True)
+        ttk.Label(self.outer, text=self.title, style="Title.TLabel").pack(anchor="w")
+        if subtitle:
+            ttk.Label(self.outer, style="Sub.TLabel", wraplength=subtitle_wrap, justify="left",
+                      text=subtitle).pack(anchor="w", pady=(0, 8))
+        else:
+            ttk.Frame(self.outer, height=8).pack()
+        self.footer_frame = ttk.Frame(self.outer)
+        self.footer_frame.pack(side="bottom", fill="x")
+        ttk.Separator(self.outer).pack(side="bottom", fill="x", pady=8)
+        self.footer = None
+
+    def note_of(self, key):
+        """`Form` に渡す一言（宣言の既定）。"""
+        decl = self.found[key]
+        return t("既定: {value}", value=shown(shown_default(decl, decl["default"], self.mod_dir), decl))
+
+    def form(self, parent, keys):
+        """宣言の在る `keys` だけで `Form` を組む。"""
+        return Form(parent, dict((key, self.found[key]) for key in keys if key in self.found), self.note_of,
+                    mod_dir=self.mod_dir)
+
+    def text_style(self, padx=8, pady=6):
+        return text_style(self.theme, padx, pady)
+
+    def finish(self, get_values, set_values, **options):
+        """下の欄を付けて、ファイルの値を画面に入れる。`options` は `SettingsFooter` へ。"""
+        self.footer = SettingsFooter(self.root, self.footer_frame, self.mod_dir, self.root_dir, self.found,
+                                     self.current, get_values, set_values, **options)
+        return self.footer
+
+
+def state_files(state_dir, dirname):
+    """`state\\<dirname>\\` の控え `[(表示名, パス)]`。新しく書かれた順。表示名は拡張子を除いたファイル名。"""
+    folder = os.path.join(state_dir, dirname)
+    try:
+        names = [name for name in os.listdir(folder) if name.endswith(".json")]
+    except OSError:
+        return []
+    stamped = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            stamped.append((os.path.getmtime(path), path))
+        except OSError:
+            continue                    # 一覧を取った後に消えた（ゲームや別の窓が消した）
+    stamped.sort(reverse=True)
+    return [(os.path.basename(path)[:-5], path) for _mtime, path in stamped]
+
+
+class RecordsPage(object):
+    """`state\\<dirname>\\` の控えを1つずつ読む頁。選ぶ欄・中身の欄・読み直す・記録を消す。
+
+    `describe(path)` は控え1つを読む用の文にする。`erase_question` は消す前の確認の文（`{name}` が表示名）。
+    `extra_buttons` は `[(文字, 関数(page))]`。「記録を消す」の左に並ぶ。
+    `title` / `empty` / `erase_question` は既定の文のときだけ画面の言語で引く（道具が渡した文は渡したまま）。
+    """
+
+    TITLE = mark("記録")
+    EMPTY = mark("記録はまだありません。")
+    ERASE_QUESTION = mark("「{name}」の記録を消しますか？")
+
+    def __init__(self, notebook, window, state_dir, dirname, describe, *, title=TITLE, note="",
+                 empty=EMPTY, erase_question=ERASE_QUESTION,
+                 extra_buttons=(), style=None):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.window = window
+        self.state_dir = state_dir
+        self.dirname = dirname
+        self.describe = describe
+        self.empty = default_text(empty, self.EMPTY)
+        self.erase_question = default_text(erase_question, self.ERASE_QUESTION)
+        self.rows = []
+        page = ttk.Frame(notebook, padding=(4, 8, 4, 4))
+        notebook.add(page, text=default_text(title, self.TITLE))
+        if note:
+            ttk.Label(page, style="Sub.TLabel", wraplength=920, justify="left", text=note).pack(
+                anchor="w", pady=(0, 6))
+        picker_row = ttk.Frame(page)
+        picker_row.pack(fill="x")
+        ttk.Label(picker_row, text=t("記録")).pack(side="left", padx=(0, 8))
+        self.picked = tk.StringVar()
+        self.picker = ttk.Combobox(picker_row, textvariable=self.picked, state="readonly", width=60)
+        self.picker.pack(side="left", fill="x", expand=True)
+        self.view = tk.Text(page, wrap="char", height=20, **(style or {}))
+        self.view.pack(fill="both", expand=True, pady=(8, 0))
+        self.picker.bind("<<ComboboxSelected>>", self.show)
+        buttons = ttk.Frame(page)
+        buttons.pack(fill="x", pady=(6, 0))
+        ttk.Button(buttons, text=t("読み直す"), command=self.reload).pack(side="left")
+        ttk.Button(buttons, text=t("記録を消す"), command=self.erase).pack(side="right")
+        for text, command in extra_buttons:
+            ttk.Button(buttons, text=text, command=lambda fn=command: fn(self)).pack(side="right", padx=(0, 8))
+
+    def selected(self):
+        """選んでいる控え `(表示名, パス)`。無ければ `(表示名, None)`。"""
+        name = self.picked.get()
+        return name, dict(self.rows).get(name)
+
+    def show(self, *_args):
+        _name, path = self.selected()
+        self.view.configure(state="normal")
+        self.view.delete("1.0", "end")
+        self.view.insert("1.0", self.empty if path is None else self.describe(path) + "\n\n" + path)
+        self.view.configure(state="disabled")
+
+    def reload(self):
+        self.rows = state_files(self.state_dir, self.dirname)
+        names = [name for name, _path in self.rows]
+        self.picker.configure(values=names)
+        if self.picked.get() not in names:
+            self.picked.set(names[0] if names else "")
+        self.show()
+
+    def erase(self):
+        from tkinter import messagebox
+
+        name, path = self.selected()
+        if path is None:
+            return
+        if not messagebox.askyesno(t("記録を消す"), self.erase_question.format(name=name), parent=self.window):
+            return
+        try:
+            os.remove(path)
+        except OSError as exc:
+            messagebox.showerror(t("消せませんでした"), "{}\n{}".format(path, exc), parent=self.window)
+        self.reload()
+
+
+def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None, editors=None):
     """ワールド別設定の窓を組んで返す（`mainloop()` は呼ばない）。
 
     `title` と `blurb` を省くと `mod.json` の `name` / `description` から取る
@@ -929,6 +1552,8 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
 
     `extra_tabs(tabs, root_dir)` を渡すと、2つのタブの後ろに MOD が自分のタブを足せる
     （`128_` の画像一覧。設定の保存とは関わらない見るだけのタブに使う）。
+
+    `editors` は項目ごとの入力部品（`Form`）。2段のどちらの組にも同じものを置く。
     """
     # tkinter は関数の中で import する。
     # `modtool` を import しただけで tkinter を要求しないため（`--dump` の道など）。
@@ -937,9 +1562,9 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
     from tkinter import messagebox, ttk
 
     info = manifest(mod_dir)
-    # 題も一言も `mod.json` から。読めなければフォルダ名まで落として、それでも窓は開く。
-    title = title or (info.get("name") or {}).get("ja") or mod_name(mod_dir)
-    blurb = blurb or (info.get("description") or {}).get("ja") or ""
+    # 題も一言も `mod.json` から（画面の言語の文）。読めなければフォルダ名まで落として、それでもウィンドウは開く。
+    title = title or text_of(info.get("name")) or mod_name(mod_dir)
+    blurb = blurb or text_of(info.get("description"))
 
     root_dir, state_dir, _game_dir = locate(mod_dir)
     runtime = os.path.join(root_dir, "runtime")
@@ -967,9 +1592,11 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
 
     # --- 見出し
     ttk.Label(outer, text=title, style="Title.TLabel").pack(anchor="w")
-    ttk.Label(outer, style="Sub.TLabel", wraplength=860, justify="left",
-              text=blurb + " 設定は2段。一括設定はどの世界でも効き、"
-                   "ワールド個別設定はその世界で一括設定と違う項目だけを持つ").pack(anchor="w", pady=(0, 6))
+    head = ttk.Label(outer, style="Sub.TLabel", wraplength=860, justify="left",
+                     text=by_sentence(blurb))
+    head.pack(anchor="w", pady=(0, 6))
+    outer.bind("<Configure>", lambda e: head.configure(wraplength=max(300, e.width - 28))
+               if e.widget is outer else None, add="+")
 
     # --- 下段のボタン。一覧より先に詰める（窓が低いときに押し出されないように）。
     footer = ttk.Frame(outer)
@@ -984,27 +1611,28 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
     # ---- 一括設定
     # 見出しの前後に空白を入れているのはタブの幅を稼ぐため（ttk はタブに padding を持てない）。
     bulk = ttk.Frame(tabs, padding=(6, 8, 6, 6))
-    tabs.add(bulk, text="  一括設定  ")
-    ttk.Label(bulk, text="どの世界でも効く。settings\\mod_settings.json に入る（他の MOD と同じ）",
-              style="Sub.TLabel").pack(anchor="w", pady=(0, 4))
+    tabs.add(bulk, text="  " + t("一括設定") + "  ")
     bulk_bottom = ttk.Frame(bulk)
     bulk_bottom.pack(side="bottom", fill="x", pady=(6, 0))
     body = ttk.Frame(bulk, padding=(0, 0, 6, 0))    # 入力欄は grid、外は pack。混ぜないための子枠
     body.pack(fill="both", expand=True)
-    shared_form = _Form(_scrollable(body), found, lambda k: "既定: " + shown(found[k]["default"], found[k]))
+    shared_form = Form(scrollable(body), found,
+                       lambda k: t("既定: {value}",
+                                   value=shown(shown_default(found[k], found[k]["default"], mod_dir), found[k])),
+                       editors=editors, mod_dir=mod_dir)
     shared_form.set(shared)
-    ttk.Button(bulk_bottom, text="既定に戻す", command=lambda: shared_form.set(
+    ttk.Button(bulk_bottom, text=t("既定に戻す"), command=lambda: shared_form.set(
         dict((k, d["default"]) for k, d in found.items()))).pack(side="right")
 
     # ---- ワールド個別設定
     per_world = ttk.Frame(tabs, padding=(6, 8, 6, 6))
-    tabs.add(per_world, text="  ワールド個別設定  ")
-    ttk.Label(per_world, text="その世界だけ。一括設定と違う項目だけが state\\{}\\<世界名>.json に入る。"
-              "セーブからは世界名を読むだけで、セーブには何も書かない".format(state_dirname(mod_dir)),
+    tabs.add(per_world, text="  " + t("ワールド個別設定") + "  ")
+    # 書き先のファイル名は保存の後に下の行へ出る（`saved_paths`）ので、ここには書かない。
+    ttk.Label(per_world, text=t("選んだ世界でだけ、一括設定より優先される"),
               style="Sub.TLabel").pack(anchor="w", pady=(0, 4))
     picker = ttk.Frame(per_world)
     picker.pack(fill="x", pady=(0, 4))
-    ttk.Label(picker, text="世界", style="Group.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(picker, text=t("世界"), style="Group.TLabel").pack(side="left", padx=(0, 8))
     names = [name for name, _folder in worlds]
     world_var = tk.StringVar(value=names[0] if names else "")
     world_box = ttk.Combobox(picker, textvariable=world_var, values=names, state="readonly")
@@ -1013,12 +1641,14 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
     world_bottom.pack(side="bottom", fill="x", pady=(6, 0))
     world_status = ttk.Label(world_bottom, style="Faint.TLabel")
     world_status.pack(side="left", fill="x", expand=True)
-    world_status.configure(text="{} 世界（{}）".format(len(worlds), store)
-                           if worlds else "世界が見つかりません: " + store)
+    world_status.configure(text=t("{count} 世界（{store}）", count=len(worlds), store=store)
+                           if worlds else t("世界が見つかりません: {store}", store=store))
     body = ttk.Frame(per_world, padding=(0, 0, 6, 0))
     body.pack(fill="both", expand=True)
-    world_form = _Form(_scrollable(body), found, lambda k: "一括設定: " + shown(shared[k], found[k]))
-    ttk.Button(world_bottom, text="一括設定に戻す",
+    world_form = Form(scrollable(body), found,
+                      lambda k: t("一括設定: {value}", value=shown(shown_default(found[k], shared[k], mod_dir), found[k])),
+                      editors=editors, mod_dir=mod_dir)
+    ttk.Button(world_bottom, text=t("一括設定に戻す"),
                command=lambda: world_form.set(shared)).pack(side="right")
 
     #: いま「保存済み」として画面が信じている値。未保存の変更の有無をこれと比べて出す。
@@ -1044,10 +1674,10 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
     def as_shown(values):
         """型のある値を、入力欄が返す形（`bool` 以外は文字列）に揃える。
 
-        比較の前に必ず通す。`_Form.get()` は `"7"` を返すのに `saved` は `7` を
+        比較の前に必ず通す。`Form.get()` は `"7"` を返すのに `saved` は `7` を
         持っているので、素で比べると**開いた直後から「未保存の変更あり」になる。**
         """
-        return dict((k, v if isinstance(v, bool) else str(v)) for k, v in values.items())
+        return shown_values(values)
 
     def dirty():
         """未保存の変更があるか。2段のどちらかが動いていれば真。"""
@@ -1064,7 +1694,8 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
         if name == saved["name"]:
             return                     # 同じ世界を選び直した（何もしない）
         if world_form.get() != as_shown(saved["world"]) \
-                and not messagebox.askyesno("世界の切替", "この世界の未保存の変更を破棄しますか？", parent=root):
+                and not messagebox.askyesno(t("世界の切替"), t("この世界の未保存の変更を破棄しますか？"),
+                                            parent=root):
             # 断られたので選択を戻す。`set` は `<<ComboboxSelected>>` を呼ばないので、
             # ここで再入にはならない。
             world_var.set(saved["name"])
@@ -1078,8 +1709,8 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
         extra_tabs(tabs, root_dir)
 
     status = ttk.Label(footer, style="Faint.TLabel",
-                       text="一括設定は次にゲームへ注入したときから、"
-                            "ワールド個別設定は次にその世界を開いたときから効く")
+                       text=t("一括設定は次にゲームを起動したときから、"
+                              "ワールド個別設定は次にその世界を開いたときから効く"))
     status.pack(side="left")
 
     def save():
@@ -1097,37 +1728,42 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
         was = {"shared": dict(saved["shared"]), "world": dict(saved["world"])}
         new_shared, bad = coerce_all(mod_dir, shared_form.get(), root_dir)
         if bad:
-            messagebox.showerror("一括設定を確かめてください", bad, parent=root)
+            messagebox.showerror(t("一括設定を確かめてください"), bad, parent=root)
             return False
-        new_world, bad = coerce_all(mod_dir, world_form.get(), root_dir)
+        form_world = world_form.get()
+        new_world, bad = coerce_all(mod_dir, form_world, root_dir)
         if bad:
-            messagebox.showerror("ワールド個別設定を確かめてください", bad, parent=root)
+            messagebox.showerror(t("ワールド個別設定を確かめてください"), bad, parent=root)
             return False
+        if world_var.get():
+            # 一括設定を継いでいた項目は新しい一括設定を継ぐ（継がないと古い値がその世界に固定される。§3.12.1）
+            new_world = carry_shared(was, form_world, new_shared, new_world)
         try:
             # `strict=True` で例外を通してもらう。書けなかった理由（権限・掴まれている）
             # を出さないと、どこを直せばよいか分からない。
             save_settings(root_dir, mod_dir, new_shared, strict=True)
         except Exception as exc:
-            messagebox.showerror("保存に失敗しました", "{}\n{}: {}".format(
+            messagebox.showerror(t("保存に失敗しました"), "{}\n{}: {}".format(
                 config.store_path(runtime), type(exc).__name__, exc), parent=root)
             return False
         shared = new_shared                # 差分の基準を更新（この後の `path_of` より前）
         saved["shared"] = dict(new_shared)
         name = world_var.get()
         if name and not save_world_settings(root_dir, path_of(name), found, shared, new_world):
-            messagebox.showerror("保存に失敗しました", path_of(name), parent=root)
+            messagebox.showerror(t("保存に失敗しました"), path_of(name), parent=root)
             return False
         # 世界が無いときは個別設定を持たないので、基準を一括設定に揃える。
         saved["world"] = dict(new_world) if name else dict(shared)
+        # 継いだ値を個別の欄にも出す（出さないと欄は古い値のままで、次の保存の比べ先と食い違う）
+        world_form.set(saved["world"])
         # 書いた先を出す。**実際に動いたものだけ**を並べる。
         # 一括設定だけ直したのに世界の控えのパスが出ると、
         # その世界を保存したように読める（実機で踏んだ）。判断は `saved_paths`。
         written = saved_paths(found, was,
                               {"shared": new_shared, "world": new_world},
                               config.store_path(runtime), path_of(name))
-        status.configure(text="保存しました {}  {}".format(
-            time.strftime("%H:%M:%S"),
-            " / ".join(written) if written else "（変更はありません）"))
+        status.configure(text=t("保存しました {time}  {path}", time=time.strftime("%H:%M:%S"),
+                                path=" / ".join(written) if written else t("（変更はありません）")))
         return True
 
     def close():
@@ -1137,17 +1773,10 @@ def build_world_settings_window(mod_dir, title="", blurb="", extra_tabs=None):
         「保存してから閉じますか？」を取り消しても**窓の大きさは残る** ―
         ずらした位置を覚えるのは閉じるかどうかと関係がない。
         """
-        save_window(root_dir, mod_dir, root)
-        if dirty():
-            answer = messagebox.askyesnocancel("未保存の変更", "変更を保存してから閉じますか？", parent=root)
-            if answer is None:
-                return                 # 取り消し（閉じない）
-            if answer and not save():
-                return                 # 保存を選んだが失敗した。閉じずに直させる
-        root.destroy()
+        close_window(root, root_dir, mod_dir, dirty, save)
 
-    ttk.Button(footer, text="閉じる", command=close).pack(side="right")
-    ttk.Button(footer, text="保存", style="Accent.TButton", command=save).pack(side="right", padx=(0, 6))
+    ttk.Button(footer, text=t("閉じる"), command=close).pack(side="right")
+    ttk.Button(footer, text=t("保存"), style="Accent.TButton", command=save).pack(side="right", padx=(0, 6))
     # 窓の × も同じ道を通す。通さないと窓の大きさが残らず、未保存の変更も黙って消える。
     root.protocol("WM_DELETE_WINDOW", close)
     return root
@@ -1160,5 +1789,8 @@ def world_settings_main(mod_dir, extra_tabs=None):
     `build_world_settings_window` と分けてあるのは、`mainloop()` に入らずに
     窓を組んで中を数えたいことがあるため（`tools/tests/` と
     `tools/check_tool_screens.py`）。
+    画面の言語はここで決める（`use_game_language`）。組むだけの口で決めないのは、
+    検査がゲームの設定に左右されず、`IML_LANG` だけで言語を選べるようにするため。
     """
+    use_game_language(mod_dir)
     build_world_settings_window(mod_dir, extra_tabs=extra_tabs).mainloop()

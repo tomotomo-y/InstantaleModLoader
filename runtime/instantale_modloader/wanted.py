@@ -4,7 +4,7 @@
 手配度の**読み方**は `ui`（`lawfulness_of` / `lawfulness_by_area`。TECH.md §5.1.3）。
 ここに置くのは、複数の MOD が同じ物差しで比べる必要がある**数え方**と**線**。
 
-追手を出す MOD（`316_bounty_hunter`）は「全ての土地の手配の重さの合計がこれ以上なら、どこに居ても追ってくる」線を持つ。
+追手を出す MOD（`336_crime_overhaul` の追手。もと `316_bounty_hunter`）は「全ての土地の手配の重さの合計がこれ以上なら、どこに居ても追ってくる」線を持つ。
 手配を時とともに戻す MOD は、その線より下へ戻して全域手配を解いてしまわないよう、線を知りたい。
 MOD どうしは import しない（TECH.md §3.2.3）ので、ここで仲介する。
 
@@ -27,9 +27,10 @@ MOD どうしは import しない（TECH.md §3.2.3）ので、ここで仲介�
 
 置き場は `sys` の属性（`_instantale_wanted`）。注入し直しをまたいで残る。
 """
+import math
 import sys
 
-from . import ui
+from . import alive, frames, state, ui, window_call, window_entries, window_put
 
 STORE_ATTR = "_instantale_wanted"
 
@@ -38,11 +39,8 @@ WANTED_BELOW = 0
 
 
 def _store():
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"hunted": {}, "hunt_end": {}, "pressure": {}, "taker": {}, "errors": []}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    return state.process_store(STORE_ATTR, {"hunted": {}, "hunt_end": {}, "pressure": {}, "taker": {},
+                                            "errors": []})
 
 
 # --------------------------------------------------------------------------
@@ -52,10 +50,12 @@ def weight_of(lawfulness):
     """その土地の手配の重さ。手配度が `WANTED_BELOW` からどれだけ下か。手配されていなければ 0。
 
     読めない値（`None`・真偽値・文字列）は 0。読めなかったことを手配の重さに変換しない。
-    `309_` の罰金・`316_` の追手の条件と強さが、この物差しで数える。
+    `336_` の役場の罰金と追手の条件と強さが、この物差しで数える。
     """
-    if isinstance(lawfulness, bool) or not isinstance(lawfulness, (int, float)):
+    if not frames.is_number(lawfulness):
         return 0
+    if isinstance(lawfulness, float) and not math.isfinite(lawfulness):
+        return 0                    # NaN / inf は読めない値と同じ扱い（int() で落ちる）
     return max(0, WANTED_BELOW - int(lawfulness))
 
 
@@ -76,7 +76,7 @@ def total_weight(character):
 # --------------------------------------------------------------------------
 def declare_hunted(owner, ctx, fn):
     """`owner` の全域手配の線を返す関数を登録する。同じ持ち主の登録は差し替える。"""
-    _store()["hunted"][str(owner)] = (ctx, fn)
+    window_put(_store()["hunted"], owner, (ctx, fn))
 
 
 def withdraw(owner):
@@ -84,31 +84,18 @@ def withdraw(owner):
     _store()["hunted"].pop(str(owner), None)
 
 
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
-
-
 def hunted_line(app):
     """`(線, 決めた持ち主)`。誰も線を置いていなければ `(None, None)`。"""
     store = _store()
     line, by = None, None
-    for owner, (ctx, fn) in list(store["hunted"].items()):
-        if not _alive(ctx):
+    for owner, (_ctx, fn) in window_entries(store["hunted"]):
+        ok, got = window_call(store, owner, fn, app)
+        if not ok:
             continue
-        try:
-            got = fn(app)
-        except Exception as exc:
-            store["errors"].append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
+        if not frames.is_number(got):
             continue
-        if isinstance(got, bool) or not isinstance(got, (int, float)):
-            continue
+        if isinstance(got, float) and not math.isfinite(got):
+            continue        # NaN / inf は線を置かなかったものとみなす（int() で落ちる）
         got = int(got)      # 弾く判定も比べるのも、返す値（切り捨てた整数）で行う
         if got <= 0:
             continue
@@ -119,7 +106,7 @@ def hunted_line(app):
 
 def owners():
     """いま数えている登録の持ち主。ログ用。"""
-    return [owner for owner, (ctx, _fn) in _store()["hunted"].items() if _alive(ctx)]
+    return [owner for owner, _entry in window_entries(_store()["hunted"])]
 
 
 # --------------------------------------------------------------------------
@@ -137,7 +124,7 @@ def owners():
 # `outcome` はゲームの `BattleEndManager(app, end_type)` の `end_type` をそのまま渡す。
 def on_hunt_end(owner, ctx, fn):
     """追手の戦闘の終わりを受ける関数を登録する。同じ持ち主の登録は差し替える。"""
-    _store().setdefault("hunt_end", {})[str(owner)] = (ctx, fn)
+    window_put(_store().setdefault("hunt_end", {}), owner, (ctx, fn))
 
 
 def hunt_ended(app, hunt):
@@ -147,15 +134,10 @@ def hunt_ended(app, hunt):
     """
     store = _store()
     reached = []
-    for owner, (ctx, fn) in list(store.setdefault("hunt_end", {}).items()):
-        if not _alive(ctx):
-            continue
-        try:
-            fn(app, dict(hunt or {}))
+    for owner, (_ctx, fn) in window_entries(store.setdefault("hunt_end", {})):
+        ok, _got = window_call(store, owner, fn, app, dict(hunt or {}))
+        if ok:
             reached.append(owner)
-        except Exception as exc:
-            store["errors"].append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
     return reached
 
 
@@ -172,7 +154,7 @@ def hunt_ended(app, hunt):
 #     率を置く側が確かめる           wanted.shop_pressure_taker()                  # 引き受けた持ち主 / None
 def declare_shop_pressure(owner, ctx, fn):
     """`owner` の店の値の圧（いま居る土地での率）を返す関数を登録する。同じ持ち主の登録は差し替える。"""
-    _store().setdefault("pressure", {})[str(owner)] = (ctx, fn)
+    window_put(_store().setdefault("pressure", {}), owner, (ctx, fn))
 
 
 def shop_pressure(app):
@@ -182,16 +164,11 @@ def shop_pressure(app):
     """
     store = _store()
     rate, by = 0.0, None
-    for owner, (ctx, fn) in list(store.setdefault("pressure", {}).items()):
-        if not _alive(ctx):
+    for owner, (_ctx, fn) in window_entries(store.setdefault("pressure", {})):
+        ok, got = window_call(store, owner, fn, app)
+        if not ok:
             continue
-        try:
-            got = fn(app)
-        except Exception as exc:
-            store["errors"].append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
-            continue
-        if isinstance(got, bool) or not isinstance(got, (int, float)):
+        if not frames.is_number(got):
             continue
         got = min(1.0, max(0.0, float(got)))
         if got > rate:
@@ -207,7 +184,7 @@ def take_shop_pressure(owner, ctx):
 def shop_pressure_taker():
     """店の値の圧を引き受けた持ち主。居なければ None（率を置いた側が自分で掛ける）。"""
     for owner, ctx in sorted(_store().setdefault("taker", {}).items()):
-        if _alive(ctx):
+        if alive(ctx):
             return owner
     return None
 

@@ -238,6 +238,8 @@ class FakeCtx:
     def __init__(self, out_dir, state_dir):
         self.out_dir = out_dir
         self.state_dir = state_dir
+        # 本物の ctx.mod_name と同じく MOD のフォルダ名（窓口に名乗る持ち主名）
+        self.mod_name = os.path.basename(MOD_DIR)
         self.hooks = {}
         self.errors = []
         self.logs = []
@@ -428,6 +430,20 @@ check("頼み文に武器の細分の一覧がある", "small / medium / long / 
 check("頼み文に防具の細分の一覧がある", "body_armor" in system and "gauntlets" in system, system)
 check("素材用の説明が残っていない", "creature_part" not in system and "}" not in system, system)
 check("user には人物の項目が渡る", "寡黙なガルド" in user and "傭兵" in user, user)
+check("日本語の世界は品名・説明を日本語で頼み、出力の言語の指示を足さない",
+      "- item_name: 日本語の品名。" in system and "- description: 日本語で1〜2文" in system
+      and module.llm.language_rule("en") not in system, system)
+en_system = module._messages({"name": "Gald"}, ["weapon"], lang="en")[0]["content"]
+check("英語の世界は品名・説明を英語で頼み、出力の言語の指示を1行足す",
+      "- item_name: 英語の品名。" in en_system and "- description: 英語で1〜2文" in en_system
+      and en_system.rstrip().endswith(module.llm.language_rule("en")), en_system[-120:])
+check("切る字数は日本語が前の版の値・英語は長め",
+      module.text_limits("ja") == {"item_name": 80, "description": 300}
+      and module.text_limits("en")["description"] == 600 and module.text_limits("ru") == module.text_limits("en"))
+long_en = module._normalise({"items": [{"item_type": "weapon", "item_name": "Old Blade",
+                                        "description": "x" * 500, "item_sub_type": "medium", "rarity": "rare"}]},
+                            {"difficulty_level": 1}, ["weapon"], lang="en")
+check("英語の説明は 300 字で切らない", len(long_en[0]["description"]) == 500, long_en)
 
 # ============================================================ 装備欄の MOD
 print("=== 装備欄の MOD が居る ===")
@@ -609,6 +625,39 @@ try:
           [i.item_type for _h, i in slots.asked] == ["wearable"], slots.asked)
 finally:
     slots.close()
+
+print("=== 持ち物にある品（骨格に焼き付いた前の周回の品・初めから持っている品） ===")
+module, ctx, app, npc = fresh()
+slots = FakeSlots()
+try:
+    staff = Item("item_314", "牧羊杖", "", "weapon", "medium_weapon", 10, "common")
+    potion = Item("item_9", "薬草", "", "consumable", "healing_item", 1, "common")
+    npc.inventory = {"item_9": potion, "item_314": staff}
+    app.add_party_member(NPC_ID)
+    settle(module)
+    check("持ち物にある武器を装備させ、作らない（窓口へ渡すのはその品そのもの）",
+          slots.asked and slots.asked[0] == (NPC_ID, staff), slots.asked)
+    check("無い種類（防具）だけを LLM に頼む",
+          len(LLM.asked) == 1 and "身に着けている防具を" in LLM.asked[0][1][0]["content"], LLM.asked)
+    check("武器は増えない（持っていた1品と作った防具）",
+          sorted(i.item_type for i in npc.inventory.values()) == ["consumable", "weapon", "wearable"],
+          npc.inventory)
+    check("持ち物から装備させた種類も渡した印に入る",
+          marks_on_disk(module) == {"テスト世界×テスト主人公.json": {NPC_ID: GIVEN_BOTH}},
+          marks_on_disk(module))
+    check("持ち物から装備させたことを記録する",
+          "from the inventory: npc={} weapon=".format(NPC_ID) in read_log(module), read_log(module))
+finally:
+    slots.close()
+
+module, ctx, app, npc = fresh()
+npc.inventory = {"item_314": Item("item_314", "牧羊杖", "", "weapon", "medium_weapon", 10, "common"),
+                 "item_315": Item("item_315", "ベスト", "", "wearable", "clothing", 10, "common")}
+app.add_party_member(NPC_ID)
+settle(module)
+check("両方持っていれば LLM を呼ばない（装備欄の MOD が居なくても渡したとみなす）",
+      not LLM.asked and marks_on_disk(module) == {"テスト世界×テスト主人公.json": {NPC_ID: GIVEN_BOTH}},
+      (LLM.asked, marks_on_disk(module)))
 
 print()
 if failures:

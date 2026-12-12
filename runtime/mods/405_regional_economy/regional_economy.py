@@ -13,9 +13,10 @@
 
 検品するのは、店の開始（`execute` の入口。そのとき棚にある品）と、品を並べ終えた直後
 （`set_item_from_world_data` の後。ゲームが選択肢を戻す前で、ゲーム自身の待機表示が出ている間）の2か所。
+どちらもローダの窓口 `shopping`（`ENTER` の前・`LAY` の後）で受ける。
 売買画面を開く手前（`toggle_twin_inventory_window`）の検品は、それでも残った品の予備。
 そこで待つと、ゲームが選択肢を戻してから待機表示を出すまでの間に元のメニューが見え、
-素のゲームには無い2度目の待機表示になる（2026-10-24 の実機。VERIFICATION.md §3.114）。
+素のゲームには無い2度目の待機表示になる（VERIFICATION.md §3.114）。
 
 ゲーム側の補助分類は参考資料として渡すが、自由生成される商品に対応するため、
 名前と説明文を最重視する。ゲーム側に存在する `herb` や専用画像の有無に関する
@@ -77,22 +78,20 @@ stateファイルは読まない。読み書きは全部ワーカーの中で行
 段は `temporary` で置くので、**保存の直前は関所が段を外した額を書き、保存後に戻す**。
 エリアが変わったら `prices.refresh()` を押して組み直す。
 最終額はいつでも式から組み直せるので、このMODは自分が書いた額を控えない
-（控えていた頃は、保存中に売買画面が先に掛け直すと倍率が積み上がった
- ― 並行テストで 100 が 168万まで伸びた。組み直す形にしてその経路ごと無くなった）。
+（控えると、保存中に売買画面が先に掛け直したときに倍率が積み上がる。VERIFICATION.md §3.19.1）。
 
-## 版の記録
+## ログ
 
-版4: apply のたびに同じ中身で出ていた2行（`installed: ...` と、関所が書く
-`prices: '...' adjusts item prices (temporary)`）を、前に書いた中身と同じなら書かないようにした。
-遅れて当て直す boot を含めて約40日で `installed:` が約870行、`prices:` が415行だった。
+apply のたびに同じ中身で出る2行（`installed: ...` と、関所が書く
+`prices: '...' adjusts item prices (temporary)`）は、前に書いた中身と同じなら書かない
+（遅れて当て直す boot のたびに並ぶため。VERIFICATION.md §3.78）。
 控えは `sys` の器に置き（1プロセス）、注入のときにログが世代送りされたら新しいログに書き直す。
 
-版5: 注入し直しの直後に、降りる途中の前の世代のワーカーが次の世代の積んだ仕事を取ると、
-処理せずに捨てていた（品揃えが特産品を見送る）。取った仕事は待ち行列へ戻して降りる。
+## 注入し直し
+
+降りる途中の前の世代のワーカーが次の世代の積んだ仕事を取ったら、待ち行列へ戻して降りる
+（捨てると品揃えが特産品を見送る。VERIFICATION.md §3.80）。
 待ちから戻って降りるときも、次の世代のワーカーの登録を消さない。
-街の施設・NPC の生成（`create_settlement_detail`）へ親エリアの経済を追記する処理を外した。
-ゲームが渡す世界の構造は説明文の文字列で親を引けず、一度も追記していなかった。
-施設の生成は初訪問の1回で、その時点ではプロフィールもまだ無い（上の「街の施設・NPC の生成には渡さない」）。
 """
 
 import json
@@ -103,9 +102,13 @@ import sys
 import threading
 import typing
 
-from instantale_modloader import arrivals, frames, llm, prices, ui
+from instantale_modloader import arrivals, frames, i18n, items, llm, prices, shopping, twin_windows, ui
 from instantale_modloader.state import (world_filename, world_key,
                                         world_key_of_dict)
+
+#: 品名の後ろに付ける印の訳（`lang/<言語>.json`。TECH.md §5.17）。
+#: LLM へ送るプロンプトと、設定の値（表示の形・特産品の印の選択肢）は訳さない。
+t = i18n.translator(__file__)
 
 
 # ---- 設定（mod.json の default と一致させる。tools/check_mods.py が検査する）
@@ -135,16 +138,26 @@ LOG_BASENAME = "regional_economy.log"
 # （npc_profiles / shop_restock / area_chronicle と同じ形）。
 STATE_DIRNAME = "regional_economy"
 # shared llmの自動記録をMOD名の1フォルダへ集約する。
-MANAGER_NAME = "mod_regional_economy"
 # プロフィール・商品一括検品・特産品生成を同じMODの監査先へまとめる。
-SPECIALTY_MANAGER_NAME = MANAGER_NAME
+MANAGER_NAME = "mod_regional_economy"
 STATE_STORE_ATTR = "__instantale_regional_economy_store__"
 
 # None は切らない。ゲーム自身の頼み文も世界とエリアの概要を全文で載せる。
+# 品の説明も切らない（ゲームが書いた欄。VERIFICATION.md §3.95）。
+# LIST_ITEM_CHARS は LLM の返す特産の1行の上限で、材料の上限ではない。
 WORLD_OVERVIEW_CHARS = None
 AREA_OVERVIEW_CHARS = None
 LIST_ITEM_CHARS = 240
-ITEM_DESCRIPTION_CHARS = 1200
+ITEM_DESCRIPTION_CHARS = None
+#: 要約の字数（設定 `REGIONAL_ECONOMY_SUMMARY_CHARS` は日本語の字数）に掛ける言語ごとの倍率。
+#: 英語は日本語の1字がおよそ2〜3字に当たる見込みで 2.5（既定の 200 字なら 500 字）。表に無い言語は英語の倍率
+#: （TECH.md §5.17。前の版は設定の値のまま）。
+SUMMARY_CHAR_RATIOS = {"ja": 1, "en": 2.5}
+#: プロフィールの JSON 形式の見本に入れる仮の値（要約・主要産業・特産品・供給過多品・不足品）。
+#: 見本の言語に答えが引きずられないよう、英語の世界には英語の仮の値を見せる。
+#: ほかの言語の値は lang/ の表から引く（無い言語は英語。TECH.md §5.17）。前の版はコードの言語ごとの表で、無い言語は日本語だった。
+JSON_LABELS = (i18n.mark("要約"), i18n.mark("主要産業{number}"), i18n.mark("特産品{number}"),
+               i18n.mark("供給過多品{number}"), i18n.mark("不足品{number}"))
 # 売買の窓だけに掛ける。所持品は None、402の受け渡しは "party_transfer"
 # （GAME.md §2.13）。地域の需給は交易の値段の話なので、
 # 売り買いをしない窓では触らない。
@@ -165,8 +178,8 @@ SETTLEMENT_SIZES = ("village", "town", "city")
 GAIN_MARK_COLOR = "#7fdf7f"
 LOSS_MARK_COLOR = "#ff8c8c"
 
-#: 変動の書き方。`{:+d}` に割合が入る。何の割合かを書いておく。
-PERCENT_FORMAT = "（価格{:+d}%）"
+#: 変動の書き方。`{percent:+d}` に割合が入る。何の割合かを書いておく。
+PERCENT_FORMAT = i18n.mark("（価格{percent:+d}%）")
 
 #: 表示の形。**`mod.json` の選択肢と同じ綴りにすること**（`check_mods` が見る）。
 #: 選ぶ画面で形が分かるよう、綴りそのものに例を入れてある。
@@ -178,6 +191,13 @@ MARK_STYLE_ARROW = "矢印（↑↑ ↓↓）"
 #: （向きと色で別々のことを言うと、読み方が2通りに割れる）。
 ARROW_MARKS = {1: "↓↓", 2: "↓", 4: "↑", 5: "↑↑"}
 SPECIALTY_MARK_CHOICES = ("（特産品）", "※", "★", "なし")
+#: 訳を引く原文（`SPECIALTY_MARK` の既定と同じ文字列）。設定の値がこの形のときだけ引く。
+DEFAULT_SPECIALTY_MARK_TEXT = i18n.mark("（特産品）")
+#: 値段の内訳に出す見出しと理由（ローダの `prices.breakdown`）。
+NOTE_HEAD = i18n.mark("土地")
+NOTE_SURPLUS = i18n.mark("{goods}が余っている")
+NOTE_SHORTAGE = i18n.mark("{goods}が足りない")
+NOTE_SEP = i18n.mark("・")
 VALID_RARITIES = {
     "common", "rare", "magical", "epic", "legendary", "mythic",
 }
@@ -203,22 +223,10 @@ VALID_SUBTYPES = {
     "utility": {"tool", "document", "scroll"},
 }
 
-# 品の細分（`attributes["item_detail"]`）と、LLMへ渡す訳語。
-# `herb`は現在の特産品生成では使わないため405の許可分類から外している。
-# ゲーム側に存在すること、専用画像の有無に関する調査記録はDOC.mdへ残す。
-# ここに無い細分が来ても落ちない（スコア3＝等倍として扱う）。
-
-# LLMが返したジャンルの数がこれを下回るプロフィールは保存しない。
-# 半端な表は「鉱石だけ安くて他は全部平常」のような歪んだ経済になる。
-# 保存しなければ次に着いたときへ持ち越される。
-
 _FULLWIDTH_DIGITS = str.maketrans("１２３４５", "12345")
 
-def _get(value, name, default=None):
-    """属性と辞書の両方から値を読む。"""
-    if isinstance(value, dict):
-        return value.get(name, default)
-    return getattr(value, name, default)
+#: 属性と辞書の両方から値を読む（ローダの `frames.field`。読めない番人は既定値に戻す）。
+_get = frames.field
 
 def _active_world_context(app):
     """現在遊んでいる世界の鍵と、同じ世界のデータ源を返す。
@@ -270,46 +278,11 @@ def _area_size(app, area_id):
     """そのエリアの規模。読めなければ None。
 
     **実行時の `Area.size` は読めない**（`324_` の実機 38/38）ので素データから取る。
-    見る順は、いま遊んでいる世界として選ばれた側 → `save_data_dict` →
-    `world_dict`（`331_facility_investment` の `area_size` と同じ考え方）。
+    引き方はローダの `ui.area_size`（`save_data_dict` → `world_dict` の順。id の 0 が整数で来ても空と扱わない）。
     """
-    # **先に文字列へ均す。** `not area_id` だけで見ると、開始地点の街である
-    # id 0 が整数で来た回に空と同じ扱いで落ちる。
-    key = "" if area_id is None else str(area_id).strip()
-    if app is None or not key:
+    if app is None:
         return None
-    containers = []
-    _name, active, _source = _active_world_context(app)
-    if isinstance(active, dict):
-        containers.append(active)
-    for attr in ("save_data_dict", "world_dict"):
-        found = getattr(app, attr, None)
-        if isinstance(found, dict) and not any(found is c for c in containers):
-            containers.append(found)
-    for container in containers:
-        areas = container.get("areas")
-        if not isinstance(areas, dict):
-            continue
-        entry = areas.get(key)
-        if entry is None:
-            entry = next((v for k, v in areas.items() if str(k) == key), None)
-        if isinstance(entry, dict):
-            size = entry.get("size")
-            if isinstance(size, str) and size.strip():
-                return size.strip().lower()
-    return None
-
-
-def _short(value, limit):
-    """共有部品の文字数制限へ通す。"""
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        value = str(value)
-    value = value.strip()
-    if not value or limit is None:
-        return value
-    return frames.short(value, limit)
+    return ui.area_size(app, area_id)
 
 
 def _overview_only(value, limit):
@@ -318,7 +291,7 @@ def _overview_only(value, limit):
         value = value.get("overview")
     elif isinstance(value, (list, tuple)):
         value = next((item for item in value if isinstance(item, str)), "")
-    return _short(value, limit)
+    return frames.short(value, limit)
 
 
 def _world_overview(app):
@@ -352,9 +325,9 @@ def _snapshot(app):
     area_id = ui.area_id_of(area)
     if area is None or not area_id:
         return None
-    area_name = _short(_get(area, "name", ""), 120) or area_id
+    area_name = frames.short(_get(area, "name", ""), 120) or area_id
     return {
-        "world_key": _short(_active_world_key(app), 240),
+        "world_key": frames.short(_active_world_key(app), 240),
         "area_id": str(area_id),
         "area_name": area_name,
         "world_overview": _world_overview(app),
@@ -375,7 +348,7 @@ def _scope_of(app):
     area_id = str(ui.area_id_of(area) or "")
     if area is None or not area_id:
         return None
-    return (str(_short(_active_world_key(app), 240) or "_"), area_id)
+    return (str(frames.short(_active_world_key(app), 240) or "_"), area_id)
 
 
 def _new_bucket(world):
@@ -421,9 +394,6 @@ def _store():
         # world_dict と現在セーブの名前が一時的に食い違ったことを、
         # 同じロード中に何度も書かないための控え。
         "world_identity_mismatches": set(),
-        # apply のたびに同じ中身で出る行を、最後に書いた中身で覚える控え（版4）。
-        # `{"file": ログのファイルの身元, "last": {行の種類: 最後に書いた中身}}`。
-        "logged": {"file": None, "last": {}},
     }
     for key, value in defaults.items():
         if key not in found:
@@ -436,41 +406,7 @@ def _store():
         found["classification_pending"] = set()
     if not isinstance(found.get("world_identity_mismatches"), set):
         found["world_identity_mismatches"] = set()
-    logged = found.get("logged")
-    if not isinstance(logged, dict) or not isinstance(logged.get("last"), dict):
-        found["logged"] = {"file": None, "last": {}}
     return found
-
-
-def _file_id(path):
-    """ログのファイルの身元。無ければ None（世代送りで名前を変えられた直後など）。"""
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None
-    return (info.st_dev, info.st_ino)
-
-
-def _forget_if_log_replaced(state, path):
-    """前の apply の後でログが入れ替わった（世代送り・削除）なら、書いた中身の控えを捨てる。
-
-    世代送りは注入のとき（apply より前）にしか起きないので、apply の頭で見れば足りる。
-    MOD のモジュールは遅れて当て直す boot のたびに読み直されるので、控えは `sys` の器に置く。
-    """
-    logged = state["logged"]
-    now = _file_id(path)
-    before = logged.get("file")
-    logged["file"] = now
-    if before is not None and before != now:
-        logged["last"].clear()
-
-
-def _write_changed(state, write, kind, text):
-    """`kind` の行を、前に書いた中身と違うときだけ書く。"""
-    last = state["logged"]["last"]
-    if last.get(kind) != text:
-        last[kind] = text
-        write(text)
 
 
 def _state_path(ctx, world):
@@ -546,7 +482,7 @@ def _clean_item_text(value):
     text = value.strip()
     while text.startswith(("-", "・", "•", "*")):
         text = text[1:].strip()
-    return _short(text, LIST_ITEM_CHARS)
+    return frames.short(text, LIST_ITEM_CHARS)
 
 
 def _list_value(value):
@@ -591,9 +527,9 @@ def _normalize_profile(data):
     if not isinstance(data, dict):
         return None
     profile = {
-        "regional_economy_summary": _short(
+        "regional_economy_summary": frames.short(
             data.get("regional_economy_summary"),
-            REGIONAL_ECONOMY_SUMMARY_CHARS),
+            _summary_chars()),
         "major_industries": _list_value(data.get("major_industries")),
         "major_products": _list_value(data.get("major_products")),
         "surplus_goods": _list_value(data.get("surplus_goods")),
@@ -610,24 +546,6 @@ def _normalize_profile(data):
     return profile
 
 
-def _raw_dict(raw):
-    """構造化出力とJSON文字列を辞書へ揃える。"""
-    data = llm.as_dict(raw)
-    if isinstance(data, dict):
-        return data
-    if not isinstance(raw, str):
-        return None
-    body = raw.strip()
-    start, end = body.find("{"), body.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(body[start:end + 1])
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def _item_snapshot(item):
     """商品オブジェクトを、LLMへ渡す短い辞書へ写す。"""
     if item is None:
@@ -635,16 +553,16 @@ def _item_snapshot(item):
     attributes = _get(item, "attributes", {})
     if not isinstance(attributes, dict):
         attributes = {}
-    name = _short(_get(item, "name", ""), 240)
-    description = _short(_get(item, "description", ""), ITEM_DESCRIPTION_CHARS)
-    item_type = _short(_get(item, "item_type", ""), 120)
+    name = frames.short(_get(item, "name", ""), 240)
+    description = frames.short(_get(item, "description", ""), ITEM_DESCRIPTION_CHARS)
+    item_type = frames.short(_get(item, "item_type", ""), 120)
     item_detail = ""
     for key in ("item_detail", "category", "subtype", "material"):
-        item_detail = _short(attributes.get(key), 240)
+        item_detail = frames.short(attributes.get(key), 240)
         if item_detail:
             break
-    rarity = _short(_get(item, "rarity", ""), 80)
-    item_id = _short(_get(item, "id", ""), 160)
+    rarity = frames.short(_get(item, "rarity", ""), 80)
+    item_id = frames.short(_get(item, "id", ""), 160)
     if not name and not description:
         return None
     # **内部IDは digest に入れない。** `item_key` が別に前置しており、
@@ -742,7 +660,7 @@ def _default_classification(item, reason):
     """LLMの返しが無い場合の安全な1分類を作る。"""
     return {
         "item_key": item["item_key"],
-        "item_name": _short(item.get("name", ""), 240),
+        "item_name": frames.short(item.get("name", ""), 240),
         "classification": "unclassified",
         "score": 3,
         "matched_goods": [],
@@ -800,35 +718,40 @@ def _normalize_classification(data, item, record):
             score = 3
     return {
         "item_key": item["item_key"],
-        "item_name": _short(item.get("name", ""), 240),
+        "item_name": frames.short(item.get("name", ""), 240),
         "classification": classification,
         "score": score,
         "matched_goods": matched,
         "relation": relation,
-        "reason": _short(data.get("reason", ""), 240),
+        "reason": frames.short(data.get("reason", ""), 240),
     }
 
 
+def _summary_chars(lang=None):
+    """要約の字数の目安と上限。設定の値は日本語の字数で、`SUMMARY_CHAR_RATIOS` の倍率を掛ける（表に無い言語は英語の倍率）。"""
+    ratio = t.pick(SUMMARY_CHAR_RATIOS, _lang=lang or llm.prompt_language())
+    return int(round(REGIONAL_ECONOMY_SUMMARY_CHARS * ratio))
+
+
 def _build_messages(snapshot):
-    """systemへ指示、userへ現在エリアの最小資料を分けて渡す。"""
+    """systemへ指示、userへ現在エリアの最小資料を分けて渡す。
+
+    指示は日本語のまま、書かせる言語だけ世界の言語にする（`llm.language_name` と `llm.add_language_rule`。TECH.md §5.3）。
+    """
+    # 見本の仮の値はゲームのプロンプトと同じ言語で引く（TECH.md §5.17）
+    lang = llm.prompt_language()
+
+    def labels(text):
+        return [t(text, number=number, _lang=lang)
+                for number in range(1, REGIONAL_ECONOMY_ITEM_COUNT + 1)]
+
+    summary, industry, product, surplus, shortage = JSON_LABELS
     json_format = json.dumps({
-        "regional_economy_summary": "要約",
-        "major_industries": [
-            "主要産業{}".format(number)
-            for number in range(1, REGIONAL_ECONOMY_ITEM_COUNT + 1)
-        ],
-        "major_products": [
-            "特産品{}".format(number)
-            for number in range(1, REGIONAL_ECONOMY_ITEM_COUNT + 1)
-        ],
-        "surplus_goods": [
-            "供給過多品{}".format(number)
-            for number in range(1, REGIONAL_ECONOMY_ITEM_COUNT + 1)
-        ],
-        "shortage_goods": [
-            "不足品{}".format(number)
-            for number in range(1, REGIONAL_ECONOMY_ITEM_COUNT + 1)
-        ],
+        "regional_economy_summary": t(summary, _lang=lang),
+        "major_industries": labels(industry),
+        "major_products": labels(product),
+        "surplus_goods": labels(surplus),
+        "shortage_goods": labels(shortage),
     }, ensure_ascii=False)
     system_content = (
         "あなたは下記の世界観を持つ架空世界での経済を考え、作成する担当です。"
@@ -839,12 +762,12 @@ def _build_messages(snapshot):
         "・各エリアでは交易が行われています。\n"
         "・制作するのは1つのエリアであり、世界全体ではありません。必ず得手不得手が存在します。\n\n"
         "【地域経済の制作】\n"
-        "- regional_economy_summary:このエリアだけで行われている経済活動を概要として日本語で{}文字程度記述。\n"
-        "- major_industries:このエリアだけでの主要産業を{}つ日本語で記述。\n"
-        "- major_products:このエリアでの特産品を{}つ日本語で記述。\n"
-        "- surplus_goods:このエリアで供給過多になりやすい物品を{}つ日本語で記述。"
+        "- regional_economy_summary:このエリアだけで行われている経済活動を概要として{lang}で{}文字程度記述。\n"
+        "- major_industries:このエリアだけでの主要産業を{}つ{lang}で記述。\n"
+        "- major_products:このエリアでの特産品を{}つ{lang}で記述。\n"
+        "- surplus_goods:このエリアで供給過多になりやすい物品を{}つ{lang}で記述。"
         "（注意：特産品と同じでも構わないが、供給過多になりやすいのに何故特産品であるのかは妥当性を考えること）\n"
-        "- shortage_goods:このエリアで不足・輸入依存である物品を{}つ日本語で記述\n\n"
+        "- shortage_goods:このエリアで不足・輸入依存である物品を{}つ{lang}で記述\n\n"
         "【規則】\n"
         "・『金属』『食料』のように一般化させてはならない。"
         "（例：現実世界でいえば（金属→銅鉱石、食料→トウモロコシ）のように、細分化すること。"
@@ -853,25 +776,26 @@ def _build_messages(snapshot):
         "（例：現実世界でいえば（石油→ガソリンは2段階、銅鉱石→銅のインゴット→銅の鍋は3段階、"
         "羊→羊毛→羊毛布→羊毛布団は4段階）といった具合で考える。世界観に従い、"
         "謎の産出物は{}段階を経て、製品になると考える）\n"
-        "・major_products、surplus_goods、shortage_goodsの物品名は必ず日本語で書く。\n"
+        "・major_products、surplus_goods、shortage_goodsの物品名は必ず{lang}で書く。\n"
         "・上記3欄の物品名へ『高級な』『上質な』などの品質・価値を飾る語を絶対に付けない。"
         "物品そのものを指す、短く具体的な普通名詞にする。\n"
         "・上記3欄では『魔物の』『竜の』『○○由来の』など、所有・出所を前置きする接続語を原則使わない。"
         "世界観上どうしても物品を識別できない場合だけ使い、同じ接続語は3欄を通して1度までとする。\n"
         "・surplus_goodsとshortage_goodsに同じ物品は記述してはならない。\n\n"
     ).format(
-        REGIONAL_ECONOMY_SUMMARY_CHARS,
+        _summary_chars(),
         REGIONAL_ECONOMY_ITEM_COUNT,
         REGIONAL_ECONOMY_ITEM_COUNT,
         REGIONAL_ECONOMY_ITEM_COUNT,
         REGIONAL_ECONOMY_ITEM_COUNT,
         REGIONAL_ECONOMY_PROCESSING_STAGES,
+        lang=llm.language_name(),
     ) + "【JSON形式】\n" + json_format
     user_content = json.dumps(snapshot, ensure_ascii=False, indent=2)
-    return [
+    return llm.add_language_rule([
         {"role": "system", "content": system_content},
         {"role": "user", "content": user_content},
-    ]
+    ])
 
 
 def _ask_profile(ctx, write, snapshot):
@@ -893,12 +817,12 @@ def _ask_profile(ctx, write, snapshot):
         _build_messages(snapshot),
         timeout=LLM_TIMEOUT,
         structure=structure,
-        max_tokens=((REGIONAL_ECONOMY_SUMMARY_CHARS +
+        max_tokens=((_summary_chars() +
                      REGIONAL_ECONOMY_ITEM_COUNT * LIST_ITEM_CHARS) * 4),
         label="regional economy profile",
         write=write,
     )
-    return _normalize_profile(_raw_dict(raw))
+    return _normalize_profile(llm.parse_json(raw))
 
 
 def _build_classification_messages(snapshot, record, items):
@@ -936,9 +860,9 @@ def _build_classification_messages(snapshot, record, items):
         "major_productの場合も地域との関連の強さを1〜5で示す。\n"
         "- matched_goods は地域経済欄から照合に使った物品名を記載する。該当しなければ空配列。\n"
         "- relation:direct、derived、none のいずれか。\n"
-        "- reason:判断理由を日本語で短く記載。推論を行った場合はA→B→C...といった、推論の経由も記載。\n"
+        "- reason:判断理由を{lang}で短く記載。推論を行った場合はA→B→C...といった、推論の経由も記載。\n"
         "- n:入力の商品に振られた番号をそのまま返す。\n"
-    ).format(rounds, rounds)
+    ).format(rounds, rounds, lang=llm.language_name())
     location = json.dumps({
         "world_key": snapshot.get("world_key", ""),
         "area_id": snapshot.get("area_id", ""),
@@ -966,10 +890,10 @@ def _build_classification_messages(snapshot, record, items):
         "\n\n【売買画面の全商品】\n" +
         json.dumps(item_data, ensure_ascii=False, indent=2)
     )
-    return [
+    return llm.add_language_rule([
         {"role": "system", "content": instruction.rstrip() + "\n"},
         {"role": "user", "content": user_content},
-    ]
+    ])
 
 
 def _normalize_batch(data, items, record):
@@ -1045,7 +969,7 @@ def _ask_classification(ctx, write, snapshot, record, items):
         label="regional economy item batch",
         write=write,
     )
-    data = _raw_dict(raw)
+    data = llm.parse_json(raw)
     if not isinstance(data, dict):
         return None
     return _normalize_batch(data, items, record)
@@ -1124,52 +1048,24 @@ def _save_classifications(ctx, state, write, world, area_id, fresh):
 
 
 def _inventory_items(obtainer):
-    """売買UIへ渡される在庫実体を配列で取り出す。"""
-    inventory = _get(obtainer, "inventory")
-    if isinstance(inventory, dict):
-        return list(inventory.values())
-    if isinstance(inventory, (list, tuple)):
-        return list(inventory)
-    inner = _get(inventory, "inventory")
-    if isinstance(inner, dict):
-        return list(inner.values())
-    if isinstance(inner, (list, tuple)):
-        return list(inner)
-    return []
+    """売買UIへ渡される在庫実体を配列で取り出す（持ち物の辞書はローダの `items.inventory_of`）。"""
+    inventory = items.inventory_of(obtainer)
+    return list(inventory.values()) if inventory is not None else []
 
 
 def _shop_owner(app):
     """いま居る施設の主。引けなければ None。
 
-    引き方は `312_shop_restock` と同じ（ロード直後の `location` は id の文字列
-    なので引き当て直す）。MOD どうしは import しないので、同じ形をここにも置く。
+    施設と主はローダの `ui.facility_owner`（ロード直後の `location` は id の文字列なので引き当て直す。
+    主が人物そのものでも id でも受ける）。
     """
     if app in (None, frames.MISSING):
         return None
-    location = _get(getattr(app, "player", None), "location", None)
-    if location in (None, frames.MISSING):
-        return None
-    facility = location
-    if isinstance(location, str):
-        found = ui.find_facility(ui.current_area(app), location)
-        facility = found[0] if isinstance(found, (tuple, list)) and found else None
-    if facility is None:
-        return None
-    owner = getattr(facility, "owner", None)
-    if owner is None:
-        return None
-    if isinstance(owner, (str, int)):
-        return ui.character_of(app, str(owner))
-    return owner
+    return ui.facility_owner(app)[1]
 
 
-def _inventory_dict(obtainer):
-    """ゲームが店主へ持たせている在庫辞書。生成前後の差を見るために使う。"""
-    inventory = _get(obtainer, "inventory")
-    if isinstance(inventory, dict):
-        return inventory
-    inner = _get(inventory, "inventory")
-    return inner if isinstance(inner, dict) else None
+#: ゲームが店主へ持たせている在庫辞書。生成前後の差を見るために使う（ローダの `items.inventory_of`）。
+_inventory_dict = items.inventory_of
 
 
 def _selected_major_product(record, scope, owner):
@@ -1177,7 +1073,7 @@ def _selected_major_product(record, scope, owner):
     products = record.get("major_products") if isinstance(record, dict) else None
     if not isinstance(products, (list, tuple)) or not products:
         return ""
-    owner_id = _short(_get(owner, "id", ""), 120)
+    owner_id = frames.short(_get(owner, "id", ""), 120)
     seed = "{}\0{}\0{}".format(scope[0], scope[1], owner_id).encode(
         "utf-8", errors="replace")
     index = int.from_bytes(hashlib.sha256(seed).digest()[:8], "big") % len(products)
@@ -1194,14 +1090,14 @@ def _specialty_messages(snapshot, record, product, value):
         "あなたはRPGの店へ地域の特産品を1個だけ追加する担当です。"
         "JSONオブジェクト1個だけを返してください。配列や前後の説明は返しません。\n\n"
         "【必須規則】\n"
-        "・item_nameは指定された特産品名と一字一句同じ日本語にする。"
+        "・item_nameは指定された特産品名と一字一句同じ{lang}にする。"
         "高級な、上質な、希少な等の装飾語を足さない。\n"
         "・1個の普通の商品として説明し、別の都市や世界の設定を混ぜない。\n"
         "・item_category.typeとsub_typeは次の許可された組合せだけを使う。\n{}\n"
         "・rarityは common、rare、magical、epic、legendary、mythic のどれか。\n"
         "・item_appearanceは画像生成用の短い英語1文にする。\n"
         "・valueは指定値をそのまま返す。金額や能力値は考えない。"
-    ).format("\n".join(category_lines))
+    ).format("\n".join(category_lines), lang=llm.language_name())
     payload = {
         "world_key": snapshot.get("world_key", ""),
         "area_id": snapshot.get("area_id", ""),
@@ -1211,30 +1107,30 @@ def _specialty_messages(snapshot, record, product, value):
         "major_product": product,
         "value": value,
     }
-    return [
+    return llm.add_language_rule([
         {"role": "system", "content": system_text},
         {"role": "user", "content": json.dumps(
             payload, ensure_ascii=False, indent=2)},
-    ]
+    ])
 
 
 def _normalize_specialty(raw, product, value):
     """LLMの返答をゲームへ渡せる1商品へ狭める。勝手な分類補正はしない。"""
-    data = _raw_dict(raw)
+    data = llm.parse_json(raw)
     if not isinstance(data, dict) or not product:
         return None
     category = data.get("item_category")
     if not isinstance(category, dict):
         return None
-    item_type = _short(category.get("type"), 60).casefold()
-    sub_type = _short(category.get("sub_type"), 80).casefold()
+    item_type = frames.short(category.get("type"), 60).casefold()
+    sub_type = frames.short(category.get("sub_type"), 80).casefold()
     if item_type not in VALID_SUBTYPES or sub_type not in VALID_SUBTYPES[item_type]:
         return None
-    rarity = _short(data.get("rarity"), 40).casefold()
+    rarity = frames.short(data.get("rarity"), 40).casefold()
     if rarity not in VALID_RARITIES:
         return None
-    description = _short(data.get("description"), 1000)
-    appearance = _short(data.get("item_appearance"), 1000)
+    description = frames.short(data.get("description"), 1000)
+    appearance = frames.short(data.get("item_appearance"), 1000)
     if not description or not appearance:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1278,7 +1174,7 @@ def _ask_specialty_item(ctx, write, snapshot, record, product, value):
         return None
     raw = llm.ask(
         ctx,
-        SPECIALTY_MANAGER_NAME,
+        MANAGER_NAME,
         _specialty_messages(snapshot, record, product, value),
         timeout=LLM_TIMEOUT,
         structure=structure,
@@ -1322,8 +1218,8 @@ def _visible_inventory_context(item_widget, app):
     player = _get(app, "player", None)
     if obtainer is player and player is not None:
         return "own"
-    obtainer_id = _short(_get(obtainer, "id", ""), 120)
-    player_id = _short(_get(player, "id", ""), 120)
+    obtainer_id = frames.short(_get(obtainer, "id", ""), 120)
+    player_id = frames.short(_get(player, "id", ""), 120)
     return "own" if obtainer_id and obtainer_id == player_id else ""
 
 
@@ -1338,8 +1234,8 @@ def _trade_owner_side(item_widget, app):
         return False
     if obtainer is player:
         return False
-    obtainer_id = _short(_get(obtainer, "id", ""), 120)
-    player_id = _short(_get(player, "id", ""), 120)
+    obtainer_id = frames.short(_get(obtainer, "id", ""), 120)
+    player_id = frames.short(_get(player, "id", ""), 120)
     if obtainer_id and player_id:
         return obtainer_id != player_id
     return True
@@ -1356,7 +1252,7 @@ def _name_hit(names, item_key):
 
     完全一致か、**プロフィール側の名前が商品名の中に在る**ときだけ当てる。
     LLMが書いた名前どうしは表記が揺れるので（「灼熱の鱗」と「炎竜の鱗」）、
-    緩い照合にしても当たらない。当たらないぶんはジャンルの層が受ける。
+    緩い照合にしても当たらない。
     1文字の語が広く当たる事故（「鉄」が「鉄の剣」に当たる）を避けるため、
     包含は2文字以上に限る。
     """
@@ -1469,7 +1365,7 @@ def _score_percent(score):
     # 値段の話なのか能力値の話なのか読み取れない。
     # 説明欄に値段だけのラベルは無く（`109_` の実測で name / attributes / desc の
     # 3枚）、値段は `attributes` の文へ混ざるので、数字の隣には置けない。
-    return PERCENT_FORMAT.format(percent) if percent else ""
+    return t(PERCENT_FORMAT, percent=percent) if percent else ""
 
 
 def configured_score_mark(score):
@@ -1551,9 +1447,12 @@ def _regional_multiplier(score):
 
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME)
+    # apply のたびに同じ中身で出る行（`installed:` と関所の `adjusts item prices`）は、注入の間に1回だけ書く
+    # （遅れて当て直す boot のたびに並ぶため。VERIFICATION.md §3.78）。注入し直すと新しいログに書き直す。
+    write_settled = ctx.logger(LOG_BASENAME, span="injection", unrepeated=True, span_key="settled")
+    # 窓口に名乗る持ち主名。`ctx.mod_name` は apply() の間だけ引ける。
+    owner_name = ctx.mod_name or "405_regional_economy"
     state = _store()
-    # 注入のときにログが世代送りされたら、`installed:` などを新しいログに書き直す（版4）。
-    _forget_if_log_replaced(state, ctx.out_path(LOG_BASENAME))
     jobs = state["jobs"]
     schedule = ui.scheduler(ctx, "regional economy")
     screen = ui.Screen(ctx, write, tag="regional economy",
@@ -1811,7 +1710,7 @@ def apply(ctx):
             return
         trade_owner = _trade_owner_side(item_widget, ui.find_app())
         score_text = configured_score_mark(score)
-        name = _short(_get(target, "name", ""), 240)
+        name = frames.short(_get(target, "name", ""), 240)
         is_specialty = (_major_product_hit(record, name) or
                         (isinstance(classification, dict) and
                          classification.get("classification") == "major_product"))
@@ -1819,6 +1718,8 @@ def apply(ctx):
         if (specialty_choice not in SPECIALTY_MARK_CHOICES or
                 specialty_choice == "なし"):
             specialty_choice = ""
+        if specialty_choice == DEFAULT_SPECIALTY_MARK_TEXT:
+            specialty_choice = t(DEFAULT_SPECIALTY_MARK_TEXT)
         specialty_text = specialty_choice if is_specialty else ""
         suffix_parts = [text for text in (score_text, specialty_text) if text]
         suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
@@ -1857,10 +1758,6 @@ def apply(ctx):
             label.text = text
             setattr(label, "_instantale_regional_text", text)
             setattr(label, "_instantale_regional_plain", base_name)
-            # 属性を読むことで、ゲーム側の実際の書体・サイズを経由していることを
-            # 明示する。値は変更せず、手元の環境の設定をそのまま使う。
-            frames.text_of(label, "font_name")
-            frames.attr(label, "font_size", None)
         except Exception:
             ctx.log_exc("regional economy: cannot append item marker to name")
 
@@ -2049,19 +1946,20 @@ def apply(ctx):
         multiplier = _regional_multiplier(score)
         return None if multiplier == 1.0 else price * multiplier
 
-    def write_adjust(text):
-        """関所が段を置いたときの1行。前に書いた中身と同じなら書かない（版4）。
-
-        `prices.adjust` は段を置くたびに `prices: '...' adjusts item prices (...)` を書き、
-        遅れて当て直す boot のたびに同じ行が並んでいた（約40日で415行）。
-        関所が `adjust` に渡した書き手を使うのはその1行だけ。
-        """
-        _write_changed(state, write, "prices.adjust", text)
-
+    # 関所が段を置いたときの1行（`prices: '...' adjusts item prices (...)`）は `write_settled` に書かせる。
+    # 関所が `adjust` に渡した書き手を使うのはその1行だけ。
     prices.install(ctx, write)
-    prices.adjust(os.path.basename(getattr(ctx, "mod_dir", "") or
-                                   "405_regional_economy"),
-                  regional_for, temporary=True, write=write_adjust)
+    def regional_note(item, _key):
+        """値段の内訳に出す見出しと理由（ローダの `prices.breakdown`）。照らした品の名前で言う。"""
+        scope, record = profile_for(ui.find_app())
+        found = _classification_for_item(state, scope, record, item) or {}
+        goods = t(NOTE_SEP).join(found.get("matched_goods") or [])
+        score = _classification_price_score(found) if found else None
+        if not goods or score is None or score == 3:
+            return t(NOTE_HEAD)
+        return t(NOTE_HEAD), t(NOTE_SURPLUS if score < 3 else NOTE_SHORTAGE, goods=goods)
+
+    prices.adjust(owner_name, regional_for, temporary=True, write=write_settled, note=regional_note)
 
     def after_move(call):
         """エリア到達。プロフィール生成の唯一の入口（施設に着いた後。ローダの窓口 `arrivals`）。
@@ -2072,13 +1970,16 @@ def apply(ctx):
         """
         schedule_current(call.app, "area arrival")
 
-    arrivals.on(os.path.basename(getattr(ctx, "mod_dir", "") or "") or "405_regional_economy", ctx, (arrivals.FACILITY,), after=after_move, write=write)
+    arrivals.on(owner_name, ctx, (arrivals.FACILITY,), after=after_move, write=write)
 
-    @ctx.wrap("__main__:ShoppingStartManagerRemake.execute",
-              required=False, safe=True)
-    def stock_generation_batch(orig, self, *args, **kwargs):
-        """初回生成と312の再入荷を区別せず、ゲームの1回の処理として囲う。"""
-        batch = {"manager": id(self), "claimed": False}
+    # 売買を押したとき（`execute`）と棚に品を並べ終えたとき（`set_item_from_world_data`）は
+    # ローダの窓口 `shopping`（TECH.md §3.3.21）。
+    def stock_batch_open(call):
+        """初回生成と312の再入荷を区別せず、ゲームの1回の処理として囲う（`ENTER` の前）。
+
+        戻り値（この回の印と前の印）は `stock_batch_close` に `call.memo` で渡る。
+        """
+        batch = {"manager": id(call.obj), "claimed": False}
         with state["specialty_lock"]:
             previous = state.get("stock_batch")
             state["stock_batch"] = batch
@@ -2087,43 +1988,49 @@ def apply(ctx):
         # （GAME.md §2.13.1）。`finally` に置くと画面が先に開き、
         # LLM が売買画面の上で走る（実機）。
         try:
-            classify_shop(self, stock_only=True)
+            classify_shop(call.obj, stock_only=True)
         except Exception:
             ctx.log_exc("regional economy: shop classification failed")
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            with state["specialty_lock"]:
-                if state.get("stock_batch") is batch:
-                    state["stock_batch"] = previous
+        return batch, previous
 
-    @ctx.wrap("__main__:ShoppingStartManagerRemake.set_item_from_world_data",
-              required=False, safe=True)
-    def classify_laid_stock(orig, self, *args, **kwargs):
-        """品を並べ終えた直後に、新しく並んだ品を検品する（売買画面を開く前に済ませる）。
+    def stock_batch_close(call):
+        """元の処理が投げても印を戻す（always）。"""
+        if not call.memo:
+            return
+        batch, previous = call.memo
+        with state["specialty_lock"]:
+            if state.get("stock_batch") is batch:
+                state["stock_batch"] = previous
+
+    shopping.on(owner_name, ctx, (shopping.ENTER,), before=stock_batch_open, after=stock_batch_close,
+                always=True, write=write)
+
+    def classify_laid_stock(call):
+        """品を並べ終えた直後に、新しく並んだ品を検品する（売買画面を開く前に済ませる。`LAY` の後）。
 
         初めて開いた店・312 の入れ替えの後は、棚の品が全部ここで並ぶ。売買画面を開く手前で聞くと、
         ゲームが選択肢を戻してから待機表示を出すまでの間に元のメニューが見える。
         ここはまだゲームの待機表示の中（`shopping_start_method_1` のワーカースレッド）なので、
-        待機表示は重ねずにそのまま聞く。`340_shop_lineup` が同じ場所で足す品も、
-        405 が外側に重なるので一緒に聞ける。
+        待機表示は重ねずにそのまま聞く。`340_shop_lineup` が同じ場所で足す品も一緒に聞ける
+        （窓口では、どの MOD の `before` で足した品も全部の `after` が見る）。
         """
-        result = orig(self, *args, **kwargs)
         try:
-            classify_shop(self, busy=False)
+            classify_shop(call.obj, busy=False)
         except Exception:
             ctx.log_exc("regional economy: classification after the stock was laid failed")
-        return result
+
+    shopping.on(owner_name, ctx, (shopping.LAY,), after=classify_laid_stock, write=write)
 
     @ctx.wrap("__main__:ShoppingStartManagerRemake.generate_item_in_shopping",
               required=False, safe=True)
-    def observe_stock_item(orig, self, item_data=None,
-                           shop_owner_instance=None, item_stock_tier=None,
-                           *args, **kwargs):
+    def observe_stock_item(orig, self, *args, **kwargs):
         """通常商品の生成を先に通し、その一連で特産品を一度だけ追加する。"""
-        result = orig(self, item_data, shop_owner_instance, item_stock_tier,
-                      *args, **kwargs)
+        # (item_data, shop_owner_instance, item_stock_tier)
+        result = orig(self, *args, **kwargs)
         try:
+            item_data = frames.arg(args, kwargs, "item_data", 0)
+            shop_owner_instance = frames.arg(args, kwargs, "shop_owner_instance", 1)
+            item_stock_tier = frames.arg(args, kwargs, "item_stock_tier", 2)
             claimed = False
             with state["specialty_lock"]:
                 batch = state.get("stock_batch")
@@ -2148,14 +2055,14 @@ def apply(ctx):
         return "choices are {}".format(
             list(frames.attr(app, "to_display_buttons", []) or []))
 
-    def hold_for_classification(orig, app, left, right, label_text, situation,
-                                extra_args, extra_kwargs, scope, record,
+    def hold_for_classification(orig, app, call_args, call_kwargs, scope, record,
                                 snapshots, wanted):
         """検品が済むまで売買画面を描かせない。**待つのは別スレッド。**
 
         メインスレッドで待つと Clock が止まり、待機表示のアニメごと画面が
         固まる（実機。`・・・` が出たまま固まって見えた）。
         ここは待機表示を出して**すぐ戻り**、済んだら元の処理を呼ぶ。
+        元の処理へは、ラッパーが受け取った引数（`call_args` / `call_kwargs`）をそのまま渡す。
 
         戻り値が真なら、呼び側は `orig` を呼ばずに降りる。
         """
@@ -2179,8 +2086,7 @@ def apply(ctx):
 
         def open_now():
             try:
-                orig(app, left, right, label_text, situation,
-                     *extra_args, **extra_kwargs)
+                orig(app, *call_args, **call_kwargs)
             except Exception:
                 ctx.log_exc("regional economy: could not open the trade window")
             write("trade window opened; " + _choice_state(app))
@@ -2230,12 +2136,13 @@ def apply(ctx):
 
     @ctx.wrap("__main__:InstantaleApp.toggle_twin_inventory_window",
               required=False, safe=True)
-    def inspect_trade_window(orig, self, left_inventory_obtainer=None,
-                             right_inventory_obtainer=None,
-                             left_label_text=None, situation=None,
-                             *args, **kwargs):
+    def inspect_trade_window(orig, self, *args, **kwargs):
         """検品済みの結果を値段へ乗せてから、元の売買画面処理を呼ぶ。"""
         try:
+            # (left_inventory_obtainer, right_inventory_obtainer, left_label_text, situation)
+            left_inventory_obtainer = frames.arg(args, kwargs, "left_inventory_obtainer", 0)
+            right_inventory_obtainer = frames.arg(args, kwargs, "right_inventory_obtainer", 1)
+            situation = frames.arg(args, kwargs, "situation", 3)
             # 所持品の窓（situation=None）と402の受け渡しは素通しする。
             if situation == TRADE_SITUATION:
                 scope, record = profile_for(self)
@@ -2254,23 +2161,17 @@ def apply(ctx):
                                                 right_inventory_obtainer)
                     wanted = _unclassified(state, scope, record, snapshots)
                     if wanted and hold_for_classification(
-                            orig, self, left_inventory_obtainer,
-                            right_inventory_obtainer, left_label_text,
-                            situation, args, dict(kwargs),
+                            orig, self, tuple(args), dict(kwargs),
                             scope, record, snapshots, wanted):
                         return None
                     if snapshots:
                         _apply_trade_classifications(scope, record, snapshots)
         except Exception:
             ctx.log_exc("regional economy: trade window overlay failed")
-        return orig(self, left_inventory_obtainer,
-                    right_inventory_obtainer, left_label_text,
-                    situation, *args, **kwargs)
+        return orig(self, *args, **kwargs)
 
-    @ctx.wrap("__main__:InstantaleApp.close_shopping_window_process",
-              required=False, safe=True)
-    def closing_shop(orig, self, *args, **kwargs):
-        """売買画面から戻ったら、店の選択肢を塗り直す。
+    def closing_shop(call):
+        """売買画面から戻ったら、店の選択肢を塗り直す（ローダの窓口 `twin_windows` の `CLOSE` の後）。
 
         **待機表示を出した回の後始末はここにしか置けない。**
         待機表示は選択肢の文字を `・・・` で上書きして画面へ塗る。解いた時点で
@@ -2281,34 +2182,33 @@ def apply(ctx):
         どこでも `buttons` と `to_display_buttons` は正しい文字のままで、
         **データではなく画面だけが古い**。だから塗り直しで足りる。
         閉じるのは `toggle_twin_inventory_window` を通らないので、
-        この経路を別に包む必要がある。
+        この経路を別に受ける必要がある。
         """
-        result = orig(self, *args, **kwargs)
         try:
             # `apply_buttons` は必ず次のフレームで塗る（`ui.Screen`）。
             # 閉じる処理と同じ流れで塗ると、ゲーム自身の描画に上書きされる。
-            screen.apply_buttons(self, None, "shop closed")
+            screen.apply_buttons(call.obj, None, "shop closed")
         except Exception:
             ctx.log_exc("regional economy: could not repaint the shop choices")
-        return result
 
-    @ctx.wrap("scripts.hud.new_hud:ItemDetailBox.update_content",
-              required=False, safe=True)
-    def item_detail(orig, self, item=None, *args, **kwargs):
-        """売買の値段を保ち、許可された所持品画面だけへ需給印を重ねる。
+    twin_windows.on(owner_name, ctx, (twin_windows.CLOSE,), after=closing_shop, write=write)
 
-        129は品を選ぶたびに値段を素から組み直す（`detail` 経路）。
-        こちらは129の後段なので、その直後に掛け直す。
+    # 説明欄（`ItemDetailBox.update_content`）はローダの窓口 `items` の `DETAIL`（TECH.md §3.3.21）。
+    def item_detail_before(call):
+        """売買の値段を保ち、許可された所持品画面だけへ需給印を重ねる（描く前に読む）。
+
+        値段の掛け直しはローダの値段の関所が持つ（129 が品を選ぶたびに素から組み直した後に段が乗る）。
+        戻り値は `item_detail_after` に `call.memo` で渡る。
         """
-        app = ui.find_app()
-        target = _get(item, "item_instance", None) or item
-        context = _visible_inventory_context(item, app)
-        scope = record = None
+        item = call.raw_item                # 画面の部品のまま（どの画面の品かを見る）
+        target = call.item                  # 中の品（ローダの `items.unwrap`）
+        context = _visible_inventory_context(item, call.app)
+        record = None
         score = 3
         classification = None
         try:
             if target is not None and context:
-                scope, record = profile_for(app)
+                scope, record = profile_for(call.app)
                 if record is not None:
                     # **検品していない品には何も出さない。**
                     # 名前とジャンルからの推測で出していた頃は、値段が動いて
@@ -2317,13 +2217,22 @@ def apply(ctx):
                     classification = _classification_for_item(
                         state, scope, record, target)
                     if classification is not None:
-                        score = _classification_display_score(classification)
+                        # 価格の印は値段の側と同じ score で出す。特産品の score は関連の強さで、
+                        # 値段を動かさないので価格の印にしない（DOC.md の値段と表示の節）。
+                        score = _classification_price_score(classification) or 3
         except Exception:
             ctx.log_exc("regional economy: item detail overlay failed")
-        result = orig(self, item, *args, **kwargs)
+        return item, target, context, record, score, classification
+
+    def item_detail_after(call):
+        """描いた後に、名前の後ろへ需給印を足す。"""
+        if not call.memo:
+            return
+        item, target, context, record, score, classification = call.memo
+        box = call.obj
         try:
             if context and record is not None and target is not None:
-                paint_item_markers(self, item, target, record, score,
+                paint_item_markers(box, item, target, record, score,
                                    classification=classification)
                 # native Labelのtexture_sizeが更新されるのは次フレームに
                 # なることがある。再利用される詳細箱が同じ商品のまま
@@ -2331,21 +2240,22 @@ def apply(ctx):
                 item_snapshot = _item_snapshot(target)
                 item_key = (item_snapshot.get("item_key")
                             if isinstance(item_snapshot, dict) else "")
-                setattr(self, "_instantale_regional_item_key", item_key)
+                setattr(box, "_instantale_regional_item_key", item_key)
 
                 def repaint():
-                    if (frames.attr(self, "_instantale_regional_item_key", "")
+                    if (frames.attr(box, "_instantale_regional_item_key", "")
                             != item_key):
                         return
-                    paint_item_markers(self, item, target, record, score,
+                    paint_item_markers(box, item, target, record, score,
                                        classification=classification)
 
                 schedule(repaint, delay=0)
             else:
-                clear_item_markers(self)
+                clear_item_markers(box)
         except Exception:
             ctx.log_exc("regional economy: item marker display failed")
-        return result
+
+    items.on(owner_name, ctx, (items.DETAIL,), before=item_detail_before, after=item_detail_after, write=write)
 
     ctx.log("regional economy: installed profile, "
             "batch classification, prices, markers, and specialty stock")
@@ -2354,6 +2264,4 @@ def apply(ctx):
                  " (strong={:g} weak={:g} style={!r})".format(
                      float(STRONG_FLUCTUATION_MULTIPLIER),
                      float(WEAK_FLUCTUATION_MULTIPLIER), MARK_STYLE))
-    # 版4: apply のたびに書いていた（遅れて当て直す boot を含めて約40日で約870行）。
-    # 前に書いた中身と同じなら書かない。
-    _write_changed(state, write, "installed", installed)
+    write_settled(installed)

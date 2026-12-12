@@ -240,6 +240,8 @@ class FakeCtx:
     # ここを自前で書くと、
     # 検査だけが別のログ処理を通ることになる（`write_json` と同じ理由）。
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。偽物は mod_dir を持たないので None。
+    mod_name = None
 
     def logger(self, name, **kw):
         import instantale_modloader as _ml
@@ -351,6 +353,10 @@ def setup(members=("71",), enemies=None, configure=None, enemy_as_dict=False,
                                                          current_hp=hp, max_hp=hp)
     main.current_app = app
 
+    # 1手と戦闘の始まりはローダの窓口 `battles` が包む。関所の印は sys に残るので、
+    # クラスを作り直すたびに忘れさせて、この ctx の上に包み直させる。
+    from instantale_modloader import battles
+    battles.reset()
     ctx = FakeCtx(OUT_DIR)
     module = load_mod(MOD, "battle_damage_display_mod")
     if configure is not None:
@@ -452,6 +458,15 @@ app, ctx, mod = setup()
 set_hp(app.player, 20)
 strike(app, (app.player, 45))
 check("回復も出る", any("25 回復した" in t for t in mod_lines(app)), app.texts)
+
+print("=== 倒れた者を起こした差は回復ではない ===")
+app, ctx, mod = setup()
+strike(app, (app.player, -3210))
+strike(app, (app.player, 1))
+check("-3210 から 1 へ戻っても回復と出さない",
+      not any("回復した" in t for t in mod_lines(app)), app.texts)
+strike(app, (app.player, 21))
+check("起きた後の回復は出る", any("20 回復した" in t for t in mod_lines(app)), app.texts)
 
 app, ctx, mod = setup(configure=lambda m: setattr(m, "SHOW_HEALING", False))
 set_hp(app.player, 20)
@@ -590,6 +605,18 @@ check("1回の報告は MAX_LINES 行まで",
       len(mod_lines(app)[0].split("\n")) == mod.MAX_LINES, mod_lines(app))
 check("  → 省いた本数を記録に残す", "not shown" in read_log(), read_log()[-300:])
 
+print("=== 同じ名前の敵（鍵は連番付き。GAME.md §2.10）===")
+# ゲームは同じ名前の敵を `<名前>2` の鍵で並べ、敵の欄と本文もその形で出す。持ち主の name は連番なし
+app, ctx, mod = setup(enemies=[("ネズミ犬", "ネズミ犬", 30), ("ネズミ犬2", "ネズミ犬", 30)])
+strike(app, (enemy(app, "ネズミ犬2"), 12))
+check("2体目の行は鍵の名前（連番付き）", any(t.startswith("ネズミ犬2 ") for t in mod_lines(app)),
+      mod_lines(app))
+check("  → 1体目の名前では出さない",
+      not any(line.startswith("ネズミ犬 ") for t in mod_lines(app) for line in t.split("\n")), mod_lines(app))
+check("鍵が名前で始まらない形（数字の鍵など）は name のまま",
+      mod.enemy_label("0", "ゴブリンの斥候") == "ゴブリンの斥候"
+      and mod.enemy_label("Rat-Dog2", "Rat-Dog") == "Rat-Dog2")
+
 print("=== 行の頭に付ける記号（LINE_PREFIX）===")
 app, ctx, mod = setup()
 strike(app, (enemy(app), 11))
@@ -684,6 +711,33 @@ strike(app, status_plan=[(enemy(app), "筋力低下", weak)])
 check("設定 OFF なら出ない", not mod_lines(app), app.texts)
 check("設定が mod.json にある", "SHOW_STATUS" in (manifest().get("settings") or {}))
 
+print("=== 英語の画面（lang/en.json。TECH.md §5.17）===")
+from instantale_modloader import i18n as _i18n  # noqa: E402
+app, ctx, mod = setup()
+
+
+def shown_lines(app):
+    """mod が出した行を1行ずつ（1回の報告は改行でつないで出る）。"""
+    return [line for text in mod_lines(app) for line in text.split("\n")]
+
+
+with _i18n.override("en"):
+    strike(app, (enemy(app), 11), (app.player, 52),
+           status_plan=[(enemy(app), "筋力低下", weak)])
+check("敵へのダメージが英語で出る（名前と残りの HP が入る）",
+      "23 damage to ゴブリンの斥候 (HP 11/34)" in shown_lines(app), app.texts)
+check("受けたダメージも英語",
+      "テストプレイヤー took 8 damage (HP 52/60)" in shown_lines(app), app.texts)
+check("状態異常の名前と効果はゲームの文のまま埋める",
+      "ゴブリンの斥候 gained 筋力低下(与えるダメージが減少)" in shown_lines(app), app.texts)
+with _i18n.override("en"):
+    strike(app, status_plan=[(enemy(app), "筋力低下", None)])
+check("解除も英語", "ゴブリンの斥候's 筋力低下 wore off" in shown_lines(app), app.texts)
+app, ctx, mod = setup()
+strike(app, (enemy(app), 11))
+check("日本語では原文のまま", "ゴブリンの斥候 に 23 のダメージ（残り HP 11/34）" in shown_lines(app),
+      app.texts)
+
 print("=== 当てた対象 ===")
 app, ctx, mod = setup()
 targets = [target for target, _ in ctx.hooks]
@@ -695,6 +749,11 @@ check("取りこぼしの掃除も包む",
       "__main__:BattlePhaseManager.check_battle_end" in targets, targets)
 check("戦闘開始で台帳を取り直す",
       "__main__:BattleStartManager.start_battle" in targets, targets)
+from instantale_modloader import battles as _battles  # noqa: E402
+check("1手と戦闘の始まりは窓口 battles に登録する（自分で包まない）",
+      _battles.owners(_battles.ACTION) == ["308_battle_damage_display"]
+      and _battles.owners(_battles.START) == ["308_battle_damage_display"],
+      (_battles.owners(_battles.ACTION), _battles.owners(_battles.START)))
 check("HP を書く側（resolve_battle_effect）は包まない ― 地の文より先に出るため",
       not any("resolve_battle_effect" in target for target in targets), targets)
 check("ダメージの式（get_instant_damage）は読まない",

@@ -10,6 +10,8 @@
   地点   … 所持金が動いた地点が呼び出し元つきで `gold_move` 行に出る
   難易度 … `colosseum_enemy_generator` の難易度を位置でも kwargs でも拾う
   敗北   … `GameOverManager` で窓が閉じ、`game_over` が真になる
+  言語   … 英語表示の報酬の文と受付の言葉も報酬の文として録る。形はゲームの `tr` の答えから作るので、
+            通貨の表記を替えた文にも合う。日本語表示では日本語の目印だけで照らす（版7）
   素通り … どの包みも `orig` の戻り値をそのまま返し、例外を漏らさない
 """
 import importlib.util
@@ -232,7 +234,7 @@ check("phase ごとのランクが入る",
       facility_rows)
 
 print("闘技場でない施設は録らない")
-app.player.location = Facility("霧隠れの宿", "inn", {})
+app.player.location = Facility("宿J255", "inn", {})
 ctx.hooks["__main__:MovePhaseManager.move_phase"](lambda self: "moved", Manager(app))
 check("宿屋では行が増えない", len(rows("facility")) == 1, rows("facility"))
 app.player.location = arena
@@ -463,6 +465,80 @@ before = len(records())
 ctx.hooks["__main__:BattlePhaseManager.check_team_annihilation"](
     lambda self: False, Manager(app))
 check("閉じた後の戦闘の手は録らない", len(records()) == before, records()[before:])
+
+print("見張りの間でも闘技場の外の報酬と戦闘は録らない（版6）")
+app.player.location = arena
+app.in_colosseum_battle = 0
+app.player.gold = 500
+ctx.hooks["__main__:ColosseumMatchStart.execute"](
+    match_start_execute, Manager(app), "申し込む")
+ctx.hooks["__main__:BattleEndInColosseum.end_phase"](lambda self: "ended", Manager(app))
+before = len(records())
+app.add_text("受付: おめでとう！報酬として300Gを貰った。")
+check("閉じた直後の闘技場の報酬の文は録る",
+      [r["phase"] for r in records()[before:]] == ["reward_text"], records()[before:])
+app.player.location = Facility("ギルド", "guild", {})
+before = len(records())
+app.add_text("依頼の報酬として800Gを貰った。")
+app.player.gold += 800
+app.add_text("次の依頼を探そう。")
+ctx.hooks["scripts.functions:get_enemy_exp_lvl"](lambda tier, difficulty: 12, "normal", 30)
+check("闘技場を出た後の依頼の報酬の文・所持金・敵の数値は書かない",
+      len(records()) == before, records()[before:])
+app.player.location = arena
+
+print("英語表示の報酬の文（版7）")
+import re                                               # noqa: E402
+import types                                            # noqa: E402
+
+saved_languages = sys.modules.get("scripts.languages")
+languages = types.ModuleType("scripts.languages")
+languages.language = "en"
+
+
+def fake_tr(text):
+    """ゲームの `tr` の代わり。`130_` と同じく、答えの通貨を今の表記へ直す。"""
+    found = re.fullmatch(r"報酬として(\d+)Gを貰った。", text)
+    if found:
+        return ml.ui.rewrite_coins("You received {}G as a reward.".format(found.group(1)))
+    if text == "受付: おめでとう！":
+        return 'Receptionist: "Congratulations!"'
+    return text
+
+
+languages.tr = fake_tr
+sys.modules["scripts.languages"] = languages
+try:
+    before = len(records())
+    app.add_text("You received 278G as a reward.")
+    app.add_text('Receptionist: "Congratulations!"')
+    app.add_text("The crowd roars as you leave the sand.")
+    got = [(r["phase"], r.get("amount")) for r in records()[before:]]
+    check("英語の報酬の文と受付の言葉を報酬の文として録り、額を読む",
+          got == [("reward_text", 278), ("reward_text", None)], got)
+    ml.ui.set_currency(short_name="円")
+    try:
+        before = len(records())
+        app.add_text("You received 1,500円 as a reward.")
+        got = [(r["phase"], r.get("amount")) for r in records()[before:]]
+        check("通貨の表記を替えた英語の報酬の文も録る（`tr` の答えから作る）",
+              got == [("reward_text", 1500)], got)
+    finally:
+        ml.ui.set_currency()
+    app.player.location = Facility("ギルド", "guild", {})
+    before = len(records())
+    app.add_text("You received 800G as a reward.")
+    check("闘技場の外の英語の報酬の文は録らない", len(records()) == before, records()[before:])
+    app.player.location = arena
+    languages.language = "ja"
+    languages.tr = lambda text: text
+    check("日本語表示では言語の形を作らない（日本語の目印で照らす）", module.reward_patterns() == (),
+          module.reward_patterns())
+finally:
+    if saved_languages is None:
+        sys.modules.pop("scripts.languages", None)
+    else:
+        sys.modules["scripts.languages"] = saved_languages
 
 print("窓の外・値が読めないとき")
 app.player.location = None

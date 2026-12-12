@@ -88,27 +88,56 @@ k は審判の power で決まる（weak 1.0 〜 extreme 約 2.45）。
 格下の攻撃は容易く、格上の攻撃は避けにくい。既定は味方だけで、敵も避ける設定がある。
 
 審判の描写と数を合わせるため、**審判を呼ぶ前に**対象になりうる全員ぶんを振り、
-かわす者を頼み文の末尾に「確定済み」として書き足す（`llm.wrap_outgoing`。手番の者の名前入りの目印「である'<名前>'の行動ターン」を含む送信だけ）。
+かわす者を頼み文の末尾に「確定済み」として書き足す（窓口 `prompts` の後の段 `late`。手番の者の名前入りの目印「である'<名前>'の行動ターン」を含む送信だけ）。
+前の版は `llm.wrap_outgoing` で足していた。後の段はそれと同じく、ほかの窓口の書き換えの後に登録の新しい順で走る（TECH.md §5.18）。
 攻撃の重さでは率を変えない（重さで分けると、当てたい審判が大技へ寄る）。
 その手のダメージは同じ判定で 0 か半分にし、地の文の後ろに「（〇〇は攻撃をかわした）」を出す。
 味方側が全部かわした手では、被弾の画面の揺れ（`InstanTaleHUD.shake_window`）も止める。
+
+## 5. 攻撃とスキルの対象
+
+審判が選べる対象には手番の側の名前も入っていて、地の文では敵を斬りながら、
+対象だけ仲間や自分にした戻りがある。そのまま仲間が斬られる（GAME.md §2.10.1）。
+スキルでも、全体攻撃が仲間に当たる戻りと、自分や味方への強化が敵に掛かる戻りがある。
+主人公の通常攻撃とスキル、仲間の手の戻りで、`skill_effects` の対象を効果の `target_type` に合う側へ、
+ゲームが変換する前に揃える:
+
+  * 敵向け（`single_enemy` / `all_enemies`）で敵が居なければ、1体なら地の文に名前が出た敵か先頭の敵、
+    全体なら敵全員にする。書くのは敵の辞書の鍵
+  * 味方向け（`self` / `single_ally` / `all_allies`）に敵が入っていれば落とし、誰も残らなければ
+    手番の者（全体なら味方全員）にする
+
+`additional_effects`（反撃や武器の反動の描写が多い）、自由入力の手、敵の手番は触らない。
 
 ## 触らないもの
 
 即時回復・逃走・`physical_integrity`・経験値・戦利品はゲームのまま。
 セーブに MOD 独自の鍵は増やさない（敵の HP は戦闘中のセーブに入るが、戦闘の終わりに敵ごと消える）。
 
-## 版21
+## 英語の世界
 
-1手・計算・ダメージ・審判の出力の変換・継続効果のフックは、引数を受け取った形のまま元の関数へ渡す
-（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
+審判の関数は言語ごとに別のモジュールにある（GAME.md §2.12.3）。包みはローダの `llm.wrap_prompt` で
+言語別のモジュールの同じ関数にも当てる（TECH.md §5.3）。
+通常攻撃の頼みは窓口 `prompts` で日本語の目印から当てる（TECH.md §5.18）。
+回避の判定の目印は手番の者の名前を埋めるので言語ごとの表に持ち、英語の行は英語の審判のプロンプトの実物の文面から写した。
+足す文・状態異常の名前と説明・防御のボタンが流す文は、日本語の原文を定数に置き、ほかの言語は `lang/` の表から
+今のプロンプトの言語で引く（表に無い言語は英語。TECH.md §5.17）。
+防御とみなす言葉は語の並びなので言語ごとの表のまま `t.pick` で引く。
+前の版は `llm.for_language` の日本語の落とし先で引いていた。
+通常攻撃のスキル名は `i18n.game_forms` の形の全部と比べる（英語の世界は `Normal Attack`。TECH.md §5.17）。
+ゲームは英語の審判にも陣営の値を日本語（`敵側`）で渡すので、`GAME_ENEMY_SIDE` はそのまま比べる。
 """
 
 import math
 import random
+import re
 import time
 
-from instantale_modloader import choices, combat, frames, llm, ui
+from instantale_modloader import battles, choices, combat, frames, i18n, llm, prompts, ui
+
+#: 訳の表（`lang/<言語>.json`。TECH.md §5.17）。画面の文は画面の言語で引く。
+#: 状態異常の名前と説明・防御の文・審判への文はセーブと審判のプロンプトに入るので、`_lang` にプロンプトの言語を渡して引く。
+t = i18n.translator(__file__)
 
 # 回避の判定の乱数。グローバルの `random` から引くとゲーム自身の乱数列がずれる（TECH.md §6.1）。
 _RNG = random.Random()
@@ -173,7 +202,7 @@ GUARD_BUTTON = True
 # 主人公の通常攻撃の審判に「一撃の重さは修正で表し、追加効果にダメージを重ねない」と頼む。
 # 通常攻撃の定義は `instant_damage weak`（セーブのスキル表）。ローカルのモデルは通常の武器でも
 # 9割の手で `additional_effects` に `instant_damage`（多くは extreme）を重ね、通常攻撃が
-# スキル並みになっていた（クラウドの gpt-6-luna は重ねない。VERIFICATION.md §3.77）。
+# スキル並みになっていた（クラウドのモデルは重ねなかった。VERIFICATION.md §3.77）。
 # 敵の体力と敵の一撃の強さの既定値は重ねない出し方で決めたので、この頼みと組で効く。
 STEADY_BASIC_ATTACK = True
 
@@ -233,28 +262,64 @@ ATTR_EFFECT_MULTS = {"weak": 0.10, "normal": 0.15, "strong": 0.20,
 ATTR_SIDE = {"str": "out", "dex": "out", "int": "out", "cha": "out",
              "con": "in", "wis": "in"}
 
-ATTR_LABELS = {"str": "筋力", "dex": "敏捷", "con": "耐久",
-               "int": "知力", "wis": "賢さ", "cha": "魅力"}
+# 状態異常の名前と説明は、ゲームの `Character.status` に書くデータ（セーブと審判のプロンプトに入る）なので
+# 画面の言語では引かず、書くときのプロンプトの言語で `t(…, _lang=…)` で引く（ローダの battle_effects の STATUS_NAMES と同じ扱い）。
+# ほかの言語の文は lang/ の表（無い言語は英語）。
+ATTR_LABELS = {"str": i18n.mark("筋力"), "dex": i18n.mark("敏捷"), "con": i18n.mark("耐久"),
+               "int": i18n.mark("知力"), "wis": i18n.mark("賢さ"), "cha": i18n.mark("魅力")}
+# 能力の名前の後ろに付ける語（強化・低下）。英語の表の語は前に空白を持つ（空白を置いてつなぐ）。
+ATTR_SUFFIXES = {"enhancement": i18n.mark("強化", _ctx="能力の状態異常"),
+                 "reduction": i18n.mark("低下", _ctx="能力の状態異常")}
+# 倍率の説明。(与える側か受ける側, 増えるか) → 文。
+ATTR_DESCRIPTIONS = {("out", True): i18n.mark("与えるダメージが増加"), ("out", False): i18n.mark("与えるダメージが減少"),
+                     ("in", True): i18n.mark("受けるダメージが減少"), ("in", False): i18n.mark("受けるダメージが増加")}
 
 # 復元した AttributeEffect に付ける期限（審判のスキーマに期限が無いため）。
 ATTR_DURATION = 3
 
 # 防御の構え。状態異常としても見えるようにする（表示と審判のプロンプト用）。
-GUARD_STATUS_NAME = "防御の構え"
-GUARD_STATUS_DESCRIPTION = "身を固めて次の行動まで受けるダメージを抑えている。"
+# ほかの言語の文は lang/ の表から、書くときのプロンプトの言語で引く。
+GUARD_STATUS_NAME = i18n.mark("防御の構え")
+GUARD_STATUS_DESCRIPTION = i18n.mark("身を固めて次の行動まで受けるダメージを抑えている。")
 
 # 自由入力を防御と見なす言葉。
 GUARD_WORDS = ("防御", "構え", "盾", "守る", "守り", "受け流", "回避", "かわす")
+# 言語ごとの言葉。英語は小文字にした入力と比べる（語の頭の部分一致。defens は defense / defensive）。
+GUARD_WORDS_BY_LANG = {
+    "ja": GUARD_WORDS,
+    "en": ("guard", "defend", "defens", "block", "brace", "shield", "protect", "parry", "evade", "dodge", "stance"),
+}
+
+
+def is_guard_input(command, lang):
+    """自由入力 `command` が防御の言葉を含むか。日本語の言葉は部分一致、英字の言葉は語の頭の一致。
+
+    英字の言葉を部分一致で探していた版では、`embrace`（brace）や `distance`（stance）でも構えが付いた。
+    """
+    if not isinstance(command, str):
+        return False
+    text = command.lower()
+    for word in t.pick(GUARD_WORDS_BY_LANG, _lang=lang or llm.prompt_language()) or ():
+        if word.isascii() and word.isalpha():
+            if re.search(r"(?<![a-z])" + re.escape(word), text):
+                return True
+        elif word in text:
+            return True
+    return False
+
 
 # 防御ボタンが流す自由入力の文。
-GUARD_COMMAND = "防御に徹して身を守る"
-GUARD_BUTTON_LABEL = "防御"
+# ほかの言語の文は lang/ の表からプロンプトの言語で引く。英語の文も `GUARD_WORDS_BY_LANG` の言葉を含む（自由入力の検出でも構えになる）。
+GUARD_COMMAND = i18n.mark("防御に徹して身を守る")
+# ボタンの文言の原文。画面には `t()` で引いた字を出す。
+# 窓口 `choices` の `labels`（前の版がセーブに焼いたボタンの見分け）には原文のまま渡す。
+GUARD_BUTTON_LABEL = i18n.mark("防御")
 
 # 防御の置き場所はスキル一覧の中（先頭）。
 # 戦闘画面のボタンは4つで枠が埋まっていて、5つ目は画面右へあふれて
 # 右側の UI と重なる（実機）。戦闘画面には足さず、
 # スキルのボタンの名前をこれに変えて、開いた一覧の先頭に防御を入れる。
-SKILL_MENU_LABEL = "スキル・防御"
+SKILL_MENU_LABEL = i18n.mark("スキル・防御")
 
 # スキル一覧の画面を組んでいるマネージャ（out/recon/targets.txt）。
 # 戦闘画面のスキルのボタンもこのクラス名を spec に持つ。
@@ -266,23 +331,126 @@ SKILL_MANAGER_CLS = "SkillChoicePhaseManager"
 CANCEL_MANAGER_CLS = "CancelBattleActionManager"
 
 
-# 通常攻撃の審判（`referee_player_attack_new_new`）の頼み文にだけある行。
+# 通常攻撃の審判の頼みの名前（`referee_player_attack_new_new`）。
+BASIC_ATTACK_MANAGER = "referee_player_attack_new_new"
+# 通常攻撃の審判の頼み文にだけある行。
 # 仲間・敵の審判は「スキル詳細とは別の」、スキルと自由入力の審判にはこの行が無い（output_data の実記録）。
 BASIC_ATTACK_LINE = ("- additional_effects: 戦闘の状況や流れから本来とは別の追加効果が"
                      "発生すると考えられる場合、その内容を記入する。追加が無い場合は空のリストを返す。")
-BASIC_ATTACK_RULE = ("通常攻撃そのもののダメージは skill_effects で既に発動するので、"
-                     "ここに instant_damage として重ねて書かない。一撃の重さは modifications で表す。")
+# 行を指す目印。ほかの言語の形は窓口 `prompts` が引き直す（英語は手で直した表。TECH.md §5.18）。
+BASIC_ATTACK_MARKER = "- additional_effects: 戦闘の状況や流れから本来とは別の追加効果が"
+# 行の末尾に足す頼み。ほかの言語の文は lang/ の表から引く（無い言語は英語）。
+BASIC_ATTACK_RULE = i18n.mark("通常攻撃そのもののダメージは skill_effects で既に発動するので、"
+                              "ここに instant_damage として重ねて書かない。一撃の重さは modifications で表す。")
 
 
 # ================================================================ 純関数
 # 数の芯はモジュール直下に置く。オフラインの検査（tools/tests/）から直接叩ける。
 
-def steady_basic_attack(text):
-    """通常攻撃の審判の頼み文なら、`additional_effects` の行の末尾に頼みを足す。それ以外はそのまま。"""
-    if not isinstance(text, str) or BASIC_ATTACK_LINE not in text \
-            or BASIC_ATTACK_RULE in text:
-        return text
-    return text.replace(BASIC_ATTACK_LINE, BASIC_ATTACK_LINE + BASIC_ATTACK_RULE, 1)
+def steady_basic_attack(p):
+    """通常攻撃の審判のプロンプト `p`（窓口 `prompts` の `Prompt`）の `additional_effects` の行の末尾に頼みを足す。
+
+    足したら True。行が無い・もう足してあるなら何もしない。
+    日本語は行にそのまま続け、ほかの言語は空白1つを挟む。
+    """
+    rule = t(BASIC_ATTACK_RULE, _lang=p.lang)
+    spot = p.line(BASIC_ATTACK_MARKER)
+    if not spot or rule in spot.text:
+        return False
+    return spot.append(rule if p.lang == "ja" else " " + rule)
+
+
+# 通常攻撃のスキル名（セーブのスキル表と、仲間の審判の戻りの `skill`）。
+BASIC_ATTACK_SKILL = "通常攻撃"
+# 審判 `referee_npc` の `side` と 1手の `character_side` で、敵の手番を表す語（GAME.md §2.10）。
+GAME_ENEMY_SIDE = "敵側"
+
+
+def write_field(holder, name, value):
+    """`read_field` の書く側。辞書でも pydantic のモデルでも同じように書く。"""
+    if isinstance(holder, dict):
+        holder[name] = value
+    else:
+        setattr(holder, name, value)
+
+
+# 効果の `target_type`（スキルの表の値）→ 対象が居るべき側。表に無い語の効果は触らない。
+ENEMY_TARGET_TYPES = {"single_enemy": "one", "all_enemies": "all"}
+ALLY_TARGET_TYPES = {"self": "self", "single_ally": "one", "all_allies": "all"}
+
+
+def _target_list(targets):
+    if isinstance(targets, str):
+        targets = [targets]
+    return [str(t) for t in (targets or [])]
+
+
+def _opponent_pairs(opponents):
+    return [(str(key), str(name or key)) for key, name in opponents if key]
+
+
+def enemy_targets(targets, opponents, narration="", everyone=False):
+    """敵向けの効果の対象を敵へ寄せた列。直さなくてよければ None。
+
+    審判が選べる対象には手番の側の名前も入っていて、地の文では敵を斬りながら
+    対象だけ仲間や自分にした戻りがある（GAME.md §2.10.1）。
+    `opponents` は敵の `[(鍵, 表示名)]`（生きている者が先）。審判の対象は敵の辞書の鍵
+    （同じ名前の敵が並ぶと `<名前>2` のような連番付き）で書くので、寄せ先も鍵にする。
+    敵が1人でも入っていれば、味方の名前だけを落とす。
+    1人も入っていなければ、`everyone`（全体の効果）なら先頭から並べた敵全員にする。
+    1体の効果なら、地の文に鍵か表示名が出た敵（先に出た者、同じ位置なら長い語、
+    それも同じなら並びの先）、出ていなければ先頭の敵1人にする。
+    対象が空の戻りは触らない（効果を外した手）。
+    """
+    targets = _target_list(targets)
+    opponents = _opponent_pairs(opponents)
+    if not targets or not opponents:
+        return None
+    accepted = set(key for key, _name in opponents) | set(name for _key, name in opponents)
+    kept = [t for t in targets if t in accepted]
+    if kept:
+        return kept if len(kept) != len(targets) else None
+    if everyone:
+        return [key for key, _name in opponents]
+    text = narration if isinstance(narration, str) else ""
+    named = sorted((text.find(word), -len(word), index, key)
+                   for index, (key, name) in enumerate(opponents)
+                   for word in set((key, name)) if word in text)
+    return [named[0][3] if named else opponents[0][0]]
+
+
+def ally_targets(targets, opponents, fallback=()):
+    """味方向けの効果（強化・回復・逃走）の対象から敵を落とした列。直さなくてよければ None。
+
+    敵を落として誰も残らなければ `fallback`（自分向けなら手番の者、全体なら味方全員）にする。
+    `fallback` も空なら空の列を返す（敵を強化するよりは効果を外すほうがまし）。
+    """
+    targets = _target_list(targets)
+    opponents = _opponent_pairs(opponents)
+    enemy_words = set(key for key, _name in opponents) | set(name for _key, name in opponents)
+    if not targets or not any(t in enemy_words for t in targets):
+        return None
+    kept = [t for t in targets if t not in enemy_words]
+    return kept or [str(name) for name in fallback if name]
+
+
+def effect_targets(targets, target_type, opponents, narration="", actor_name=None, allies=()):
+    """味方側の手の効果1件の対象を、効果の `target_type` に合う側へ揃える。直さなくてよければ None。
+
+    敵向け（`single_enemy` / `all_enemies`）は `enemy_targets`、味方向け（`self` / `single_ally` /
+    `all_allies`）は `ally_targets`。`allies` は味方の表示名（主人公と仲間）。表に無い語は触らない。
+    """
+    reach = ENEMY_TARGET_TYPES.get(target_type)
+    if reach is not None:
+        return enemy_targets(targets, opponents, narration, everyone=(reach == "all"))
+    reach = ALLY_TARGET_TYPES.get(target_type)
+    if reach is None:
+        return None
+    if reach == "all":
+        fallback = list(allies)
+    else:
+        fallback = [actor_name] if actor_name else []
+    return ally_targets(targets, opponents, fallback)
 
 
 def game_k(power):
@@ -384,27 +552,60 @@ def evasion_outcome(roll):
     return None
 
 
-# 審判に伝える文。
-EVASION_WORDS = {"evade": "身のこなしで完全にかわす（傷を負わない）",
-                 # 「見切って」と書いた版では、審判が完全にかわした描写にした（10-01 の実機。傷は 10 入った）
-                 "graze": "当たるが、急所を外して浅い傷で済む（かわしはしない。傷は負う）"}
+# 審判に伝える文。ほかの言語の文は lang/ の表から審判のプロンプトの言語で引く。
+EVASION_WORDS = {"evade": i18n.mark("身のこなしで完全にかわす（傷を負わない）"),
+                 # 「見切って」と書いた版では、審判が完全にかわした描写にした（傷は入っていた。VERIFICATION.md §3.77）
+                 "graze": i18n.mark("当たるが、急所を外して浅い傷で済む（かわしはしない。傷は負う）")}
+# 1人ぶんの行の形（`{name}` と `{words}` を埋める）。
+EVASION_LINE = i18n.mark("- {name}: この手番に受ける攻撃は{words}")
 
 
-def evasion_hint(name, roll):
-    """1人ぶんの審判への指示。何も起きなければ None。"""
+def evasion_hint(name, roll, lang=None):
+    """1人ぶんの審判への指示。何も起きなければ None。
+
+    `lang` は審判のプロンプトの言語。省けば日本語の文（前の版と同じ答え）。表に無い言語は英語の文。
+    """
     outcome = evasion_outcome(roll)
     if outcome is None:
         return None
-    return "- {}: この手番に受ける攻撃は{}".format(name, EVASION_WORDS[outcome])
+    lang = lang or "ja"
+    return t(EVASION_LINE, _lang=lang).format(
+        name=name, words=t(EVASION_WORDS[outcome], _lang=lang))
 
 
-# 審判の頼み文の目印（手番の者の名前入り。`output_data` の実記録の文面）。回避の文はこれを含む送信にだけ足す。
+# 審判のプロンプトの目印（手番の者の名前入り。`output_data` の実記録の文面）。回避の文はこれを含む送信にだけ足す。
 NPC_TURN_MARKER = "である'{}'の行動ターン"
 PLAYER_TURN_MARKER = "今、プレイヤーである{}は"
+# 言語ごとの目印（日本語の行は上の定数）。英語は英語の審判のプロンプトの実物の文面
+# （`referee_npc` の「It is now the action turn of '<名前>', who belongs to …」と、
+# `referee_player_attack_new_new` の「Right now, the player <名前> has used the skill …」）から写した。
+# 名前を埋める目印で地図に相手が無いので、窓口に載せず言語ごとの表のまま `t.pick` で引く（TECH.md §5.18）。
+NPC_TURN_MARKERS = {"ja": NPC_TURN_MARKER, "en": "It is now the action turn of '{}'"}
+PLAYER_TURN_MARKERS = {"ja": PLAYER_TURN_MARKER, "en": "Right now, the player {} "}
 
-EVASION_HEADER = ("【回避の判定（ゲームが確定済み。必ずこのとおりに描写する）】\n"
-                  "この手番の攻撃の対象になった者のうち、次の者は攻撃をかわすか浅い傷で済ませる。"
-                  "対象に選ぶかどうかはいつもどおり判断してよい。")
+# 見出しと前置き。英語の表の見出しの形は英語の審判のプロンプトの【Caution】などに揃えた。
+EVASION_HEADER = i18n.mark("【回避の判定（ゲームが確定済み。必ずこのとおりに描写する）】\n"
+                           "この手番の攻撃の対象になった者のうち、次の者は攻撃をかわすか浅い傷で済ませる。"
+                           "対象に選ぶかどうかはいつもどおり判断してよい。")
+
+
+def tell_evasion(p, hints):
+    """プロンプト `p`（窓口 `prompts` の `Prompt`）に、回避の判定 `hints`（目印 → 文）を足す。足した目印の並びを返す。
+
+    目印を含む送信だけ、末尾の本文（空でない本文のうち最後の物。役は問わない）に空行1つで続ける。
+    その文がもう末尾の本文に在れば足さない（再送で二重にしない）。
+    前の版の `llm.wrap_outgoing` の書き換えと同じ当て方（あちらも空でない本文だけを並べて渡していた）。
+    """
+    told = []
+    for marker, hint in list(hints.items()):
+        filled = [index for index in range(len(p.messages)) if p.content(index)]
+        if not filled:
+            break
+        last = filled[-1]
+        if any(marker in p.content(index) for index in filled) and hint not in p.content(last):
+            p.set(last, p.content(last) + "\n\n" + hint)
+            told.append(marker)
+    return told
 
 
 def ally_gear_bonus(ability, weapon, percent=None):
@@ -559,41 +760,53 @@ def skill_extras(skills, referee_response):
 
 
 # 継続効果の説明に使う強さの語。画面では `308_` が「泥の浸食(毎ターン小ダメージ)」と添える。
-PER_TURN_LABELS = {"weak": "小", "normal": "中", "strong": "大",
-                   "very_strong": "特大", "extreme": "極大"}
+# ほかの言語の語は lang/ の表から、書くときのプロンプトの言語で引く。
+PER_TURN_LABELS = {"weak": i18n.mark("小", _ctx="毎ターンの強さ"), "normal": i18n.mark("中", _ctx="毎ターンの強さ"),
+                   "strong": i18n.mark("大", _ctx="毎ターンの強さ"),
+                   "very_strong": i18n.mark("特大", _ctx="毎ターンの強さ"),
+                   "extreme": i18n.mark("極大", _ctx="毎ターンの強さ")}
+# 1件の形（`{label}` を埋める。ダメージと回復）とつなぎの字。
+PER_TURN_FORMS = {"instant_damage": i18n.mark("毎ターン{label}ダメージ"),
+                  "instant_heal": i18n.mark("毎ターン{label}回復")}
+PER_TURN_JOINER = i18n.mark("・", _ctx="毎ターンの効果のつなぎ")
 
 
-def per_turn_description(per_turn):
+def per_turn_description(per_turn, lang=None):
     """継続効果の帳簿 `[(種別, power), ...]` → 短い説明文。
 
     審判の `description` は「泥が足元から這い上がってくる」のような描写で、
     何が起きるかが読めない。
     数字は出さず「毎ターン小ダメージ」の粒度に留める（実数は毎巡の行で出る）。
+    `lang` は書くときのプロンプトの言語。省けば日本語の文（前の版と同じ答え）。
     """
+    lang = lang or "ja"
     parts = []
     for tick_kind, power in per_turn:
-        label = PER_TURN_LABELS.get(power, PER_TURN_LABELS["normal"])
-        parts.append("毎ターン{}{}".format(
-            label, "ダメージ" if tick_kind == "instant_damage" else "回復"))
-    return "・".join(parts)
+        label = t(PER_TURN_LABELS.get(power, PER_TURN_LABELS["normal"]), _ctx="毎ターンの強さ", _lang=lang)
+        form = t(PER_TURN_FORMS["instant_damage" if tick_kind == "instant_damage" else "instant_heal"], _lang=lang)
+        parts.append(form.format(label=label))
+    return t(PER_TURN_JOINER, _ctx="毎ターンの効果のつなぎ", _lang=lang).join(parts)
 
 
-def attribute_recipe(kind, attribute_type, power):
-    """AttributeEffect 1件 → (状態異常の名前, 説明, 倍率の帳簿)。対象外は None。"""
+def attribute_recipe(kind, attribute_type, power, lang=None):
+    """AttributeEffect 1件 → (状態異常の名前, 説明, 倍率の帳簿)。対象外は None。
+
+    `lang` は書くときのプロンプトの言語。省けば日本語の名前と説明（前の版と同じ答え）。
+    """
+    lang = lang or "ja"
     side = ATTR_SIDE.get(attribute_type)
-    label = ATTR_LABELS.get(attribute_type)
-    if side is None or label is None:
+    if side is None or attribute_type not in ATTR_LABELS:
         return None
+    label = t(ATTR_LABELS[attribute_type], _lang=lang)
     amount = ATTR_EFFECT_MULTS.get(power, ATTR_EFFECT_MULTS["normal"])
     helpful = (kind == "enhancement")
-    name = label + ("強化" if helpful else "低下")
+    name = label + t(ATTR_SUFFIXES["enhancement" if helpful else "reduction"], _ctx="能力の状態異常", _lang=lang)
+    description = t(ATTR_DESCRIPTIONS[(side, helpful)], _lang=lang)
     if side == "out":
         mult = 1.0 + amount if helpful else 1.0 - amount
-        description = "与えるダメージが{}".format("増加" if helpful else "減少")
         book = {"out_mult": mult}
     else:
         mult = 1.0 - amount if helpful else 1.0 + amount
-        description = "受けるダメージが{}".format("減少" if helpful else "増加")
         book = {"in_mult": mult}
     # 説明は短く。画面では `308_` が「筋力低下(与えるダメージが減少)」と添える。
     return name, description, book
@@ -628,7 +841,7 @@ def apply(ctx):
         # 防御ボタンを押してから次のスキル一覧が出るまで。二度目の押下は捨てる
         "guard_pending": False,
         # 防御ボタンの手番の者。その手のダメージは入れない（審判が敵の攻撃を描いて、
-        # そのダメージを主人公の手の結果として出すことがある。自分へ 282・敵へ 568 が実機で出た）
+        # そのダメージを主人公の手の結果として出すことがある。VERIFICATION.md §3.77）
         "guard_turn": None,
         # 1手の終わりに画面へ出す行（地の文の後ろ、`308_` の数字の前に付く）
         "notes": [],
@@ -679,7 +892,7 @@ def apply(ctx):
 
     def actor_holder(app, character_key, character_side):
         """1手の主。敵は `current_enemy_dict` の鍵、味方は名前で引く。"""
-        if character_side == "敵側":
+        if character_side == GAME_ENEMY_SIDE:
             enemies = enemy_dict(app)
             if enemies is not None:
                 return enemies.get(character_key)
@@ -691,9 +904,9 @@ def apply(ctx):
 
     def max_hp_of(holder):
         value = frames.attr(holder, "max_hp", None)
-        if not isinstance(value, (int, float)) or value <= 0:
+        if not frames.is_number(value) or value <= 0:
             value = frames.attr(holder, "current_hp", None)
-        if not isinstance(value, (int, float)) or value <= 0:
+        if not frames.is_number(value) or value <= 0:
             return None
         return float(value)
 
@@ -701,7 +914,7 @@ def apply(ctx):
         """素点の能力側。物理は attack_power、魔法は magic_power（ゲームの素点と同じ。GAME.md §2.10.4）。"""
         name = "magic_power" if category == "magical" else "attack_power"
         value = frames.attr(holder, name, None)
-        return float(value) if isinstance(value, (int, float)) and value > 0 else None
+        return float(value) if frames.is_number(value) and value > 0 else None
 
     def name_of(holder, fallback="?"):
         name = frames.attr(holder, "name", None)
@@ -789,13 +1002,14 @@ def apply(ctx):
         """
         holders = {owner_key(side, display, holder): holder
                    for side, _key, display, holder in combatants(app)}
+        lang = llm.prompt_language()
         for (owner, status_name), recipe in list(state["recipes"].items()):
             if not recipe.get("per_turn") or owner not in holders:
                 continue
             statuses = status_dict(holders[owner])
             entry = statuses.get(status_name) if statuses else None
             if isinstance(entry, dict):
-                entry["description"] = per_turn_description(recipe["per_turn"])
+                entry["description"] = per_turn_description(recipe["per_turn"], lang)
 
     def say(app, text):
         try:
@@ -808,11 +1022,11 @@ def apply(ctx):
         scores = frames.attr(holder, "ability_scores", None)
         return scores.get(key) if isinstance(scores, dict) else None
 
-    def prepare_evasion(actor, marker):
+    def prepare_evasion(actor, marker, lang=None):
         """審判を呼ぶ前に、`actor` の攻撃の対象になりうる全員の回避・見切りを振る。
 
         結果は審判への文（`state["hints"][marker]`）と、その手のダメージ（`state["evasion"]`）の両方に使う。
-        `marker` はその審判の頼み文にだけある一文（手番の者の名前入り）。
+        `marker` はその審判のプロンプトにだけある一文（手番の者の名前入り）。`lang` は審判のプロンプトの言語。
         味方は `EVASION`、敵は `ENEMY_EVASION` が ON のときだけ振る。
         """
         state["evasion"] = None
@@ -835,12 +1049,12 @@ def apply(ctx):
                     evasion_chance(ability(holder, "dexterity"), ability(actor, "dexterity"), level, own),
                     evasion_chance(ability(holder, "wisdom"), ability(actor, "wisdom"), level, own))
             rolls[name] = roll
-            line = evasion_hint(name, roll)
+            line = evasion_hint(name, roll, lang)
             if line:
                 lines.append(line)
         state["evasion"] = {"actor": actor, "rolls": rolls}
         if lines and marker:
-            state["hints"][marker] = EVASION_HEADER + "\n" + "\n".join(lines)
+            state["hints"][marker] = t(EVASION_HEADER, _lang=lang or "ja") + "\n" + "\n".join(lines)
         if rolls:
             # 誰もかわさない回も書く（書かないと「振って外れた」と「振っていない」が見分けられない）
             write("evasion rolled for {}'s turn: {}{}".format(name_of(actor), "; ".join(
@@ -856,13 +1070,12 @@ def apply(ctx):
 
     # ------------------------------------------------------------ 1手の文脈
     def open_action(app, character_key, character_side):
-        side = ENEMY_SIDE if character_side == "敵側" else ALLY_SIDE
+        side = ENEMY_SIDE if character_side == GAME_ENEMY_SIDE else ALLY_SIDE
         attacker = actor_holder(app, character_key, character_side)
         actor_name = name_of(attacker, character_key)
         # 構えは「武装済み」のものだけ、自分の手番が来たら終わる。
-        # 立てたばかり（未武装）の構えはこの手そのもの ―
-        # ここで消すと、構えた手自身に食われて次の敵の手を守れない
-        # （版2までの欠陥。実機で guard begins の3秒後に ended が出た）。
+        # 立てたばかり（未武装）の構えはこの手そのもの。
+        # ここで消すと、構えた手自身に食われて次の敵の手を守れない（VERIFICATION_LOG.md §2.70）。
         guard = state["guards"].get(actor_name)
         if guard is not None and guard.get("armed"):
             del state["guards"][actor_name]
@@ -917,7 +1130,7 @@ def apply(ctx):
             first = effect[0]
             if isinstance(first, dict):
                 for target, raw in first.items():
-                    if isinstance(raw, (int, float)):
+                    if frames.is_number(raw):
                         plan[str(target)] = raw
         action["plan"] = plan
 
@@ -932,6 +1145,9 @@ def apply(ctx):
         if action is None:
             return None, None
         last = state["last_defense"]
+        # 防御値を聞くのは1発ごと（GAME.md §2.10.2）なので、読んだら消す。
+        # 残すと、同じ手の後の1発（防具の値で来る主人公の被弾）が偶然同じ値のとき前の持ち主に当たる
+        state["last_defense"] = None
         if last is not None and last[1] == defense:
             # 直前に防御値を聞かれた者が受け側（敵被弾の経路。GAME.md §2.10.2）。
             # 素点の照合が取れればその対象名、取れなくても持ち主は確かなので通す。
@@ -951,22 +1167,19 @@ def apply(ctx):
         return None, None
 
     # ================================================================ 圧縮
-    @ctx.wrap("__main__:BattlePhaseManager.handle_battle_situation",
-              required=False, safe=True)
-    def handle_battle_situation(orig, self, *args, **kwargs):
-        app = getattr(self, "app", None) or ui.find_app()
-        try:
-            # (character_key, character_side, battle_action)。受け取った形のまま渡し、ここでは読むだけ。
-            open_action(app, frames.arg(args, kwargs, "character_key", 0),
-                        frames.arg(args, kwargs, "character_side", 1))
-        except Exception:
-            ctx.log_exc("battle tactics: cannot open the action")
-        # 本体が投げても1手は必ず閉じる。閉じないと古い `state["action"]` が残って
+    # 1手・1手の効果・戦闘の始まりはローダの窓口 `battles` に前後の処理として預ける（TECH.md §3.3.21）。
+    # 前後の処理の例外は窓口が握って modloader.log と write に残し、ほかの処理と orig は続く。
+    def action_before(call):
+        # 1手の主は窓口が引数（名前でも位置でも）から読んだ値。ここでは読むだけ。
+        open_action(call.app, call.character_key, call.character_side)
+
+    def action_after(call):
+        # 本体が投げても1手は必ず閉じる（always=True）。閉じないと古い `state["action"]` が残って
         # 手の外で呼ばれた `get_instant_damage` まで圧縮し、立てた構えも武装されない。
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            close_action()
+        close_action()
+
+    battles.on(OWNER, ctx, (battles.ACTION,), before=action_before, after=action_after, always=True,
+               write=write)
 
     @ctx.wrap("__main__:BattlePhaseManager.calculate_battle_effect",
               required=False, safe=True)
@@ -995,7 +1208,7 @@ def apply(ctx):
                 return result
             attack = frames.arg(args, kwargs, "attack", 0)
             defense = frames.arg(args, kwargs, "defense", 1)
-            if not isinstance(attack, (int, float)):
+            if not frames.is_number(attack):
                 return result
             app = action["app"]
             target, holder = find_defender(app, attack, defense)
@@ -1050,11 +1263,11 @@ def apply(ctx):
             dodge = evasion_outcome(roll) if roll else None
             if dodge == "evade":
                 final = 0
-                state["notes"].append("（{}は攻撃をかわした）".format(defender_name))
+                state["notes"].append(t("（{name}は攻撃をかわした）", name=defender_name))
                 gear_note += " EVADED"
             elif dodge == "graze":
                 final = max(1, int(round(final * GRAZE_KEEP)))
-                state["notes"].append("（{}は攻撃を見切り、傷を浅くした）".format(defender_name))
+                state["notes"].append(t("（{name}は攻撃を見切り、傷を浅くした）", name=defender_name))
                 gear_note += " grazed"
             if enemy:
                 # 敵の手の味方側の被弾。かわしたかを揺れの判断に使う（`shake_window` の包み）
@@ -1108,7 +1321,7 @@ def apply(ctx):
                 elif extra["kind"] == "attribute":
                     recipe = attribute_recipe(extra["type"],
                                               extra["attribute_type"],
-                                              extra["power"])
+                                              extra["power"], llm.prompt_language())
                     if recipe is None:
                         continue
                     name, description, book = recipe
@@ -1128,16 +1341,11 @@ def apply(ctx):
             ctx.log_exc("battle tactics: cannot restore the referee's effects")
         return result
 
-    @ctx.wrap("__main__:BattlePhaseManager.resolve_battle_effect",
-              required=False, safe=True)
-    def resolve_battle_effect(orig, self, *args, **kwargs):
-        result = orig(self, *args, **kwargs)
+    def effect_after(call):
         if RESTORE_EFFECTS:
-            try:
-                describe_restored_statuses(getattr(self, "app", None) or ui.find_app())
-            except Exception:
-                ctx.log_exc("battle tactics: cannot describe the restored statuses")
-        return result
+            describe_restored_statuses(call.app)
+
+    battles.on(OWNER, ctx, (battles.EFFECT,), after=effect_after, write=write)
 
     def shake_verdict():
         """画面の揺れを止めるか。(止めるか, どこで判断したか)。
@@ -1190,7 +1398,9 @@ def apply(ctx):
                         amount = per_turn_amount(max_hp, power,
                                                  recipe.get("intensity", 3))
                         hp = frames.attr(character, "current_hp", None)
-                        if not isinstance(hp, (int, float)):
+                        # 倒れた者は動かさない。下の max(1, ...) や回復が体力0を1以上へ戻してしまう
+                        # （ローダの毒刃・再生も同じく除外する）
+                        if not frames.is_number(hp) or hp <= 0:
                             continue
                         if tick_kind == "instant_damage":
                             # 継続ダメージでは死なない。HP 1 で止める。
@@ -1226,44 +1436,125 @@ def apply(ctx):
         if not fresh:
             write("guard refreshed: {} ({})".format(name, source))
             return
-        add_status(holder, GUARD_STATUS_NAME, GUARD_STATUS_DESCRIPTION, 1)
+        lang = llm.prompt_language()
+        add_status(holder, t(GUARD_STATUS_NAME, _lang=lang), t(GUARD_STATUS_DESCRIPTION, _lang=lang), 1)
         write("guard begins: {} ({})".format(name, source))
-        say(app, "（{}は防御の構えを取った。次の行動まで受けるダメージが減る）"
-            .format(name))
+        say(app, t("（{name}は防御の構えを取った。次の行動まで受けるダメージが減る）", name=name))
 
-    def watch_referee(target, actor_index, command_index=None, name_index=None):
+    def skill_record(skill, actor):
+        """スキル（名前か表の1件）→ 表の1件（`effects` を持つ辞書）。読めなければ None。"""
+        if isinstance(skill, dict) and isinstance(skill.get("effects"), list):
+            return skill
+        name = read_field(skill, "name", None) if not isinstance(skill, str) else skill
+        skills = frames.attr(actor, "skills", None)
+        if not isinstance(name, str) or not isinstance(skills, dict):
+            return None
+        found = skills.get(name)
+        return found if isinstance(found, dict) and isinstance(found.get("effects"), list) else None
+
+    def target_type_of(record, effect_id):
+        """表の1件と `effect_id`（1 始まり）→ その効果の `target_type`。読めなければ None。"""
+        try:
+            effect = record["effects"][int(effect_id) - 1]
+        except (TypeError, ValueError, IndexError, KeyError):
+            return None
+        return effect.get("target_type") if isinstance(effect, dict) else None
+
+    def keep_targets_on_side(result, actor, actor_name, enemies, side, skill):
+        """味方側の手の効果の対象を、効果の `target_type` に合う側へ揃える。
+
+        ゲームが審判の戻りを変換する前に書き換える。`skill` はスキルの名前か表の1件。
+        通常攻撃はどの効果も `single_enemy` として扱い、ほかは表の `target_type` を引く。
+        スキルが読めなければ触らない。
+        敵の手番は触らない（地の文が敵の被弾を語る戻りもあり、味方へ移すと食い違う。GAME.md §2.10.1）。
+        """
+        if result is None or skill is None or not isinstance(enemies, dict) or not enemies:
+            return
+        if side == GAME_ENEMY_SIDE or any(holder is actor for holder in enemies.values()):
+            return
+        skill_name = skill if isinstance(skill, str) else read_field(skill, "name", "?")
+        record = None
+        # 仲間の手の戻りの `skill` は世界の言語のスキル名（英語の世界は Normal Attack）
+        if skill_name not in i18n.game_forms(BASIC_ATTACK_SKILL):
+            record = skill_record(skill, actor)
+            if record is None:
+                return
+        alive, fallen = [], []
+        for key, holder in list(enemies.items()):
+            hp = frames.attr(holder, "current_hp", None)
+            down = frames.is_number(hp) and hp <= 0
+            (fallen if down else alive).append((str(key), name_of(holder, key)))
+        actor_name = actor_name or name_of(actor)
+        narration = read_field(result, "narration", "")
+        allies = None
+        for entry in read_field(result, "skill_effects") or []:
+            effect_id = read_field(entry, "effect_id")
+            target_type = "single_enemy" if record is None else target_type_of(record, effect_id)
+            if target_type == "all_allies" and allies is None:
+                allies = [name for team, _key, name, _holder in combatants(ui.find_app())
+                          if team == ALLY_SIDE]
+            before = read_field(entry, "targets")
+            after = effect_targets(before, target_type, alive + fallen, narration,
+                                   actor_name, allies or ())
+            if after is None:
+                continue
+            write_field(entry, "targets", after)
+            write("target fixed: {}'s {} #{} ({}) at {} moved to {}".format(
+                actor_name, skill_name, effect_id, target_type, list(before or []), after))
+
+    def watch_referee(target, actor_index, command_index=None, name_index=None,
+                      enemies_index=None, side_index=None, skill_index=None):
         """審判の呼び出しを包む。呼ぶ前に回避を振って頼み文へ足し、自由入力なら防御の言葉を拾う。
 
         引数は名前を付け替えずにそのまま渡す（キーワードで呼ばれても二重にならない）。
-        頼み文の目印は、NPC なら「である'<actor_name>'の行動ターン」、主人公なら
-        「今、プレイヤーである<名前>は」（`output_data` の実記録の文面）。
+        プロンプトの目印は、NPC なら「である'<actor_name>'の行動ターン」、主人公なら
+        「今、プレイヤーである<名前>は」（`output_data` の実記録の文面）。英語は `NPC_TURN_MARKERS` /
+        `PLAYER_TURN_MARKERS` の英語の行で、審判を呼んだときのプロンプトの言語の行を使う。
+        `enemies_index` を渡した審判は、戻りの効果の対象を効果の向きに合う側へ揃える
+        （`keep_targets_on_side`。スキルは `skill_index` の引数、仲間の手は戻りの `skill` で引く）。
+        包みは言語別のモジュールの同じ関数にも当てる（`llm.wrap_prompt`。TECH.md §5.3）。
         """
-        def pick(args, kwargs, index, name):
-            return args[index] if len(args) > index else kwargs.get(name)
-
-        @ctx.wrap("scripts.llm.llm_manager_battle:{}".format(target),
-                  required=False, safe=True)
+        @llm.wrap_prompt(ctx, "scripts.llm.llm_manager_battle:{}".format(target),
+                         required=False, safe=True)
         def referee(orig, *args, **kwargs):
-            actor = pick(args, kwargs, actor_index, "actor")
+            actor = frames.arg(args, kwargs, "actor", actor_index)
+            lang = llm.prompt_language()
             if name_index is not None:
-                marker = NPC_TURN_MARKER.format(pick(args, kwargs, name_index, "actor_name"))
+                marker = t.pick(NPC_TURN_MARKERS, _lang=lang).format(
+                    frames.arg(args, kwargs, "actor_name", name_index))
             else:
-                marker = PLAYER_TURN_MARKER.format(name_of(actor))
+                marker = t.pick(PLAYER_TURN_MARKERS, _lang=lang).format(name_of(actor))
             try:
-                prepare_evasion(actor, marker)
+                prepare_evasion(actor, marker, lang)
             except Exception:
                 ctx.log_exc("battle tactics: cannot roll the evasion")
             try:
                 result = orig(*args, **kwargs)
             finally:
                 state["hints"].pop(marker, None)
+            if enemies_index is not None:
+                try:
+                    if name_index is not None:
+                        skill = read_field(result, "skill")          # 仲間の手: 戻りの選んだスキル
+                    elif skill_index is not None:
+                        skill = frames.arg(args, kwargs, "skill", skill_index)
+                    else:
+                        skill = BASIC_ATTACK_SKILL                    # 主人公の通常攻撃
+                    keep_targets_on_side(
+                        result, actor,
+                        frames.arg(args, kwargs, "actor_name", name_index) if name_index is not None else None,
+                        frames.arg(args, kwargs, "current_enemy_dict", enemies_index),
+                        frames.arg(args, kwargs, "side", side_index) if side_index is not None else None,
+                        skill)
+                except Exception:
+                    ctx.log_exc("battle tactics: cannot check the targets")
             if command_index is not None:
-                command = pick(args, kwargs, command_index, "command")
-                if isinstance(command, str) and command.strip() == GUARD_COMMAND and actor is not None:
+                command = frames.arg(args, kwargs, "command", command_index)
+                if isinstance(command, str) and command.strip() == t(GUARD_COMMAND, _lang=lang) \
+                        and actor is not None:
                     state["guard_turn"] = actor
                 try:
-                    if actor is not None and isinstance(command, str) \
-                            and any(word in command for word in GUARD_WORDS):
+                    if actor is not None and is_guard_input(command, lang):
                         begin_guard(ui.find_app(), actor, "free input")
                 except Exception:
                     ctx.log_exc("battle tactics: cannot read the free input")
@@ -1271,9 +1562,13 @@ def apply(ctx):
         return referee
 
     # 審判の入口（GAME.md §2.10.1）。仲間と敵は referee_npc、主人公は通常攻撃・スキル・自由入力
-    watch_referee("referee_npc", 3, name_index=2)
-    watch_referee("referee_player_attack_new_new", 1)
-    watch_referee("referee_player_skill_new_new", 1)
+    # 署名は recon の値: referee_npc (player, combat_log, actor_name, actor, side, party, current_enemy_dict)、
+    # referee_player_attack_new_new (combat_log, actor, party, current_enemy_dict)、
+    # referee_player_skill_new_new (combat_log, actor, skill, party, current_enemy_dict)。
+    # 自由入力の審判は対象を揃えない（味方へ向ける手をプレイヤーが書くことがある）
+    watch_referee("referee_npc", 3, name_index=2, enemies_index=6, side_index=4)
+    watch_referee("referee_player_attack_new_new", 1, enemies_index=3)
+    watch_referee("referee_player_skill_new_new", 1, enemies_index=4, skill_index=2)
     watch_referee("referee_player_any_input_new_new", 1, command_index=2)
     watch_referee("referee_player_any_input_new_new_with_skill", 1, command_index=2)
 
@@ -1318,9 +1613,10 @@ def apply(ctx):
                         # 右側の UI と重なる。実機）。
                         skill_entry = ui.find_spec_button(buttons,
                                                           SKILL_MANAGER_CLS)
+                        relabel = t(SKILL_MENU_LABEL)
                         if skill_entry is not None \
-                                and skill_entry.get("text") != SKILL_MENU_LABEL:
-                            skill_entry["text"] = SKILL_MENU_LABEL
+                                and skill_entry.get("text") != relabel:
+                            skill_entry["text"] = relabel
             except Exception:
                 ctx.log_exc("battle tactics: cannot relabel the skill button")
 
@@ -1341,7 +1637,7 @@ def apply(ctx):
                 ui.spec_cls_name({"spec": spec}), ui.spec_args({"spec": spec})))
             write("guard into the skill list: {}".format(
                 [(e.get("text"), ui.spec_cls_name(e)) for e in view.buttons if isinstance(e, dict)]))
-        return [choices.Choice(GUARD_BUTTON_LABEL, place=choices.before(CANCEL_MANAGER_CLS),
+        return [choices.Choice(t(GUARD_BUTTON_LABEL), place=choices.before(CANCEL_MANAGER_CLS),
                                on_press=on_button_press)]
 
     def look_at_press(self, entry, _button_index):
@@ -1373,7 +1669,7 @@ def apply(ctx):
                     begin_guard(self, player, "guard button")
                 manager = getattr(ui.main_module(), cls_name)(
                     self, *(ui.spec_args({"spec": spec}) or []))
-                self.process_choice(manager, GUARD_COMMAND)
+                self.process_choice(manager, t(GUARD_COMMAND, _lang=llm.prompt_language()))
             else:
                 # 流し先が読めない画面。構えだけ立てて、手番は消費しない。
                 # ログの `battle input spec:` 行が次の手掛かり。
@@ -1391,11 +1687,9 @@ def apply(ctx):
                     labels=(GUARD_BUTTON_LABEL,))
 
     # ---------------------------------------------------------------- 節目
-    @ctx.wrap("__main__:BattleStartManager.start_battle", required=False, safe=True)
-    def start_battle(orig, self, *args, **kwargs):
-        result = orig(self, *args, **kwargs)
+    def start_after(call):
+        app = call.app
         try:
-            app = getattr(self, "app", None) or ui.find_app()
             state["guards"] = {}
             state["input_spec_logged"] = False
             state["skill_screen"] = False
@@ -1409,11 +1703,14 @@ def apply(ctx):
                 del state["recipes"][key]
         except Exception:
             ctx.log_exc("battle tactics: cannot reset at the battle start")
+        # 片付けに失敗しても伸ばしは行う（2つを別々に握る）。
         try:
-            stretch_enemy_hp(getattr(self, "app", None) or ui.find_app())
+            stretch_enemy_hp(app)
         except Exception:
             ctx.log_exc("battle tactics: cannot stretch the enemies' HP")
-        return result
+
+    # 敵が揃った後（orig が返った回だけ）。`308_` の台帳の取り直しより後に走る（登録の古い順）。
+    battles.on(OWNER, ctx, (battles.START,), after=start_after, write=write)
 
     def stretch_enemy_hp(app):
         """敵の HP を「敵の体力」の率で伸ばす。HP は3つ組（current / max / original_max）で動かす。
@@ -1426,7 +1723,7 @@ def apply(ctx):
             constitution = scores.get("constitution") if isinstance(scores, dict) else None
             level = frames.attr(holder, "experience_level", None)
             original = frames.attr(holder, "original_max_hp", None)
-            reference = original if isinstance(original, (int, float)) else frames.attr(holder, "max_hp", None)
+            reference = original if frames.is_number(original) else frames.attr(holder, "max_hp", None)
             percent = combat.enemy_percent(combat.ENEMY_HP, app, holder, ENEMY_HP)
             target = scaled_hp(reference, constitution, level, percent)
             if target is None:
@@ -1434,26 +1731,31 @@ def apply(ctx):
             ratio = target / float(reference)
             for field in ("original_max_hp", "max_hp", "current_hp"):
                 value = frames.attr(holder, field, None)
-                if isinstance(value, (int, float)):
+                if frames.is_number(value):
                     setattr(holder, field, max(1, int(round(value * ratio))))
             write("enemy hp: {} {} -> {} (x{:g}%)".format(
                 name_of(holder, key), int(reference), frames.attr(holder, "max_hp", "?"), percent))
 
     # ================================================================ 通常攻撃の頼み
-    def rewrite_outgoing(texts, site):
-        result = list(texts)
-        if STEADY_BASIC_ATTACK:
-            result = [steady_basic_attack(t) for t in result]
-            if result != list(texts):
-                write("basic attack: asked the referee to weigh the blow by modifications ({})".format(site))
-        # 回避の判定は、その手番の者の審判の送信にだけ足す（末尾の本文へ。再送で二重にしない）
-        for marker, hint in list(state["hints"].items()):
-            if result and any(marker in text for text in result) and hint not in result[-1]:
-                result[-1] = result[-1] + "\n\n" + hint
-                write("evasion: told the referee ({}, {})".format(marker, site))
-        return None if result == list(texts) else result
+    if STEADY_BASIC_ATTACK:
+        attack = prompts.window(OWNER, ctx, BASIC_ATTACK_MANAGER, write=write)
 
-    llm.wrap_outgoing(ctx, rewrite_outgoing, label=LOG_TAG)
+        @attack.edit
+        def ask_steady_attack(p):
+            if steady_basic_attack(p):
+                write("basic attack: asked the referee to weigh the blow by modifications ({})".format(p.lang))
+
+    # ================================================================ 回避の判定の頼み
+    # 窓口の後の段（late）。前の版の `llm.wrap_outgoing` と同じく、ほかの窓口の書き換えの後に登録の新しい順で走る
+    # （同じ審判に足す 334・346・353 との並びが前と同じ。TECH.md §5.18）。
+    # 頼みの名前では絞らない（前の版も全部の送信を目印で見ていた。判定は審判を呼んでいる間だけ在る）。
+    evasion = prompts.window(OWNER, ctx, None, write=write, late=True)
+
+    @evasion.edit
+    def tell_referee(p):
+        # 回避の判定は、その手番の者の審判の送信にだけ足す（目印は手番の者の名前入り）
+        for marker in tell_evasion(p, state["hints"]):
+            write("evasion: told the referee ({}, {})".format(marker, p.manager))
 
     ctx.log("battle tactics: enemy_hp={}% enemy_damage={}% level={}/{}/{} x{}%/x{}% "
             "guard_cut={}% ally_gear={}% restore={} button={} steady_attack={} "

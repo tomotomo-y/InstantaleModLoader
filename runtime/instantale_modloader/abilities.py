@@ -49,7 +49,7 @@ import re
 import sys
 import threading
 
-from . import durations, frames, log, log_exc, state, ui
+from . import _kinds, durations, frames, log, log_exc, state, ui
 
 #: 能力値の鍵（`ability_scores` の綴り）。
 ABILITIES = ("strength", "dexterity", "constitution", "intelligence", "wisdom", "charisma")
@@ -63,6 +63,37 @@ BATTLE = "battle"
 def days(count):
     """期限: いまから `count` 日のあいだ（日数が `count` 進んだら切れる）。"""
     return {"days": int(count)}
+
+
+#: 補正を条件つきにする MOD が使う場面（`situations` が返す名前）。
+#: `always` はいつでも、`quest` は依頼の最中（道中・ダンジョン・戦闘・出来事。ダンジョンは依頼の中にしか無い）、
+#: `battle` は戦闘の間、`boss` はボス戦の間、`low_hp` は体力が最大の半分以下のとき。
+SITUATIONS = ("always", "quest", "battle", "boss", "low_hp")
+
+
+def situations(app, holder=None):
+    """いまの場面の名前の集まり（`SITUATIONS` のうち当てはまるもの）。
+
+    補正を置く MOD（`346_`）が条件つきの補正を答えるときと、画面が「いま効いているか」を見せるとき
+    （`121_` の説明の窓）とで、同じ見分けを使うためにここに置く。
+    `holder` を渡すと、その人物の体力で `low_hp` を見る。
+    依頼の最中は `ui.current_quest_id`、戦闘は `app.in_battle` / `app.in_boss_battle`（GAME.md §2.6）。
+    """
+    found = {"always"}
+    if app is None:
+        return found
+    if ui.current_quest_id(app):
+        found.add("quest")
+    if frames.attr(app, "in_battle", None):
+        found.add("battle")
+    if frames.attr(app, "in_boss_battle", None):
+        found.add("boss")
+    if holder is not None:
+        hp = frames.attr(holder, "current_hp", None)
+        top = frames.attr(holder, "max_hp", None)
+        if frames.is_number(hp) and frames.is_number(top) and top > 0 and hp <= top / 2.0:
+            found.add("low_hp")
+    return found
 
 
 #: 読み口を置く属性。素点は攻撃力・魔力、ほかは能力値を読む。
@@ -94,9 +125,9 @@ SHEET_NAMES = {"筋力": "strength", "器用": "dexterity", "耐久": "constitut
                "知力": "intelligence", "判断": "wisdom", "魅力": "charisma"}
 SHEET_PREFIX = {"str": "strength", "dex": "dexterity", "con": "constitution",
                 "int": "intelligence", "wis": "wisdom", "cha": "charisma"}
-#: `名前: 数` の行。前に書き足した `(+4)` は剥がしてから書き直す（開き直しで重ならない）。
+#: `名前: 数` の行。前に書き足した `(+4)` / `(+2.5)` は剥がしてから書き直す（開き直しで重ならない）。
 SHEET_LINE = re.compile(r"^(?P<head>\s*(?P<name>[^:：]+?)\s*[:：]\s*)(?P<value>-?\d+(?:\.\d+)?)"
-                        r"(?:\([+-]\d+\))?(?P<tail>.*)$")
+                        r"(?:\([+-]\d+(?:\.\d+)?\))?(?P<tail>.*)$")
 
 STATE_DIRNAME = "abilities"
 STORE_ATTR = "_instantale_abilities_store"
@@ -112,27 +143,27 @@ _stores = state.SysWorldStore(STORE_ATTR, STATE_DIRNAME, _KEY_OVERRIDE_ATTR)
 _local = threading.local()
 
 
+#: 読み口の印の既定。`missing` は世代をまたいで同じ物を使う（前の世代の読み口がこれと見比べる）ので、
+#: 入れ物を作るときに1度だけ作る（`process_store` は在る鍵を置き直さない）。
+_HOOKS_BLANK = {"missing": object(), "view": None}
+
+
 def _hooks():
-    found = getattr(sys, _HOOKS_ATTR, None)
-    if not isinstance(found, dict):
-        found = {"missing": object(), "view": None}
-        setattr(sys, _HOOKS_ATTR, found)
-    return found
+    return state.process_store(_HOOKS_ATTR, _HOOKS_BLANK)
 
 
-def _registry():
-    """`{持ち主: 関数}`（置いた順）。`sys` に置いて注入し直しをまたぐ。"""
-    found = getattr(sys, _REGISTRY_ATTR, None)
-    if not isinstance(found, dict):
-        found = {}
-        setattr(sys, _REGISTRY_ATTR, found)
-    return found
+#: `{持ち主: 関数}`（置いた順）の登録簿（`_kinds`。`battle_effects` と同じ形）。
+_owners = _kinds.OwnerRegistry(_REGISTRY_ATTR, "abilities")
+_registry = _owners.table
 
 
 def _number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value
+    """数ならその値、そうでなければ None。
+
+    `frames.to_number` にしないのは、文字列の数（`"3"`）を数にしないため。
+    補正の量は MOD の関数が返した値そのもので、型の崩れた答えは足さない（写しのときの答えのまま）。
+    """
+    return value if frames.is_number(value) else None
 
 
 def _amounts(raw):
@@ -163,18 +194,17 @@ def declare(owner, fn, write=None):
     """
     if not callable(fn):
         raise TypeError("declare() needs a callable, got {!r}".format(type(fn)))
-    _registry()[str(owner or "")] = fn
+    _owners.put(owner, fn)
     if write:
         write("abilities: {!r} answers the ability bonuses".format(owner))
 
 
 def forget(owner, write=None):
     """その持ち主の `declare` を外す。外した種類を返す（`durations.forget` の片付け）。"""
-    if _registry().pop(str(owner), None) is None:
-        return []
-    if write:
+    gone = _owners.drop(owner)
+    if gone and write:
         write("abilities: {!r} no longer answers the ability bonuses".format(owner))
-    return ["abilities"]
+    return gone
 
 
 # 片付けの入口は `durations.forget` の1本に保つ（`combat` と同じ）。
@@ -183,7 +213,7 @@ durations.on_forget(forget)
 
 def owners():
     """`declare` を置いている持ち主（`boot()` が今回適用されなかった MOD のぶんを外すのに使う）。"""
-    return sorted(_registry())
+    return sorted(_owners.owners())
 
 
 def holder_key(app, holder):
@@ -394,15 +424,54 @@ def scores(app, holder):
     return _boosted(base, bonus(app, holder))
 
 
+class _Boosted(dict):
+    """補正を足した能力値の写し。**書き込みは素の辞書へ通す**。
+
+    場面の中で読ませるのは写しなので、ゲームがその場で書き換えると（負傷の `update_ability_scores` は
+    `original_ability_scores` から計算し直して書く。GAME.md §2.19.1）写しに入って消える。
+    書かれた値は素の値として素の辞書へ入れ、写しの側はそれに補正を足し直す。
+    """
+
+    def __init__(self, raw, amounts):
+        dict.__init__(self, raw)
+        self._raw = raw
+        self._amounts = dict(amounts)
+        for key in list(self):
+            dict.__setitem__(self, key, self._with_bonus(key, dict.__getitem__(self, key)))
+
+    def _with_bonus(self, key, value):
+        current = _number(value)
+        amount = self._amounts.get(key)
+        if current is None or not amount:
+            return value
+        return max(1, current + amount)
+
+    def __setitem__(self, key, value):
+        self._raw[key] = value
+        dict.__setitem__(self, key, self._with_bonus(key, value))
+
+    def __delitem__(self, key):
+        self._raw.pop(key, None)
+        dict.__delitem__(self, key)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return dict.__getitem__(self, key)
+
+    def pop(self, key, *default):
+        self._raw.pop(key, None)
+        return dict.pop(self, key, *default)
+
+
 def _boosted(base, amounts):
     if not amounts:
         return dict(base)
-    found = dict(base)
-    for key, value in amounts.items():
-        current = _number(found.get(key))
-        if current is not None:
-            found[key] = max(1, current + value)
-    return found
+    return _Boosted(base, amounts)
 
 
 def level_rate(holder):
@@ -595,7 +664,7 @@ def sheet_text(text, amounts):
 
 
 def _sheet_holder(app, hud):
-    """人物欄に出ている相手（名前で引く。`121_` と同じ）。"""
+    """人物欄に出ている相手（名前で引く。`121_` と同じ）。名前があって引けなければ None（補正を足さない）。"""
     player = frames.attr(app, "player", None)
     data = frames.attr(hud, "visible_character_sheet_data", None)
     name = data.get("name") if isinstance(data, dict) else None
@@ -606,7 +675,7 @@ def _sheet_holder(app, hud):
         for character in characters.values():
             if getattr(character, "name", None) == name:
                 return character
-    return player
+    return None
 
 
 def _sheet(orig, self, *args, **kwargs):

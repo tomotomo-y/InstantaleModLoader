@@ -36,6 +36,7 @@ if RUNTIME_DIR not in sys.path:
 
 import instantale_modloader as ml                                   # noqa: E402
 from instantale_modloader import gates                              # noqa: E402
+from instantale_modloader import i18n                               # noqa: E402
 from instantale_modloader import llm as llm_module                  # noqa: E402
 from instantale_modloader import modnpc                             # noqa: E402
 from instantale_modloader import ui as ui_module                    # noqa: E402
@@ -142,6 +143,8 @@ class FakeLLM(object):
 
 class FakeCtx(object):
     _mod = MOD_FOLDER
+    # mod_dir を持たない偽物なので、持ち主名は MOD の予備の名前になる（本物の ctx.mod_name は apply の外で None）
+    mod_name = None
 
     def __init__(self):
         self.out_dir = OUT_DIR
@@ -169,6 +172,9 @@ class FakeCtx(object):
 
     def logger(self, name, **kw):
         return ml.ModContext.logger(self, name, **kw)
+
+    def once(self, write, *args, **kw):
+        return ml.ModContext.once(self, write, *args, **kw)
 
     def log(self, msg, level="INFO"):
         self.logs.append((level, msg))
@@ -336,6 +342,24 @@ def run():
           OVERVIEW0 in body and "霧を恐れて長居しない" in body
           and "- 霧の主を討った" in body)
     check("頼み文が長さの上限を言う", "字以内" in body)
+    check("日本語の世界では出力の言語の指示を足さない（前と同じ1通）",
+          len(messages) == 1 and "英語" not in body and body.endswith('"facilities": "書き直した土地の様子"}'))
+    with i18n.override("en"):
+        english = module.build_messages({"area_name": "Fallow Rest", "overview": "short",
+                                         "facilities": "short", "deeds": ["cleared the graveyard"]})
+        text = english[0]["content"]
+        check("英語の世界では頼み文は日本語のまま、出力の言語の指示を1行足す",
+              text.endswith(llm_module.language_rule("en")) and "あなたは「Fallow Rest」" in text, text[-80:])
+        check("英語の世界の長さの底は英語の値（概要 250・土地の様子 750）",
+              "概要は250字以内、土地の様子は750字以内" in text, text)
+        check("第一声の1行は既定のままなら英語（【Region information】を指す）",
+              module.mention_text(module.MENTION_TEXT).startswith("Recent changes in this land")
+              and "【Region information】" in module.mention_text(module.MENTION_TEXT))
+        check("手で書いた1行は書いたまま", module.mention_text("自分の文") == "自分の文")
+    check("日本語の世界の第一声の1行は設定のまま", module.mention_text(module.MENTION_TEXT) == module.MENTION_TEXT)
+    check("底の表に無い言語は英語の値", module.floor_of(module.OVERVIEW_FLOORS, "ru") == module.OVERVIEW_FLOORS["en"])
+    check("日本語の底は前と同じ値", module.floor_of(module.OVERVIEW_FLOORS, "ja") == module.OVERVIEW_FLOOR
+          and module.floor_of(module.FACILITIES_FLOORS, "ja") == module.FACILITIES_FLOOR)
 
     print("クリアで編纂が走る")
     clear_cache(module)
@@ -418,6 +442,36 @@ def run():
           "功績その7" in body and "功績その8" in body
           and "功績その6" not in body)
     check("done は総数まで進む", read_cache(module)["3"]["done"] == 8)
+
+    print("待ちの後に書き足された功績")
+    # 待ちを抜けた後、頼み文の功績を読むまでの間にゲームが1件書き足した回。
+    # 頼み文に入れた件数を控えるので、次の照合で同じ1件を二度織り込まない
+    clear_cache(module)
+    app = make_app()
+    module, ctx = fresh_mod(app, replies=(REPLY, REPLY))
+    saved_area_record = ui_module.area_record
+    calls = []
+
+    def late_area_record(player, area_id):
+        calls.append(area_id)
+        if len(calls) == 2:
+            player.area_history["3"]["achievements"].append("霧の底で古い祠を見つけた")
+        return saved_area_record(player, area_id)
+
+    ui_module.area_record = late_area_record
+    try:
+        ctx.hooks[QUEST_END](lambda self: None, clear_quest(app))
+        drain(module)
+    finally:
+        ui_module.area_record = saved_area_record
+    check("書き足された1件も頼み文に載り、done はその件数まで進む",
+          "古い祠" in prompt_of(module) and read_cache(module)["3"]["done"] == 2,
+          read_cache(module))
+    asked = len(module.llm.asked)
+    ctx.hooks[ELAPSE](lambda self, days: None, app, 1)
+    drain(module)
+    check("次の照合で同じ功績を織り込み直さない", len(module.llm.asked) == asked,
+          len(module.llm.asked))
 
     print("ロード時の当て直し")
     app2 = make_app()                      # 素の文面で作り直した世界

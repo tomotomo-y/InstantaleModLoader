@@ -3,12 +3,16 @@
 
 服役の流れは GAME.md §2.20「逮捕・裁判・服役」（`238_probe_prison` の実機）。
 """
-from instantale_modloader import choices, combat, equipment, guards, items, loads, ui
+from instantale_modloader import battles, choices, combat, equipment, guards, i18n, items, loads, ui
 
 from . import common, jailbreak
 
+t = i18n.translator(__file__)
+
 #: 「脱獄を試みる」の一覧（ローダの窓口 `choices` の MOD だけの画面）の名前。
 JAIL_SCREEN = "jailbreak menu"
+#: 土地の名前が引けないときの呼び名（画面に出す文にだけ入る）。
+TOWN_FALLBACK = i18n.mark("この街")
 
 
 def install(env):
@@ -43,7 +47,8 @@ def install(env):
         attrs = getattr(ref, "attributes", None) if ref is not None else None
         stat = next(spec["stat"] for spec in jailbreak.IMPROVISED if spec["key"] == key)
         try:
-            return float((attrs if isinstance(attrs, dict) else {}).get(stat, 0) or 0)
+            # 鍵は原文かゲームの訳（ローダの `items.attr_get`）
+            return float(items.attr_get(attrs if isinstance(attrs, dict) else {}, stat, 0) or 0)
         except (TypeError, ValueError):
             return None
 
@@ -137,7 +142,7 @@ def install(env):
         if not cfg.JAILBREAK_ENABLED or serve is None \
                 or jailbreak.serve_args(ui.spec_args(serve)) is None:
             return None
-        return choices.Choice(jailbreak.MENU_LABEL.format(prep=jail_prep(app), max=cfg.JAILBREAK_PREP_MAX),
+        return choices.Choice(t(jailbreak.MENU_LABEL, prep=jail_prep(app), max=cfg.JAILBREAK_PREP_MAX),
                               place=choices.after(jailbreak.SERVE_SPEC), on_press=lambda app: press(app, "menu"))
 
     def menu_choices(app):
@@ -151,12 +156,12 @@ def install(env):
                     if cost <= 0 or not isinstance(gold, int) or gold < cost:
                         continue        # 払えない回は出さない
                     texts.append((prep_def["key"], ui.rewrite_coins(
-                        prep_def["label"].format(cost=ui.money(cost)))))
+                        t(prep_def["label"], cost=ui.money(cost)))))
                 else:
-                    texts.append((prep_def["key"], prep_def["label"].format(
-                        chance=chances[prep_def["key"]], detect=detect)))
-        texts.append(("break", jailbreak.BREAK_LABEL.format(prep=prep, max=cfg.JAILBREAK_PREP_MAX)))
-        texts.append(("back", jailbreak.BACK_LABEL))
+                    texts.append((prep_def["key"], t(prep_def["label"],
+                                                     chance=chances[prep_def["key"]], detect=detect)))
+        texts.append(("break", t(jailbreak.BREAK_LABEL, prep=prep, max=cfg.JAILBREAK_PREP_MAX)))
+        texts.append(("back", i18n.game(jailbreak.BACK_LABEL)))
         return [choices.Choice(text, on_press=lambda app, key=key: press(app, key)) for key, text in texts]
 
     def jail_screen(app, view, _data):
@@ -205,17 +210,17 @@ def install(env):
                 write("jailbreak: cannot pay {} for the guard (gold {})".format(cost, gold))
                 return False
             new, result = jailbreak.roll_prep(cfg._RNG, prep, cfg.JAILBREAK_PREP_MAX, None, 0)
-            line = prep_def["ok"].format(cost=ui.money(cost))
+            line = t(prep_def["ok"], cost=ui.money(cost))
         else:
             chance = chances[key]
             new, result = jailbreak.roll_prep(cfg._RNG, prep, cfg.JAILBREAK_PREP_MAX, chance, detect)
             if result == "detected":
                 next_args = jailbreak.extended(args, cfg.JAILBREAK_EXTEND_YEARS)
-                line = jailbreak.DETECTED_TEXT.format(years=cfg.JAILBREAK_EXTEND_YEARS)
+                line = t(jailbreak.DETECTED_TEXT, years=cfg.JAILBREAK_EXTEND_YEARS)
             else:
-                line = prep_def[result]
+                line = t(prep_def[result])
         if result == "ok":
-            line += jailbreak.PREP_TEXT.format(prep=new, max=cfg.JAILBREAK_PREP_MAX)
+            line += t(jailbreak.PREP_TEXT, prep=new, max=cfg.JAILBREAK_PREP_MAX)
         set_jail_prep(app, new)
         write("jailbreak: {} -> {} (prep {} -> {}, chance {} detect {} cost {}); serve {}".format(
             key, result, prep, new, chances.get(key), detect,
@@ -236,12 +241,14 @@ def install(env):
                           "area": ui.area_id_of(ui.current_area(app))}
         improvised = lend_improvised(app)
         if improvised:
-            screen.say(app, jailbreak.IMPROVISED_TEXT.format(items="と".join(improvised)))
-        screen.say(app, jailbreak.BREAK_TEXT)
+            screen.say(app, t(jailbreak.IMPROVISED_TEXT,
+                              items=t(jailbreak.ITEM_JOIN).join(t(name) for name in improvised)))
+        screen.say(app, t(jailbreak.BREAK_TEXT))
         env.prison_event("break", app)          # 同房の囚人の加勢（`cellmate`）
         if not screen.start_phase(app, phase, common.GUARD_CHOICE_TEXT):
             jail["battle"] = None
             take_back_improvised(app)
+            env.prison_event("abort", app)      # 加勢に入れた囚人を牢の中へ戻す（`cellmate`）
             return False
         set_breaking(app, {"area": jail["battle"]["area"], "prep": prep})
         write("jailbreak: break out with prep {} (difficulty {} -> {}); sentence {}".format(
@@ -291,9 +298,11 @@ def install(env):
         if saved is None:
             return
         if not ui.battle_on_screen(app):
-            # 戦闘の続きに戻らなかった（ゲームが場所の画面を出した）。決行は無かったことになる
+            # 戦闘の続きに戻らなかった（ゲームが場所の画面を出した）。決行は無かったことになる。
+            # 主人公は牢の中のままなので、牢に居る印（`custody`）は下ろさない。加勢に入った囚人だけ牢へ戻す
             set_breaking(app, None)
             write("jailbreak: the load did not return to the break-out battle; dropped the mark")
+            env.prison_event("abort", app)
             return
         jail["battle"] = {"phase": None, "args": [], "prep": saved.get("prep", 0), "started": True,
                           "area": saved.get("area")}
@@ -320,25 +329,25 @@ def install(env):
             return prepare_year(app, key, args)
         return False
 
-    @ctx.wrap("__main__:BattleStartManager.start_battle", required=False, safe=True)
-    def jail_start_battle(orig, self, *args, **kwargs):
-        """決行の戦闘が始まった印を立てる。別の戦闘が始まったら控えを捨てる（強さは `guards` が差し替える）。"""
+    def jail_start_battle(call):
+        """決行の戦闘が始まった印を立てる。別の戦闘が始まったら控えを捨てる（強さは `guards` が差し替える）。
+
+        敵が揃う前（ローダの窓口 `battles.START` の前の処理）。
+        """
         battle = jail["battle"]
         if battle is not None:
-            if self is battle["phase"]:
+            if call.obj is battle["phase"]:
                 battle["started"] = True
             elif battle["started"]:
                 write("jailbreak: another battle started; dropping the jailbreak battle")
                 jail["battle"] = None
-                app = getattr(self, "app", None) or ui.find_app()
+                app = call.app
                 if app is not None:
                     set_breaking(app, None)
-        return orig(self, *args, **kwargs)
 
-    @ctx.wrap("__main__:BattleEndManager.end_phase", required=False, safe=True)
-    def jail_battle_end(orig, self, *args, **kwargs):
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
+    def jail_battle_end(call):
+        """戦闘の終わりの後（ローダの窓口 `battles.END_NORMAL`）。即席の品を引き上げ、決行なら牢を出た始末をする。"""
+        app = call.app
         # 即席の品はどの戦闘の終わりでも引き上げる（注入し直しで決行の控えを失っていても、貸しは残っている）
         recovered = False
         try:
@@ -355,13 +364,17 @@ def install(env):
                           "area": saved.get("area")}
                 write("jailbreak: the break-out battle ended after a reinjection; settling from the record")
         if battle is None or not battle["started"]:
-            return result
+            return
         jail["battle"] = None
         try:
-            set_free(app, battle, getattr(self, "end_type", None), recovered)
+            set_free(app, battle, call.end_type, recovered)
         except Exception:
             ctx.log_exc("crime incentive: cannot settle the break out")
-        return result
+
+    # 追手（`hunter`）と同じ節目なので持ち主を分ける。追手より後に登録するので、前の包み（脱獄が外側）と同じく
+    # 前の処理は追手より先、後の処理は追手より後に呼ばれる。
+    battles.on(env.owner + ":prison", ctx, (battles.START,), before=jail_start_battle, write=write)
+    battles.on(env.owner + ":prison", ctx, (battles.END_NORMAL,), after=jail_battle_end, write=write)
 
     def set_free(app, battle, end_type, recovered=False):
         """勝つか逃げた。牢の外（ゲームが戻した場所の画面）。その土地の手配度を下げる。"""
@@ -371,18 +384,18 @@ def install(env):
         write("jailbreak: escaped ({!r}) from area {}".format(end_type, battle["area"]))
 
         def settle():
-            lines = [jailbreak.ESCAPED_TEXT]
+            lines = [t(jailbreak.ESCAPED_TEXT)]
             if recovered:
-                lines.append(jailbreak.RECOVERED_TEXT)
+                lines.append(t(jailbreak.RECOVERED_TEXT))
             entry = ui.area_record(getattr(app, "player", None), battle["area"])
             before = ui.lawfulness_of(entry)
             loss = max(0, int(cfg.JAILBREAK_LOSS))
             if before is not None and loss and ui.set_lawfulness(entry, before - loss):
-                town = getattr(ui.world_areas(app).get(battle["area"]), "name", None) or "この街"
+                town = ui.area_name(app, battle["area"], fallback=t(TOWN_FALLBACK), limit=None)
                 write("jailbreak: lawfulness of {} {} -> {}".format(
                     battle["area"], before, before - loss))
-                lines.append(jailbreak.ESCAPED_LAW_TEXT.format(town=town, before=before,
-                                                               after=before - loss))
+                lines.append(t(jailbreak.ESCAPED_LAW_TEXT, town=town, before=before,
+                               after=before - loss))
             for line in lines:
                 screen.say(app, line)
             # 服役中も居場所は動かないので、ゲームは背景を描き直さず牢の絵が残る（実機）。

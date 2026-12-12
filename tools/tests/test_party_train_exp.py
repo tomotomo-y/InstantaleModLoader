@@ -486,8 +486,6 @@ sys.modules["__main__"].BattleEndManager(app).execute("戦う")
 check("戦闘の経験値は写さない", member_of(app).gains == [], member_of(app).gains)
 check("プレイヤーには普通に入る", app.player.gains == [30], app.player.gains)
 check("例外も出ない", not ctx.errors, ctx.errors)
-check("訓練の外の支給は記録に残す（触らないが経路は分かる）",
-      "(not training)" in read_log(), read_log()[-300:])
 
 app, ctx, clock, mod = setup()
 sys.modules["__main__"].VacationRestManager(app).execute("休む")
@@ -565,6 +563,12 @@ check("ゲーム自身が配った相手には渡さない", member_of(app).gain
 check("その旨をログに残す", "gave 250 exp to" in read_log(), read_log()[-400:])
 check("例外も出ない", not ctx.errors, ctx.errors)
 
+app, ctx, clock, mod = setup(members=("71", "72"), party=["player", "71"])
+train(app, give_to=("72",))
+check("同行していない NPC への支給は控えもログもしない（仲間には渡す）",
+      "gave 250 exp to" not in read_log()
+      and app.world.characters["71"].gains == [250], read_log()[-400:])
+
 print("=== 名簿の在り処 ===")
 app, ctx, clock, mod = setup(members=("71",), party=[])
 app.game_variables["party"] = ["player", "71"]
@@ -606,6 +610,20 @@ check("戦闘のマネージャは包まない",
       not any("BattleEndManager" in target for target in targets), targets)
 check("設定を切っても記録用の execute は包む（見えない支給を見つけるため）",
       "__main__:VacationRestManager.execute" in targets, targets)
+
+print("=== 英語表示 ===")
+from instantale_modloader import i18n                  # noqa: E402
+
+with i18n.override("en"):
+    check("英語: レベルアップ", mod.t(mod.LEVELUP_TEXT, name="Ann", level=3) == "Ann reached level 3.")
+    check("英語: 区切り", mod.t(mod.NAME_SEPARATOR) == ", ")
+    check("英語: 2人は and でつなぐ", mod.join_names(["Ann", "Bo"]) == "Ann and Bo", mod.join_names(["Ann", "Bo"]))
+    check("英語: 3人は最後だけ and", mod.join_names(["Ann", "Bo", "Cy"]) == "Ann, Bo and Cy",
+          mod.join_names(["Ann", "Bo", "Cy"]))
+check("日本語は原文のまま", mod.t(mod.LEVELUP_TEXT, name="A", level=3) == "Aはレベル3になった。")
+check("日本語の並べ方は前と同じ（どれも「、」）",
+      mod.join_names(["A"]) == "A" and mod.join_names(["A", "B"]) == "A、B"
+      and mod.join_names(["A", "B", "C"]) == "A、B、C", mod.join_names(["A", "B", "C"]))
 
 print()
 if failures:

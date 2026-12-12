@@ -17,10 +17,14 @@
              好感度と一緒に記録も戻る（上限を使い切らない）。保存が投げたら書かない
   周回     … 記録は世界×主人公ごと。世界名だけの記録は見つけた時点の主人公へ移し、
              同じ世界で作り直した主人公には渡さない
-  1行      … 宿の主と話しているときだけ本文の先頭に入り、二度は入らない
+  1行      … 宿の主との会話の頼み文（ローダの modnpc の関所）の相手の素性にだけ入る。
+             本人には書かない。話している間の会話でない頼みには入らない
   社交     … 部屋を問わず 同行者 → 好感度の高い相手 → ランダム。設定 OFF なら触らない。
              ゲームは施設の主を選ぶ（実測）ので、LLM へ渡る `npc_list` と
-             `VacationSocializeResolveManager` の `npc_id_list` を同じ1人に差し替える
+             `VacationSocializeResolveManager` の `npc_id_list` を同じ1人に差し替える。
+             場面の場所は、同行者なら泊まっている宿、ほかの相手ならその人の居る施設にそろえる。
+             相手が同行者の場面の頼みだけ、選択肢の行を言い替えて同行者の1行を足す（締めの頼みと
+             ほかの相手の場面は触らない。行が見つからない場面は WARN を1回）
 """
 import copy
 import importlib.util
@@ -66,6 +70,34 @@ def check(name, cond, detail=""):
 # ---------------------------------------------------------------- 偽ゲーム
 GAME_PRICES = {"kennel": 0, "bunk": 10, "private_room": 100, "luxury_suite": 1000}
 CHAT_TARGET = "llama_cpp_runtime_completion:LlamaCppClient.chat"
+CONVERSATION_TARGET = "scripts.llm.llm_manager:conversation_facilitator"
+OPENING_TARGET = "scripts.llm.llm_manager:conversation_starter"
+
+
+def install_fake_llm_manager():
+    """会話の関数を持つ `scripts.llm.llm_manager` を差し込む。
+
+    ローダの `modnpc` の関所は、いま差し込まれている素の関数の署名で引数を名前に直す。
+    モジュールが無いと素通りするので、先頭4引数の並び（GAME.md §2.25）だけ揃えて置く。
+    """
+    name = "scripts.llm.llm_manager"
+    module = sys.modules.get(name) or types.ModuleType(name)
+
+    # 引数の並びは実際の署名（out/recon/targets.txt）と同じにする（modnpc は名前で開いて渡す）
+    def conversation_facilitator(messages, character_life_log, player, character_instance, worldview,
+                                 world_story, area_residency, area_achievements, response_list,
+                                 negotiate_response_list, response_prompt_instruction, retrieved_knowledge,
+                                 job_knowledge="", reply_only=False):
+        return "返答"
+
+    def conversation_starter(messages, character_life_log, player, character_instance, *args, **kwargs):
+        return "第一声"
+    module.conversation_facilitator = conversation_facilitator
+    module.conversation_starter = conversation_starter
+    sys.modules[name] = module
+
+
+install_fake_llm_manager()
 
 
 class PhaseSpec:
@@ -78,8 +110,9 @@ class PhaseSpec:
 
 
 class Facility:
-    def __init__(self, fid, owner, characters=()):
+    def __init__(self, fid, owner, characters=(), name=""):
         self.id = fid
+        self.name = name
         self.owner = owner
         self.facility_type = "inn"
         self.characters = list(characters)
@@ -111,7 +144,7 @@ class Player:
 
 
 class World:
-    def __init__(self):
+    def __init__(self, save_data_dict=None, app=None):
         self.name = "テスト世界"
         self.days_elapsed = 100
         self.characters = {
@@ -168,19 +201,25 @@ class VacationSocializeResolveManager:
     def __init__(self, app, months, quality, life_overview_narration, event_choice_text,
                  event_scene_depiction, location_name, npc_id_list):
         app.resolved.append(list(npc_id_list))
+        app.resolved_locations.append(location_name)
 
 
 class VacationSocializeManager(Activity):
-    """社交。ゲームは施設の主を相手にする（実測。宿の名簿は見ない）。"""
+    """社交。ゲームは施設の主を相手にし、場所はその施設（実測。宿の名簿は見ない）。
+
+    `app.game_facility` があれば、ゲームがその施設を選んだことにする（既定は泊まっている宿）。
+    """
 
     def execute(self, choice_text):
-        owner = self.app.world.characters[self.app.player.location.owner]
+        facility = getattr(self.app, "game_facility", None) or self.app.player.location
+        owner = self.app.world.characters[facility.owner]
         seen = []
 
         def generator(player, life_log, area_data, intro, choice, location, npc_list):
             seen.append([(n["instance"].name, n.get("life_log_dict")) for n in npc_list])
+            self.app.scene_locations.append(location)
 
-        self.app.scene_hook(generator, None, None, None, None, None, "宿",
+        self.app.scene_hook(generator, None, None, None, None, None, facility.name,
                             [{"instance": owner, "life_log_dict": {"1日前": "x"}}])
         self.app.social.append(seen[-1])
         main = sys.modules["__main__"]
@@ -189,10 +228,10 @@ class VacationSocializeManager(Activity):
             main.VacationSocializeResolveManager(
                 app=self.app, months=self.months, quality=self.quality,
                 life_overview_narration="", event_choice_text="", event_scene_depiction="",
-                location_name="宿", npc_id_list=[self.app.player.location.owner])
+                location_name=facility.name, npc_id_list=[facility.owner])
         else:
             main.VacationSocializeResolveManager(self.app, self.months, self.quality,
-                                                 "", "", "", "宿", [self.app.player.location.owner])
+                                                 "", "", "", facility.name, [facility.owner])
         return Activity.execute(self, choice_text)
 
 
@@ -213,8 +252,8 @@ class JustSetButtonToNormalPhase:
 class InstantaleApp:
     def __init__(self):
         self.world = World()
-        inn = Facility("50", "7", ["7"])
-        shop = Facility("60", "11", ["11", "10"])
+        inn = Facility("50", "7", ["7"], name="宿")
+        shop = Facility("60", "11", ["11", "10"], name="店")
         self.world.characters["7"].location = inn
         self.world.characters["11"].location = shop
         self.world.characters["10"].location = shop
@@ -222,6 +261,9 @@ class InstantaleApp:
         self.party = ["player"]
         self.social = []
         self.resolved = []
+        self.resolved_locations = []
+        self.scene_locations = []
+        self.game_facility = None
         self.scene_hook = None
         self.buttons = []
         self.display_button_map = None
@@ -230,6 +272,8 @@ class InstantaleApp:
         self.done = []
         self.in_conversation = None
         self.chat_hook = None
+        self.conversation_hook = None
+        self.opening_hook = None
         self.autosave = True
         self.fail_save = False
         self.saved = {}
@@ -267,6 +311,7 @@ class InstantaleApp:
         return [e["text"] for e in self.buttons]
 
     def send_prompt(self, prompt):
+        """会話でない頼み（抽出・依頼の生成など）を LLM の送信口へ1回流す。届いた本文を返す。"""
         messages = [{"role": "system", "content": "GM"},
                     {"role": "user", "content": prompt}]
         sent = []
@@ -274,12 +319,55 @@ class InstantaleApp:
         def orig(_self, _model, msgs, _format=None, *a, **k):
             sent.append(msgs)
 
-        self.chat_hook(orig, object(), "model", messages, None)
+        if self.chat_hook is None:       # 送信口を包む MOD が無い
+            orig(object(), "model", messages, None)
+        else:
+            self.chat_hook(orig, object(), "model", messages, None)
         return sent[-1]
+
+    def talk(self, npc_id):
+        """その人物との返事の頼みを、ローダの `modnpc` の関所越しに1回組む。
+
+        `response_prompt_instruction` に足された分を返す（足されなければ空）。
+        """
+        hook = self.conversation_hook
+        if hook is None:
+            return ""
+        seen = {}
+
+        def orig(messages, character_life_log, player, character_instance, worldview, world_story,
+                 area_residency, area_achievements, response_list, negotiate_response_list,
+                 response_prompt_instruction, retrieved_knowledge, job_knowledge="", reply_only=False):
+            seen["rule"] = response_prompt_instruction
+            seen["profile"] = getattr(character_instance, "profile", "")
+            return "返答"
+
+        base = "返事の決まり"
+        hook(orig, [{"role": "user", "content": "こんにちは"}], [], None, self.world.characters[npc_id],
+             "", "", "", "", [], [], base, "")
+        self.last_profile = seen.get("profile") or ""
+        rule = seen.get("rule") or ""
+        return rule[len(base):].lstrip() if rule.startswith(base) else rule
+
+    def opening(self, npc_id):
+        """その人物の第一声の頼みを1回組み、`messages` の最後の本文を返す。"""
+        hook = self.opening_hook
+        if hook is None:
+            return ""
+        seen = {}
+
+        def orig(messages, character_life_log, player, character_instance, *a, **k):
+            seen["last"] = messages[-1]["content"]
+            return "第一声"
+
+        hook(orig, [{"role": "user", "content": "<行動: 話しかける>"}], [], None, self.world.characters[npc_id])
+        return seen.get("last") or ""
 
 
 class FakeCtx:
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間フォルダ名を返す）。
+    mod_name = os.path.basename(os.path.dirname(find_mod("_inn_quality")))
     manager = types.SimpleNamespace(
         send_request=lambda *a, **k: None,
         send_request_with_no_structure=lambda *a, **k: None)
@@ -316,8 +404,19 @@ class FakeCtx:
         return ml.write_json(path, data, indent=indent)
 
     def wrap(self, target, **kw):
+        """同じ先を2本目が包んだら重ねる（ゲームの中と同じく、後から包んだ方が外側）。
+
+        ローダの `modnpc` の関所も `save_game` と `World.__init__` を包むので、
+        上書きにすると 327 自身の包みが消える。
+        """
         def decorator(func):
-            self.hooks[target] = func
+            inner = self.hooks.get(target)
+            if inner is None:
+                self.hooks[target] = func
+            else:
+                def stacked(orig, *args, **kwargs):
+                    return func(lambda *a, **k: inner(orig, *a, **k), *args, **kwargs)
+                self.hooks[target] = stacked
             return func
         return decorator
 
@@ -383,6 +482,8 @@ def setup():
     ])
     app = app_cls()
     app.chat_hook = ctx.hooks.get(CHAT_TARGET)
+    app.conversation_hook = ctx.hooks.get(CONVERSATION_TARGET)
+    app.opening_hook = ctx.hooks.get(OPENING_TARGET)
     app.scene_hook = ctx.hooks["scripts.llm.llm_manager:vacation_scene_generator"]
     ml.ui.find_app = lambda: app
     return module, ctx, app
@@ -455,21 +556,68 @@ rec = record_of(ctx)["8"]
 check("regular: owner without 'player' recorded only", rec["stays"] == 1 and rec["granted"] == 0
       and app.world.characters["8"].relationship == {}, rec)
 
+# ロード直後の形: 宿の主が実行時の名簿に居らず、セーブの素データにだけ居る。素データの好感度を上げる
+_saved_sdd, _saved_day = getattr(app, "save_data_dict", None), app.world.days_elapsed
+app.save_data_dict = {"npcs": {"13": {"name": "カイ", "ability_scores": {},
+                                      "relationship": {"player": {"affinity": 2}}}}}
+app.player.location = Facility("52", "13")
+stay(app, "bunk")
+app.press("宿泊を終える")
+rec = record_of(ctx)["13"]
+raw = app.save_data_dict["npcs"]["13"]["relationship"]["player"]["affinity"]
+check("regular: owner only in the save data gains affinity there", raw == 3 and rec["granted"] == 1,
+      (raw, rec))
+app.save_data_dict, app.world.days_elapsed = _saved_sdd, _saved_day
+
 # ---------------------------------------------------------------- 会話の1行
-app.in_conversation = None
-sent = app.send_prompt("こんにちは")
-check("line: not in conversation", "泊まっている" not in sent[0]["content"], sent)
-app.in_conversation = "7"
 app.world.days_elapsed += 12
-sent = app.send_prompt("こんにちは")
 line = "【宿の客として】プレイヤーはエリンの宿にこれまで7回泊まっている（簡易寝台1回・高級個室6回）。最後の宿泊は42日前。"
-check("line: innkeeper conversation", sent[0]["content"].startswith(line), sent[0]["content"])
-check("line: user text untouched", sent[1]["content"] == "こんにちは")
-sent = app.send_prompt(line + "\nGM")
-check("line: not duplicated", sum(m["content"].count("【宿の客として】") for m in sent) == 1, sent)
-app.in_conversation = "9"
-sent = app.send_prompt("こんにちは")
-check("line: other npc", "泊まっている" not in sent[0]["content"])
+check("line: innkeeper reply (response_prompt_instruction)", app.talk("7") == line, app.talk("7"))
+check("line: not in the innkeeper's profile (facts there were ignored)", line not in app.last_profile,
+      app.last_profile)
+check("line: innkeeper opening (the last message)",
+      app.opening("7") == "<行動: 話しかける>\n" + line, app.opening("7"))
+check("line: the innkeeper himself is untouched", not hasattr(app.world.characters["7"], "profile"))
+check("line: other npc", "泊まっている" not in app.talk("9"), app.talk("9"))
+from instantale_modloader import i18n as _i18n   # noqa: E402
+from instantale_modloader import modnpc as _modnpc   # noqa: E402
+# 英語の世界のゲームは英語のモジュールの会話関数を呼ぶ。足す行の言語はローダが渡すリクエストの言語
+# （`info["lang"]`。包んだ関数のモジュールの言語）なので、英語のモジュールの関数を関所で包んで呼ぶ
+EN_CONVERSATION_TARGET = "scripts.llm.english.llm_manager:conversation_facilitator"
+_english_manager = types.ModuleType("scripts.llm.english.llm_manager")
+_english_manager.conversation_facilitator = sys.modules["scripts.llm.llm_manager"].conversation_facilitator
+sys.modules["scripts.llm.english.llm_manager"] = _english_manager
+_modnpc._wrap_prompt(ctx, EN_CONVERSATION_TARGET, "conversation_facilitator", None)
+_japanese_hook, app.conversation_hook = app.conversation_hook, ctx.hooks[EN_CONVERSATION_TARGET]
+with _i18n.override("en"):
+    english_line = app.talk("7")
+app.conversation_hook = _japanese_hook
+sys.modules.pop("scripts.llm.english.llm_manager", None)
+check("line: English world gets the English line (game room names, no Japanese)",
+      english_line == "【As a guest of the inn】The player has stayed at エリン's inn 7 times so far "
+                      "(Simple Bed x1, Luxury Room x6). The last stay was 42 days ago.", english_line)
+check("line: Japanese fallbacks unchanged",
+      module.regular_line({"stays": 1, "by_quality": {}}, None, "ja")
+      == module.REGULAR_LINE.format(name="宿の主", stays=1, rooms="内訳なし", ago="不明"),
+      module.regular_line({"stays": 1, "by_quality": {}}, None, "ja"))
+# 表に無い言語は英語に落ちる（前の版は日本語に落ちていた。TECH.md §5.17）
+check("line: unknown language falls back to English",
+      module.regular_line({"stays": 1, "by_quality": {}}, None, "ru")
+      == "【As a guest of the inn】The player has stayed at the innkeeper's inn 1 times so far "
+         "(no breakdown). The last stay was unknown days ago.",
+      module.regular_line({"stays": 1, "by_quality": {}}, None, "ru"))
+_saved_line = module.REGULAR_LINE
+module.REGULAR_LINE = "{name}/{rooms}/{ago}"
+check("line: a hand-written line stays as written (filled words follow the language)",
+      module.regular_line({"stays": 1, "by_quality": {"bunk": 2}}, None, "en")
+      == "the innkeeper/Simple Bed x2/unknown", module.regular_line({"stays": 1, "by_quality": {"bunk": 2}}, None, "en"))
+module.REGULAR_LINE = _saved_line
+# 宿の主と話している間に出る、会話でない頼み（311_ の抽出・301_ の依頼の生成など）には入らない
+app.in_conversation = "7"
+sent = app.send_prompt("この会話から依頼を作る")
+check("line: not in other requests during the conversation",
+      all("泊まっている" not in m["content"] for m in sent), sent)
+app.in_conversation = None
 
 # ---------------------------------------------------------------- 社交の相手
 app.player.location = app.world.characters["7"].location
@@ -528,6 +676,151 @@ app.press("宿泊を終える")
 module.SOCIAL_PRIORITY = True
 check("social: log names the swap", "npc_list ['エリン'] -> [仲間]" in io.open(
     os.path.join(OUT_DIR, "inn_quality.log"), encoding="utf-8").read())
+
+# 場面の場所: ゲームが店の主を選んだ回。同行者は泊まっている宿、ほかの相手はその人の居る施設
+app.game_facility = app.world.characters["11"].location
+app.world.characters["10"].relationship["player"]["affinity"] = 25
+seen = socialize("bunk", ("player", "9"))
+check("place: companion meets at the inn the hero stays in",
+      app.scene_locations[-1] == "宿" and app.resolved_locations[-1] == "宿",
+      (app.scene_locations[-1:], app.resolved_locations[-1:]))
+app.press("宿泊を終える")
+app.game_facility = inn
+seen = socialize("luxury_suite")
+check("place: a local meets at their own facility",
+      seen == [("友人", {})] and app.scene_locations[-1] == "店" and app.resolved_locations[-1] == "店",
+      (seen, app.scene_locations[-1:], app.resolved_locations[-1:]))
+app.press("宿泊を終える")
+module.SOCIAL_PRIORITY = False
+app.game_facility = app.world.characters["11"].location
+seen = socialize("bunk", ("player", "9"))
+check("place: off -> the game's place", app.scene_locations[-1] == "店" and app.resolved_locations[-1] == "店",
+      (app.scene_locations[-1:], app.resolved_locations[-1:]))
+app.press("宿泊を終える")
+module.SOCIAL_PRIORITY = True
+app.game_facility = None
+check("place: log names the move", "social: scene location 店 -> 宿" in io.open(
+    os.path.join(OUT_DIR, "inn_quality.log"), encoding="utf-8").read())
+
+# 場面の場所: 主がほかの施設の名簿にも載っていて、そちらが先に並ぶエリアでも、主の施設を選ぶ
+guild = Facility("70", "20", ["20", "11"], name="ギルド")
+own_shop = Facility("71", "11", ["11"], name="店")
+crowded = types.SimpleNamespace(player=types.SimpleNamespace(current_area=Area([Node([guild]), Node([own_shop])])))
+check("place: the owner's own facility beats another roster",
+      module.facility_of_npc(crowded, "11") is own_shop and module.facility_of_npc(crowded, "20") is guild)
+check("place: a roster-only member falls back to the roster",
+      module.facility_of_npc(types.SimpleNamespace(player=types.SimpleNamespace(
+          current_area=Area([Node([guild])]))), "11") is guild)
+
+# 場面の頼み: 送り口（ローダの窓口 prompts）に、ゲームの形の messages を流す。
+# 英語表示・繁体字表示ではゲームが言語別のモジュールの送り口で送り、窓口はその送り口で言語を決める（GAME.md §2.12.3）
+SEND = ctx.hooks["scripts.llm.llm_manager:send_request"]
+EN_SEND = ctx.hooks["scripts.llm.english.llm_manager:send_request"]
+ZH_SEND = ctx.hooks["scripts.llm.traditional_chinese.llm_manager:send_request"]
+SCENE_JA = ("【各生成要素の指示】\n- イベントシーンの場合: 'steps'に短く簡潔なシーンの進行を描写する。"
+            "最後のstepで必ずNPCの発言を記述し、それに対する10文字程度の簡潔な応答文の例を1-3つ生成する。"
+            "- 拒否の場合: NPC本人の拒否発言を記述。\n\n【指定された参加予定NPC】- 仲間:\n")
+SCENE_EN = ("In the final step, always write an NPC line, and then generate 1\u20133 example replies to it, "
+            "each being a simple answer of about four words.\n\n"
+            "\u3010Designated NPCs scheduled to participate\u3011- Mate:\n")
+RESOLVE_JA = "【全体の指示】\n...【参加NPC】- 仲間:\n"
+# 繁体字のプロンプト（MOD は言い替えの文を持たないので触らない。前の版も日本語・英語の形が無く触らなかった）
+SCENE_ZH = "【指定的預定參與NPC】- 同伴:\n"
+
+
+def scene_request(text, manager="vacation_scene_generator", send=None):
+    sent = []
+    message = [{"role": "system", "content": "あなたはTRPGの内部システムである。"},
+               {"role": "user", "content": text}]
+    (send or SEND)(lambda name, msgs, structure, *a, **k: sent.append(msgs), manager, message, dict)
+    return sent[-1][-1]["content"], message[-1]["content"]
+
+
+def socialize_open(party):
+    """社交の頼みが走る間（相手を控えた後）を作る。終わったら宿泊を終える。"""
+    holder = {}
+    original = app.scene_hook
+
+    def capture(orig, *args, **kwargs):
+        result = original(orig, *args, **kwargs)
+        holder["ja"] = scene_request(SCENE_JA)
+        holder["en"] = scene_request(SCENE_EN, send=EN_SEND)
+        holder["zh"] = scene_request(SCENE_ZH, send=ZH_SEND)
+        holder["resolve"] = scene_request(RESOLVE_JA)
+        holder["other"] = scene_request(SCENE_JA, manager="conversation_facilitator")
+        return result
+    app.scene_hook = capture
+    try:
+        socialize("bunk", party)
+    finally:
+        app.scene_hook = original
+    app.press("宿泊を終える")
+    return holder
+
+
+got = socialize_open(("player", "9"))
+sent, kept = got["ja"]
+check("prompt: companion scene asks for the hero's short line",
+      "それに対して主人公が返す短い一言の例を1-3つ、主人公の性別・人柄・これまでの話し方に合う口調で生成する。" in sent
+      and "10文字程度" not in sent, sent)
+check("prompt: companion scene says who the companion is",
+      sent.endswith("【同行者との交流】\n仲間は主人公と旅を共にしている同行者で、同じ宿に泊まっている。"), sent[-80:])
+check("prompt: the game's message list is not rewritten", kept == SCENE_JA)
+check("prompt: English scene too",
+      "generate 1\u20133 examples of a short line the protagonist could say back, in a voice that fits" in got["en"][0]
+      and got["en"][0].endswith("仲間 travels with the protagonist as a companion and is staying at the same inn."),
+      ascii(got["en"][0]))
+# 前の版のつなぎ（選択肢の行を置き換え、末尾の空白を削り、空行を挟んで1行）と1字も違わない
+check("prompt: the Japanese scene is the same text as before",
+      sent == SCENE_JA.replace("それに対する10文字程度の簡潔な応答文の例を1-3つ生成する。",
+                               "それに対して主人公が返す短い一言の例を1-3つ、主人公の性別・人柄・これまでの話し方に合う口調で生成する。",
+                               1).rstrip()
+      + "\n\n【同行者との交流】\n仲間は主人公と旅を共にしている同行者で、同じ宿に泊まっている。", sent)
+check("prompt: the English scene is the same text as before",
+      got["en"][0] == SCENE_EN.replace(
+          "generate 1–3 example replies to it, each being a simple answer of about four words.",
+          "generate 1–3 examples of a short line the protagonist could say back, in a voice that fits "
+          "the protagonist's gender, personality and past way of speaking.", 1).rstrip()
+      + "\n\n【Socializing with a companion】\n仲間 travels with the protagonist as a companion "
+        "and is staying at the same inn.", ascii(got["en"][0]))
+check("prompt: a Traditional Chinese scene is untouched and does not warn",
+      got["zh"][0] == SCENE_ZH and "WARN social: the options line" not in io.open(
+          os.path.join(OUT_DIR, "inn_quality.log"), encoding="utf-8").read(), ascii(got["zh"][0]))
+check("prompt: the closing request is untouched", got["resolve"][0] == RESOLVE_JA, got["resolve"][0])
+check("prompt: other requests are untouched", got["other"][0] == SCENE_JA)
+
+long_name = "長" * 45
+app.world.characters["9"].name = long_name
+got = socialize_open(("player", "9"))
+app.world.characters["9"].name = "仲間"
+check("prompt: a long companion name is sent whole",
+      got["ja"][0].endswith("【同行者との交流】\n{}は主人公と旅を共にしている同行者で、同じ宿に泊まっている。".format(long_name)),
+      got["ja"][0][-80:])
+
+app.world.characters["10"].relationship["player"]["affinity"] = 25
+got = socialize_open(("player",))
+check("prompt: a local's scene is untouched", got["ja"][0] == SCENE_JA, got["ja"][0])
+
+changed = SCENE_JA.replace("10文字程度", "15文字程度")
+holder = {}
+original_hook = app.scene_hook
+
+
+def capture_changed(orig, *args, **kwargs):
+    result = original_hook(orig, *args, **kwargs)
+    holder["a"] = scene_request(changed)
+    holder["b"] = scene_request(changed)
+    return result
+
+
+app.scene_hook = capture_changed
+socialize("bunk", ("player", "9"))
+app.scene_hook = original_hook
+app.press("宿泊を終える")
+log_text = io.open(os.path.join(OUT_DIR, "inn_quality.log"), encoding="utf-8").read()
+check("prompt: a changed game text goes out untouched", holder["a"][0] == changed and holder["b"][0] == changed)
+check("prompt: a changed game text warns once",
+      log_text.count("WARN social: the options line of the scene prompt was not found") == 1)
 
 # ---------------------------------------------------------------- 保存と確定
 def load(app):
@@ -599,13 +892,12 @@ check("playthrough: (premise) records sit in the world-only file", os.path.exist
 
 app.player.name = "旅人"
 app.player.location = app.world.characters["7"].location
-app.in_conversation = "12"
-sent = app.send_prompt("こんにちは")
+profile = app.talk("12")                 # 返事の頼みに足された1行
 check("playthrough: the world-only records move to the hero found playing",
       os.path.exists(HERO_FILE) and not os.path.exists(OLD_FILE) and record_of(ctx) == before,
       sorted(os.listdir(REGULAR_DIR)))
 check("playthrough: the moved record still feeds the conversation",
-      "ダンの宿にこれまで" in sent[0]["content"], sent[0]["content"])
+      "ダンの宿にこれまで" in profile, profile)
 
 app.player.name = "別の旅人"
 sys.modules["__main__"].World()          # 同じ世界で作り直した主人公を読み込む

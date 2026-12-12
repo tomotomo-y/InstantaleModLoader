@@ -53,6 +53,8 @@ MIT で配っているが、著作権表示（LICENSE の Copyright 行）は提
 
   * MoririnJP 様
         130_currency_unit       （ワールド別の設定。PR #11）
+        136_cloud_model_override（user role の補い。提供を受けて共同で仕上げた
+                                 406_user_role_fix を取り込んだ）
         314_area_move_custom    （ワールド別の設定。PR #11）
 
 いずれも取り込みにあたってこちらで調整を加えている。経緯は docs/MODS.md の
@@ -92,17 +94,25 @@ MIT で配っているが、著作権表示（LICENSE の Copyright 行）は提
 生成 AI の出力にどこまで著作権が生じるかは国によって扱いが異なる。
 ここでは、作者が持つ範囲を超えて権利を主張しない。
 元の一枚絵はリポジトリの assets/item_images/ に置いてあり、同じく MIT で扱う（配布の zip には入れていない）。
-同じ MOD の data/ の下の数値（絵を選ぶための埋め込み）は、ゲームに同梱の文の埋め込みモデル
+349_labor_overhaul の icons/ の下の絵（闇労働の仕事の様子）も、作者が画像生成 AI で作った一枚絵から
+切り出し・縮小したもので、同じく MIT で配る（元の一枚絵はリポジトリに入れていない）。
+128_item_image_variety の data/ の下の数値（絵を選ぶための埋め込み）は、ゲームに同梱の文の埋め込みモデル
 （all-MiniLM-L6-v2、Apache License 2.0）で、作者が書いた説明文から計算したもの。モデルの重みは含めない。
 
 --------------------------------------------------------------------------
 第三者のもの
 --------------------------------------------------------------------------
 
-**131_sharp_portrait の models/face_detection_yunet_2023mar.onnx は、本プロジェクトの著作物ではない。**
+**131_sharp_portrait と 343_stable_diffusion の models/face_detection_yunet_2023mar.onnx は、
+本プロジェクトの著作物ではない。**
 OpenCV の顔検出モデル YuNet（opencv_zoo、https://github.com/opencv/opencv_zoo）で、
 著作権は Shiqi Yu にあり、MIT License で配られている。
 同じフォルダの LICENSE.yunet.txt がその原文（著作権表示を含む）で、モデルと一緒に配る。
+
+**343_stable_diffusion の models/lbpcascade_animeface.xml は、本プロジェクトの著作物ではない。**
+nagadomi の顔検出器 lbpcascade_animeface（https://github.com/nagadomi/lbpcascade_animeface）で、
+著作権は nagadomi にあり、MIT License で配られている。
+許諾文（著作権表示を含む）はファイルの頭にあり、そのまま配る。
 
 --------------------------------------------------------------------------
 MIT が及ばないもの
@@ -190,6 +200,8 @@ AUTHORS OF THE BUNDLED MODS
   work; the copyright in the contributed code stays with its author.
 
     MoririnJP                130_currency_unit (per-world settings, PR #11),
+                             136_cloud_model_override (user role fix, taken
+                               in from 406_user_role_fix, finished jointly),
                              314_area_move_custom (per-world settings, PR #11)
 
   Each was adjusted on intake; see docs/MODS.md. The author of record for
@@ -223,18 +235,28 @@ AI-GENERATED IMAGES
   differs between jurisdictions; this project claims no rights beyond those
   the author holds. The original sheets are kept in assets/item_images/ in
   the repository under the same terms; they are not part of the release zips.
-  The numbers under data/ in the same mod (embeddings used to pick images)
-  were computed from the author's captions with the sentence-embedding model
-  bundled with the game (all-MiniLM-L6-v2, Apache License 2.0); the model
-  weights are not included.
+  The images under icons/ in 349_labor_overhaul (scenes of illegal work)
+  were likewise cut out and scaled from sheets the author made with an
+  image-generation AI, under the same terms (the sheets are not in the
+  repository).
+  The numbers under data/ in 128_item_image_variety (embeddings used to
+  pick images) were computed from the author's captions with the
+  sentence-embedding model bundled with the game (all-MiniLM-L6-v2,
+  Apache License 2.0); the model weights are not included.
 
 THIRD-PARTY FILES
-  models/face_detection_yunet_2023mar.onnx in 131_sharp_portrait is not this
-  project's work. It is YuNet, OpenCV's face detection model from opencv_zoo
-  (https://github.com/opencv/opencv_zoo), Copyright (c) 2020 Shiqi Yu,
-  distributed under the MIT License. Its license text, including the
-  copyright notice, is LICENSE.yunet.txt in the same folder and ships with
-  the model.
+  models/face_detection_yunet_2023mar.onnx in 131_sharp_portrait and in
+  343_stable_diffusion is not this project's work. It is YuNet, OpenCV's face
+  detection model from opencv_zoo (https://github.com/opencv/opencv_zoo),
+  Copyright (c) 2020 Shiqi Yu, distributed under the MIT License. Its license
+  text, including the copyright notice, is LICENSE.yunet.txt in the same
+  folder and ships with the model.
+
+  models/lbpcascade_animeface.xml in 343_stable_diffusion is not this
+  project's work. It is nagadomi's lbpcascade_animeface face detector
+  (https://github.com/nagadomi/lbpcascade_animeface), Copyright (C) 2011
+  nagadomi, distributed under the MIT License. Its license text, including
+  the copyright notice, is at the top of the file and ships unchanged.
 
 NOT COVERED
   Instantale itself, its executables, its assets (images, audio, text), and

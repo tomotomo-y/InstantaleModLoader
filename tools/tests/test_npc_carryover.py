@@ -30,6 +30,7 @@
 """
 import collections
 import importlib.util
+import codecs
 import io
 import json
 import os
@@ -161,6 +162,8 @@ class FakeCtx:
 
     # ログは本物の `ctx.logger` をそのまま借りる。
     _mod = None
+    # 本物の ctx は apply() の間、フォルダ名を返す（窓口に名乗る名前）。
+    mod_name = os.path.basename(MOD_DIR)
 
     def logger(self, name, **kw):
         import instantale_modloader as _ml
@@ -273,7 +276,7 @@ try:
     source["1"]["initial_location"] = {"area": "0", "node": None, "facility": "2"}
     target = {"0": npc_record("先住のバルガス", 0)}
 
-    for world, npcs, counters in (("ヴェスティア", source, {"npc": 2, "item": 30}),
+    for world, npcs, counters in (("世界H", source, {"npc": 2, "item": 30}),
                                   ("アルカディア", target, {"npc": 1, "item": 5})):
         folder = os.path.join(carryover.saves_dir(), world)
         os.makedirs(folder, exist_ok=True)
@@ -290,7 +293,7 @@ try:
             with io.open(os.path.join(chars, image), "wb") as fh:
                 fh.write(b"\x89PNG" + image.encode("ascii"))
     # image_src は絶対パス（実セーブと同じ形）
-    hans_dir = carryover.characters_dir("ヴェスティア", "重装のハンス")
+    hans_dir = carryover.characters_dir("世界H", "重装のハンス")
     source["0"]["image_src"] = {
         "base_normal": None, "base_upscaled": None,
         "fullbody": os.path.join(hans_dir, "fullbody.png"),
@@ -298,14 +301,14 @@ try:
         "face": os.path.join(hans_dir, "face_image.png")}
     payload = json.dumps({"npcs": source, "index": {"npc": 2, "item": 30},
                           "areas": SAVE_AREAS,
-                          "world_data": {"world_name": "ヴェスティア"}},
+                          "world_data": {"world_name": "世界H"}},
                          ensure_ascii=False).encode("utf-8")
-    with io.open(carryover.save_path("ヴェスティア"), "wb") as fh:
+    with io.open(carryover.save_path("世界H"), "wb") as fh:
         fh.write(carryover.xor(payload))
 
     print("-- 復号と場所")
     check("XOR のセーブを読める",
-          len(carryover.npcs_of(carryover.read_save("ヴェスティア"))) == 2)
+          len(carryover.npcs_of(carryover.read_save("世界H"))) == 2)
     plain = os.path.join(carryover.saves_dir(), "素", "savedata.json")
     os.makedirs(os.path.dirname(plain), exist_ok=True)
     io.open(plain, "w", encoding="utf-8").write('{"npcs": {}}')
@@ -313,8 +316,16 @@ try:
     io.open(plain, "wb").write(b"\x00\x01\x02")
     check("読めないセーブは None（例外にしない）", carryover.read_save("素") is None)
     check("世界の一覧に出る",
-          set(carryover.list_worlds()) == {"ヴェスティア", "アルカディア", "素"},
+          set(carryover.list_worlds()) == {"世界H", "アルカディア", "素"},
           carryover.list_worlds())
+
+    print("-- 好感度の読み方")
+    check("float の好感度は切り捨てた int で読む（ローダの npcs.affinity_value と同じ）",
+          carryover.affinity_of({"relationship": {"player": {
+              "affinity": 42.7, "affinity_text": ["好意がある", "魅力"]}}}) == (42, "好意がある"),
+          carryover.affinity_of({"relationship": {"player": {"affinity": 42.7}}}))
+    check("真偽値は好感度として読まない",
+          carryover.affinity_of({"relationship": {"player": {"affinity": True}}}) == (None, ""))
 
     print("-- 名前をファイル名に")
     check("普通の名前はそのまま", carryover.safe_name("重装のハンス") == "重装のハンス")
@@ -325,9 +336,9 @@ try:
     check("予約デバイス名は避ける", carryover.safe_name("CON") == "_CON")
 
     print("-- 書き出しと読み返し")
-    export_dir = os.path.join(carryover.carryover_dir(state_dir), "ヴェスティア")
+    export_dir = os.path.join(carryover.carryover_dir(state_dir), "世界H")
     dest = carryover.free_path(export_dir, "重装のハンス")
-    carryover.export(source["0"], "ヴェスティア", "0", dest,
+    carryover.export(source["0"], "世界H", "0", dest,
                      extra={"profile": {"name": "重装のハンス", "profile": "覚えた人物像"}})
     package = carryover.read_package(dest)
     check("読み返せる", package is not None and package.name == "重装のハンス")
@@ -349,6 +360,20 @@ try:
     bad = os.path.join(export_dir, "壊れもの.zip")
     io.open(bad, "wb").write(b"not a zip")
     check("壊れた zip は None（一覧を止めない）", carryover.read_package(bad) is None)
+    # 世界名とフォルダ名が食い違う世界。image_src の無い人物の立ち絵はフォルダ名の側で探す
+    unnamed = json.loads(json.dumps(source["0"]))
+    unnamed["name"] = "絵の在りかの検査"
+    unnamed["image_src"] = {"base_normal": None, "fullbody": None, "face": None}
+    picture_dir = carryover.characters_dir("食い違うフォルダ", "絵の在りかの検査")
+    os.makedirs(picture_dir, exist_ok=True)
+    io.open(os.path.join(picture_dir, "face_image.png"), "wb").write(b"png")
+    split_dest = carryover.free_path(os.path.join(state_dir, "split_export_check"), "絵の在りかの検査")   # 一覧の検査と分ける
+    carryover.export(unnamed, "食い違う世界名", "9", split_dest, image_world="食い違うフォルダ")
+    split = carryover.read_package(split_dest)
+    check("立ち絵はフォルダ名の側から入り、書き出し元は世界名のまま（image_world）",
+          split is not None and "face_image.png" in split.images
+          and split.source_world == "食い違う世界名",
+          (split and sorted(split.images), split and split.source_world))
     check("一覧は読めるものだけ（壊れた zip を飛ばす）",
           [p.name for p in carryover.list_packages(
               carryover.carryover_dir(state_dir))] == ["重装のハンス"],
@@ -356,10 +381,10 @@ try:
               carryover.carryover_dir(state_dir))])
 
     print("-- 立ち絵の在り処")
-    hans_folder = carryover.characters_dir("ヴェスティア", "重装のハンス")
+    hans_folder = carryover.characters_dir("世界H", "重装のハンス")
     check("記録どおりの場所を見つける",
-          carryover.image_dir_of(source["0"], "ヴェスティア") == hans_folder,
-          carryover.image_dir_of(source["0"], "ヴェスティア"))
+          carryover.image_dir_of(source["0"], "世界H") == hans_folder,
+          carryover.image_dir_of(source["0"], "世界H"))
     # 別の機械で作られた世界を持ってきた形（`image_src` が他人のユーザー名を指す）。
     # 実データがこの形で、ある世界では 95人中 93人が別の機械のユーザーフォルダを指していた。
     foreign = json.loads(json.dumps(source["0"]))
@@ -368,8 +393,8 @@ try:
               if isinstance(value, str) and value else value)
         for key, value in foreign["image_src"].items()}
     check("別の機械のパスは繋ぎ直して見つける",
-          carryover.image_dir_of(foreign, "ヴェスティア") == hans_folder,
-          carryover.image_dir_of(foreign, "ヴェスティア"))
+          carryover.image_dir_of(foreign, "世界H") == hans_folder,
+          carryover.image_dir_of(foreign, "世界H"))
     check("繋ぎ直しは worlds から後ろを残す",
           carryover.local_path(
               r"C:\Users\Owner\AppData\Local\Darmabeko\Instantale"
@@ -378,14 +403,14 @@ try:
     check("目印の無いパスはそのまま",
           carryover.local_path(r"D:\somewhere\a.png") == r"D:\somewhere\a.png")
     check("繋ぎ直しても在る画像だけを持ち出す",
-          sorted(name for _p, name in carryover.image_files("ヴェスティア", foreign))
+          sorted(name for _p, name in carryover.image_files("世界H", foreign))
           == ["face_image.png", "fullbody.png"])
     check("絵の無い NPC はフォルダ無し（空文字）",
           carryover.image_dir_of({"name": "まだ絵の無い者",
-                                  "image_src": {"face": None}}, "ヴェスティア") == "")
+                                  "image_src": {"face": None}}, "世界H") == "")
 
     print("-- 居た場所")
-    save_v = carryover.read_save("ヴェスティア")
+    save_v = carryover.read_save("世界H")
     check("current_* から引ける",
           carryover.location_of(save_v, source["0"]) == ("始まりの泥濘", "泥濘のギルド"),
           carryover.location_of(save_v, source["0"]))
@@ -398,8 +423,20 @@ try:
     print("-- 画面（tool.py）")
     sys.path.insert(0, MOD_DIR)
     tool = load("carryover_tool", os.path.join(MOD_DIR, "tool.py"))
+    # フォルダ名とセーブの中の世界名が食い違う世界（ゲームの中の本体は世界名で照らす）
+    renamed_folder = os.path.join(carryover.saves_dir(), "改名前")
+    os.makedirs(renamed_folder, exist_ok=True)
+    with io.open(os.path.join(renamed_folder, "savedata.json"), "wb") as fh:
+        fh.write(carryover.xor(json.dumps(
+            {"npcs": {"0": {"name": "改名の先住者"}}, "index": {"npc": 1},
+             "world_data": {"world_name": "改名後の世界"}}, ensure_ascii=False).encode("utf-8")))
     model = tool.Model()
-    check("世界を開ける", model.open_world("ヴェスティア"))
+    check("世界の一覧はセーブの中の世界名で出す（フォルダ名ではない）",
+          "改名後の世界" in model.worlds and "改名前" not in model.worlds, model.worlds)
+    check("世界名で選んでもフォルダのセーブを読む",
+          model.collides("改名の先住者", "改名後の世界") is True
+          and model.open_world("改名後の世界") and model.folder == "改名前")
+    check("世界を開ける", model.open_world("世界H"))
     rows = model.rows()
     check("一覧が出る", len(rows) == 2, rows)
     hans_row = next(r for r in rows if r[1] == "重装のハンス")
@@ -434,7 +471,7 @@ try:
           lilia.where == ("始まりの泥濘", "灯り亭"), lilia.where)
 
     check("元の世界には同名が居る（検査が効く）",
-          model.collides("星読みのリリア", "ヴェスティア") is True)
+          model.collides("星読みのリリア", "世界H") is True)
     check("置き先には居ない", model.collides("星読みのリリア", "アルカディア") is False)
     check("読めない世界は検査できない（None）",
           model.collides("だれか", "素") is None)
@@ -443,6 +480,26 @@ try:
     check("予約が書かれる", os.path.isfile(carryover.pending_path(state_dir)))
     check("予約を読み返せる",
           carryover.load_pending(state_dir)[0]["target_world"] == "アルカディア")
+    pending_file = carryover.pending_path(state_dir)
+    with io.open(pending_file, "rb") as fh:
+        pending_bytes = fh.read()
+    with io.open(pending_file, "wb") as fh:
+        fh.write(codecs.BOM_UTF8 + pending_bytes)
+    check("BOM 付きでも読める",
+          carryover.load_pending(state_dir, strict=True)[0]["target_world"] == "アルカディア")
+    with io.open(pending_file, "wb") as fh:
+        fh.write(pending_bytes[:len(pending_bytes) // 2])          # 書きかけで壊れた控え
+    broken = io.open(pending_file, "rb").read()
+    try:
+        model.reserve(lilia, "アルカディア", {"memory": False})
+        refused = False
+    except carryover.PendingUnreadable:
+        refused = True
+    check("在るのに読めない控えには予約を書き足さない（空に倒して消さない）",
+          refused and io.open(pending_file, "rb").read() == broken)
+    check("  → strict でなければ空として読む（表示の側）", carryover.load_pending(state_dir) == [])
+    with io.open(pending_file, "wb") as fh:
+        fh.write(pending_bytes)
 
     print("-- 取り込み（ゲームの中）")
     hans = next(p for p in model.packages if p.name == "重装のハンス")
@@ -727,10 +784,10 @@ try:
     # 元の世界での関係: id 9 = 重装のハンス（置き先では 7）、
     #                   id 3 = 誰それ（置き先に居ない）。
     social_zip = carryover.free_path(
-        os.path.join(carryover.carryover_dir(state_dir), "ヴェスティア"),
+        os.path.join(carryover.carryover_dir(state_dir), "世界H"),
         "社交のリナ")
     carryover.export(
-        npc_record("社交のリナ", 5), "ヴェスティア", "5", social_zip,
+        npc_record("社交のリナ", 5), "世界H", "5", social_zip,
         extra={"social": {"name": "社交のリナ", "relations": {
             "9": {"name": "重装のハンス", "relationship": "同行した"},
             "3": {"name": "居ないはずの誰か", "relationship": "見かけた"}}}})
@@ -926,6 +983,35 @@ try:
                or "灰の交易都市の宿へ" in text) for text in plain_said),
           plain_said)
 
+    print("-- 英語の画面")
+    # 知らせは画面の言語で出す（lang/en.json。TECH.md §5.17）。人名と地名は書いたまま。
+    from instantale_modloader import i18n
+    model.pending = carryover.load_pending(state_dir)
+    model.forget_names()
+    model.reserve(lilia, "アルカディア", {"memory": False})
+    english = build_app({"0": npc_record("先住のバルガス", 0)},
+                        index={"npc": 1, "item": 5})
+    english.world_dict["world_data"] = {"world_name": "アルカディア"}
+    english.save_data_dict["world_data"] = {"world_name": "アルカディア"}
+    for area in english.world.areas.values():
+        for node in area.nodes.values():
+            for facility in node.facilities.values():
+                facility.__dict__.pop("name", None)
+    with i18n.override("en"):
+        ctx.hooks[loads.TARGETS[loads.NEW_GAME]](lambda _self, *a, **k: None, english)
+    ctx.hooks["__main__:InstantaleApp.refresh_choice_buttons"](
+        lambda _self, *a, **k: None, english)
+    english_said = [text for text in english.said if "drifted into" in (text or "")]
+    check("英語の画面では知らせも英語（名前は引用符、場所は「施設 in エリア」）",
+          any(text.startswith('"') and " seems to have drifted into the " in text
+              and (" in 始まりの泥濘 " in text or " in 灰の交易都市 " in text)
+              for text in english_said),
+          english.said)
+    with i18n.override("en"):
+        check("英語の名前の括りと見送りの文",
+              mod.t(mod.SKIPPED, name=mod.t(mod.QUOTED_NAME, name="リリア"))
+              == '"リリア" did not appear because someone with the same name already lives in this world.')
+
     print("-- 画面を開いたままゲームが書いたとき")
     # 本体は同じ pending.json に placed / saved を書く。
     # 画面が開いたときの控えで丸ごと書き戻すと、その印が消える。
@@ -960,6 +1046,56 @@ try:
           == [carryover.PLACED, carryover.PENDING], model.pending)
     carryover.save_pending(state_dir, kept_rows)
     model.pending = kept_rows
+
+    print("-- 新しい主人公を始めたとき")
+    rows = [{"name": "置いた人", "target_world": "アルカディア", "status": carryover.PLACED, "saved": "x"},
+            {"name": "未保存の人", "target_world": "アルカディア", "status": carryover.PLACED},
+            {"name": "待機の人", "target_world": "アルカディア", "status": carryover.PENDING},
+            {"name": "別の世界の人", "target_world": "世界H", "status": carryover.PLACED}]
+    ended = carryover.end_reservations(rows, "アルカディア", "T")
+    check("その世界で置いた予約だけを終了にする（保存の有無を問わない）",
+          ended == ["置いた人", "未保存の人"]
+          and [row["status"] for row in rows]
+          == [carryover.ENDED, carryover.ENDED, carryover.PENDING, carryover.PLACED], rows)
+    check("終えた理由と時刻を残す",
+          rows[1].get("reason") == carryover.ENDED_REASON and rows[1].get("ended_at") == "T", rows[1])
+    entry = dict(loads.GATES[loads.NEW_GAME].entries()).get("323_npc_carryover:new_game")
+    check("新規開始の前の処理を、後の処理とは別の名で登録する",
+          entry is not None and entry.get("before") is not None
+          and "323_npc_carryover" in loads.owners(loads.NEW_GAME), loads.owners(loads.NEW_GAME))
+    carryover.save_pending(state_dir, [
+        {"name": "未保存の人", "target_world": "アルカディア", "status": carryover.PLACED},
+        {"name": "待機の人", "target_world": "アルカディア", "status": carryover.PENDING}])
+    entry["before"](gates.Call(loads.NEW_GAME, None, ("アルカディア",), {}, world="アルカディア"))
+    after = carryover.load_pending(state_dir)
+    check("新規開始の前に、置いた予約を終了にして書き戻す（待機はそのまま）",
+          [row["status"] for row in after] == [carryover.ENDED, carryover.PENDING], after)
+    carryover.save_pending(state_dir, kept_rows)
+
+    print("-- 英語の世界の関係の語")
+    # 初対面に戻すときの語はゲームの訳（英語の世界のセーブは Wary / Stranger）。定数の値は日本語のまま
+    import types
+    from instantale_modloader import i18n as _i18n
+    en_words = {"警戒心がある": "Wary", "初対面": "Stranger"}
+    saved_languages = sys.modules.get("scripts.languages")
+    sys.modules["scripts.languages"] = types.SimpleNamespace(
+        language="en", tr=lambda text: en_words.get(text, text),
+        translate_dict={key: {"ja": key, "en": value} for key, value in en_words.items()}, pattern_dict=[])
+    _i18n.reset()
+    try:
+        fresh = mod.fresh_relationship()
+        check("英語の世界では Wary / Stranger", fresh["player"]["affinity_text"] == ["Wary"]
+              and fresh["player"]["relationship"] == ["Stranger"], fresh)
+        check("定数は日本語のまま", mod.FRESH_RELATIONSHIP["player"]["relationship"] == ["初対面"],
+              mod.FRESH_RELATIONSHIP)
+    finally:
+        if saved_languages is None:
+            sys.modules.pop("scripts.languages", None)
+        else:
+            sys.modules["scripts.languages"] = saved_languages
+        _i18n.reset()
+    check("日本語の世界では定数と同じ中身", mod.fresh_relationship() == mod.FRESH_RELATIONSHIP,
+          mod.fresh_relationship())
 
     check("記録に例外が残っていない", not ctx.errors, ctx.errors)
 finally:

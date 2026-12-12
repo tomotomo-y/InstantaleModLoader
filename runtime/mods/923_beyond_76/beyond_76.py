@@ -31,11 +31,11 @@
 import sys
 import threading
 
-from instantale_modloader import value_limits
+from instantale_modloader import frames, value_limits
 
 LOG_BASENAME = "beyond_76.log"
 
-#: 延ばす上限。難易度の天井（`318_` の `DIFFICULTY_CEILING`、`922_` の上限）と同じ 100。
+#: 延ばす上限。難易度の天井（`318_` の `DIFFICULTY_CEILING`。街ごとの範囲の上限も同じ）と同じ 100。
 LIMIT = 100
 
 #: 決まった値を返す関数の傾きを計る幅（76 と 76 − SPAN の差を SPAN で割る）。
@@ -78,8 +78,8 @@ INVERSE = (
 )
 
 
-def is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+# int か float で bool ではない（ローダの frames.is_number。TECH.md §3.2.3）
+is_number = frames.is_number
 
 
 def like(sample, value):
@@ -200,7 +200,12 @@ def apply(ctx):
                     slopes[price_name] = slope
             if slope <= 0:
                 return result
-            level = like(result, min(LIMIT, top + int((price - top_price) // slope)))
+            # 順方向は like で丸めるので、切り捨てだけだと順方向で出した値段が1段下に戻る。
+            # 順方向の値段が price を超えない最大の段を取る（切り捨てとの差は高々1〜2段）。
+            steps = int((price - top_price) // slope)
+            while top + steps < LIMIT and like(top_price, top_price + slope * (steps + 1)) <= price:
+                steps += 1
+            level = like(result, min(LIMIT, top + steps))
             note(name, price, top_price, level)
             return level
         return wrapper

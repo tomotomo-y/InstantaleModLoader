@@ -21,7 +21,12 @@
   画面の控え 作成画面を開く・さいころ・外見の生成で世界名を控え、「続きから」で捨てる
   経路       偽の LlamaCppClient の chat に流すと user 本文に世界と作りが付き、system は変わらず、
              画面に載った後に [COST] が残る。
-             [WORLD] / [BUILD] / [SCREEN] / [SKIP] がログに残る。自己検証が通る
+             [WORLD] / [BUILD] / [SCREEN] / [SKIP] がログに残る
+  見本       以前は apply() の中の自己検証だった見本の書き換え（TECH.md §6.1）
+  日本語の字 英語の文を lang/en.json に移しても、日本語の作りの塊と世界の塊は前の版と同じ字
+  英語表示   英語のプロンプト（英語の llm_manager_character_create の定数の書き出し）を英語の印で見分け、
+             英語の見出し・決まり・作りを足す。足した塊に日本語の字が無い。英語表示では日本語の印で探さず、
+             日本語表示では英語の本文を触らない。表に無い言語は触らない（文を引けば英語）
 """
 
 import importlib.util
@@ -40,7 +45,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 import instantale_modloader as ml                      # noqa: E402
-from instantale_modloader import saves                 # noqa: E402
+from instantale_modloader import i18n, llm, saves      # noqa: E402
 
 
 def find_mod(suffix):
@@ -111,6 +116,48 @@ NPC = ["あなたはダークファンタジーRPGのキャラクター生成AI�
 TOWN = ["あなたはダークファンタジーRPGのワールドマップジェネレーターです。",
         "【世界のデータ】\n- 世界の概要: 見本\n【NPCの生成要素】\n- settlement_name: 風の村\n"]
 
+# 英語表示のプロンプト（英語の llm_manager_character_create の定数の文の書き出し。GAME.md §2.12.3）。
+EN_CHARACTER = ["You are the character generation AI for the mature, rugged, and merciless dark fantasy RPG 'Instantale'.\n",
+                "Based on the specifications below, please generate **one player character** **at random**.\n"
+                "**Be sure to output in English**.\n\n---\n【Instructions】\n"
+                "- Character creation is done by spending 'talent points'.\n"
+                "- Talent points available this time: **2497**\n"
+                "  - 10 points or less is a frail character, 30 points is a competent adventurer.\n"
+                "   - [medieval, masterpiece, high quality, full body, standing, black background] will be added automatically,\n"]
+EN_LOOK = ["You are the overseer of a dark fantasy RPG intended for adult players.\n"
+           "Based on the world setting and background, please set the appearance category of the story’s "
+           "protagonist and an English image generation prompt for their standing illustration.\n",
+           "【Settings】\n- Protagonist’s name: Sample\n- Gender: male\n- Background: A sample origin\n"
+           "- Appearance: A sample look"]
+EN_SKILL = ["You are the character-generation AI for a gritty, merciless dark fantasy RPG intended for adult players.\n"
+            "Based on the character data and skill request given to you by the user, and the specifications below, "
+            "please generate **one active skill to be added to the character**.\n"
+            "  - `element`: The element of the skill (e.g., fire, water, poison, darkness, etc.).",
+            "【Character Data】\n- name: Sample\n\n【Skill Request】\n- A technique that uses what they are good at"]
+EN_TRAIT = ["You are the character-generation AI for a gritty, merciless dark fantasy RPG intended for adult players.\n"
+            "Based on the character data, trait request given by the user, and the specifications below, please generate "
+            "**the amount of points that must be spent to obtain one trait to be added to the character**.",
+            "【Character Data】\n- name: Sample\n\n【Trait Request】\n- An instinct from their upbringing"]
+EN_NPC = ["You are a character generation AI for a dark fantasy RPG.\n"
+          "- image_generation_prompt: A list of words or very short phrases in English describing the appearance.",
+          "【NPC to generate】\n- Name: Innkeeper\n- Overview: Runs the inn\n- Strength rank: 8\n"]
+WORLD_EN = {"world_data": {"name": "Sample Isles", "overview": "Islands where talking animals live.",
+                           "story": {"world_situation": "The fog is thickening."}}}
+# 英語の見出しと決まり（MOD の lang/en.json の文。前の版は MOD の英語の表に持っていた）。
+EN_HEAD = "【This world's data】"
+EN_HEAD_BUILD = "【This character's build】"
+EN_RULE_FIT = ("Do not use anything that contradicts the world overview (technology or magic the overview denies, "
+               "or creatures, tools, and occupations that do not fit the world's atmosphere). "
+               "Anything the overview does not mention may be filled in naturally from its atmosphere.")
+EN_RULE_SKILL = ("- Build each skill's name, element, and effects from this world's technology, tools, and culture. "
+                 "Do not lean on the example elements (fire, water, poison, darkness); "
+                 "use words that make sense in this world. " + EN_RULE_FIT)
+EN_RULE_TRAIT = "- Build each trait from life, livelihood, and experience in this world. " + EN_RULE_FIT
+EN_RULE_PRIORITY = ("- Give this world's data priority over the genre named in the opening role description "
+                    "(such as dark fantasy).")
+EN_ATTRIBUTE_NAMES = {"str": "Strength", "dex": "Dexterity", "con": "Constitution",
+                      "int": "Intelligence", "wis": "Wisdom", "cha": "Charisma"}
+
 WORLD_A = {"world_data": {"name": "見本の島々", "overview": "言葉を話す動物たちが暮らす島々。",
                           "structure_description": "三層の島々。",
                           "story": {"world_situation": "霧が濃くなっている。"}}}
@@ -119,11 +166,22 @@ WORLD_B = {"world_data": {"name": "見本の都市", "overview": "剣も魔法�
 
 
 # ---------------------------------------------------------------- 偽のゲーム側
+#: 偽の送信の送り口（日本語用の名前。言語別は `llm.language_target` で引く）。
+JA_SEND = "scripts.llm.llm_manager:send_request"
+
+
 class FakeClient(object):
     def __init__(self):
         self.sent = []
 
-    def chat(self, model, messages, format=None):
+    def chat(self, model, messages, format=None, lang=None):
+        """送り口（ローダの窓口の包みの中身 `llm.send_through`）を通して送る。窓口の後の段の書き換えはここで当たる
+        （TECH.md §5.18）。`lang` は送り口のモジュールの言語（省けば今のプロンプトの言語）。"""
+        target = llm.language_target(JA_SEND, lang or llm.prompt_language()) or JA_SEND
+        return llm.send_through(target, False, lambda manager_name, message, structure=None: self._send(model, message),
+                                ("test", messages, None), {})
+
+    def _send(self, model, messages):
         prompt = self._apply_chat_template(model, messages)
         return self._post_with_model_loading_retry("/completion", {"prompt": prompt})
 
@@ -163,6 +221,8 @@ class FakeCtx(object):
         self.client = client
         self.out_dir = out_dir
         self.mod_dir = mod_dir
+        # 窓口に名乗る持ち主の名前（本物は apply() の間 MOD のフォルダ名）。
+        self.mod_name = os.path.basename(mod_dir) if mod_dir else None
         self.api = 1
         self.lines = []
         self.errors = []
@@ -326,6 +386,97 @@ def main():
           and mod.RULE_TRAIT in got[1] and mod.RULE_SKILL not in got[1] and "言葉を話す動物たち" in got[1], done)
     check("特質: 2度目は足さない", mod.rewrite(got, facts, plan)[0] is None)
 
+    # 以前は apply() の中の自己検証だった見本（固定の入力なのでここで確かめる。TECH.md §6.1）。
+    # 世界の名前を `world_data.name` に持つ世界・才能点の行を同じ本文に持つさいころ。
+    sample_world = {"world_data": {"name": "見本の世界", "overview": "見本の概要。",
+                                   "story": {"world_situation": "見本の情勢。"}}}
+    sample_character = ["あなたは大人向けの無骨で無慈悲なダークファンタジーRPGのキャラクター生成AIです。",
+                        "**1体のプレイヤーキャラクター**を**ランダムに**生成してください。"
+                        "- 今回利用可能な才能点：**2497**"]
+    sample_look = ["あなたはダークファンタジーRPGの管理者です。物語の主人公の外見のカテゴリと"
+                   "立ち絵の英語の画像生成プロンプトを設定してください。",
+                   "【設定】- 主人公の名前: 見本 - 外見: 見本の外見"]
+    sample_npc = ["あなたはダークファンタジーRPGのキャラクター生成AIだ。",
+                  "【生成するNPC】- 名前: 宿屋の主人"]
+    sample_facts = mod.world_facts(sample_world, situation=True)
+    sample_plan = mod.plan_build(2497, random.Random(1), 10, 150)
+    got, kind, done = mod.rewrite(sample_character, sample_facts, sample_plan)
+    check("見本: さいころに世界と作り", got is not None and kind == "character" and done == ["world", "build"]
+          and mod.HEAD in got[1] and mod.HEAD_BUILD in got[1] and got[0] == sample_character[0], got)
+    check("見本: 2度目は足さない", mod.rewrite(got, sample_facts, sample_plan)[0] is None)
+    got, kind, done = mod.rewrite(sample_look, sample_facts)
+    check("見本: 立ち絵に世界", got is not None and kind == "look" and mod.HEAD in got[1] and done == ["world"], got)
+    check("見本: NPC の頼み文は触らない", mod.rewrite(sample_npc, sample_facts)[0] is None)
+    check("見本: 作りは範囲の中で、年齢の目安は才能点の半分以下",
+          10 <= sample_plan["talent"] <= 150 and mod.AGE_MIN <= sample_plan["age"] <= mod.AGE_MAX
+          and mod.age_cost(sample_plan["age"]) <= sample_plan["talent"] * mod.AGE_SHARE, sample_plan)
+
+    # -- 日本語の文の字（英語の表を足しても1字も変わらない） -------------------------
+    print("\n[日本語の文の字]")
+    exact_plan = {"talent": 80, "age": 27, "high": [("dex", "器用"), ("int", "知力")], "low": [("cha", "魅力")]}
+    check("作りの塊は前の版と同じ字",
+          mod.build_block(exact_plan) ==
+          "【今回の作り】\nさいころで決めた目安。上の【指示】の配分の目安より優先する。\n"
+          "- 使う才能点: およそ 80 点（64〜80 点）。利用可能な才能点が多くても、この点数を目安にする\n"
+          "- 年齢: 27 歳前後（前後2歳まで）\n"
+          "- 能力値: dex（器用）・int（知力） を高くし、cha（魅力） を最も低くする\n"
+          "- 出自・スキル・特質の強さも、この点数と年齢に見合うものにする\n", mod.build_block(exact_plan))
+    check("世界の塊は前の版と同じ字",
+          mod.world_block("look", [("世界の名前", "X"), ("世界の概要", "Y")]) ==
+          "【この世界のデータ】\n- 世界の名前: X\n- 世界の概要: Y\n【世界に合わせること】\n"
+          + "\n".join(mod.RULES_LOOK) + "\n")
+    check("表に無い言語の文は英語（印が無いので実際には足さない）",
+          mod.build_block(exact_plan, "zh-Hant") == mod.build_block(exact_plan, "en")
+          and mod.classify(CHARACTER, "zh-Hant") is None)
+
+    # -- 英語表示 ----------------------------------------------------------------
+    print("\n[英語表示]")
+    check("日本語表示では英語の本文を触らない",
+          all(mod.classify(t) is None for t in (EN_CHARACTER, EN_LOOK, EN_SKILL, EN_TRAIT)))
+    with i18n.override("en"):
+        check("英語: ランダム作成", mod.classify(EN_CHARACTER) == ("character", 1), mod.classify(EN_CHARACTER))
+        check("英語: 立ち絵の要素（user 本文に足す）", mod.classify(EN_LOOK) == ("look", 1), mod.classify(EN_LOOK))
+        check("英語: スキルの生成", mod.classify(EN_SKILL) == ("skill", 1), mod.classify(EN_SKILL))
+        check("英語: 特質の生成", mod.classify(EN_TRAIT) == ("trait", 1), mod.classify(EN_TRAIT))
+        check("英語: NPC の単体生成は触らない", mod.classify(EN_NPC) is None)
+        check("英語表示では日本語の印で探さない", mod.classify(CHARACTER) is None and mod.classify(LOOK) is None)
+        check("英語: 才能点の行を読む", mod.available_talent(EN_CHARACTER[1]) == 2497)
+        check("英語: 日本語の才能点の行は読まない", mod.available_talent(CHARACTER[1]) is None)
+        en_facts = mod.world_facts(WORLD_EN, situation=True)
+        check("英語: 世界の文の見出し", [h for h, _t in en_facts] == ["World name", "World overview", "World situation"],
+              en_facts)
+        check("英語: 名前だけでは足さない", mod.world_facts({"world_data": {"name": "Only"}}, situation=True) == [])
+        got, kind, done = mod.rewrite(EN_CHARACTER, en_facts, plan)
+        added = got[1][len(EN_CHARACTER[1].rstrip("\n")):] if got else ""
+        check("英語: ランダム作成に世界と作り", kind == "character" and done == ["world", "build"]
+              and EN_HEAD in added and EN_HEAD_BUILD in added
+              and "Islands where talking animals live." in added, added[-600:])
+        check("英語: 足した塊に日本語の字が無い",
+              not any("぀" <= ch <= "ヿ" or "一" <= ch <= "鿿" for ch in added), added)
+        check("英語: 決まりは英語の文（傭兵の決め打ち・スキルの属性・世界を優先）",
+              "Do not default to mercenaries or soldiers." in added and EN_RULE_SKILL in added
+              and EN_RULE_TRAIT in added and EN_RULE_PRIORITY in added, added)
+        check("英語: 作りの能力値は英語の呼び名",
+              "{} ({})".format(plan["high"][0][0], EN_ATTRIBUTE_NAMES[plan["high"][0][0]]) in added, added)
+        check("英語: system は変わらない・2度目は足さない",
+              got[0] == EN_CHARACTER[0] and mod.rewrite(got, en_facts, plan)[0] is None)
+        got, kind, done = mod.rewrite(EN_LOOK, en_facts, plan)
+        check("英語: 立ち絵は世界だけ", kind == "look" and done == ["world"]
+              and EN_HEAD_BUILD not in got[1] and got[1].startswith(EN_LOOK[1]), done)
+        got, kind, done = mod.rewrite(EN_SKILL, en_facts, plan)
+        check("英語: スキルは世界とスキルの決まりだけ", kind == "skill" and done == ["world"]
+              and EN_RULE_SKILL in got[1] and EN_RULE_TRAIT not in got[1], done)
+        check("英語: 作りの塊の文", mod.build_block(exact_plan) ==
+              "【This character's build】\n"
+              "Guidelines decided at random. They take priority over the allocation guideline in 【Instructions】 above.\n"
+              "- Talent points to use: about 80 (64–80). Aim for this amount even if more talent points are available\n"
+              "- Age: around 27 (within 2 years either way)\n"
+              "- Attributes: make dex (Dexterity), int (Intelligence) high and cha (Charisma) the lowest\n"
+              "- Make the strength of the origin, skills, and traits match these points and this age\n",
+              mod.build_block(exact_plan))
+    check("lang を渡せば表示の言語によらず英語の行", mod.classify(EN_CHARACTER, "en") == ("character", 1)
+          and mod.available_talent(EN_CHARACTER[1], "en") == 2497)
+
     # -- 世界の決め方 ----------------------------------------------------------
     print("\n[世界の決め方]")
     base = tempfile.mkdtemp(prefix="random_character_")
@@ -379,8 +530,7 @@ def main():
         ctx = FakeCtx(client, out_dir, MOD_DIR)
         mod.RNG = random.Random(5)
         mod.apply(ctx)
-        check("自己検証が通る", any("self-check passed" in l for l in ctx.lines)
-              and not any("VERIFY FAILED" in l for l in ctx.lines), ctx.lines)
+        check("apply() は ERROR を書かない", not any(l.startswith("ERROR") for l in ctx.lines), ctx.lines)
         check("仕掛かった記録", any("random character: armed on" in l for l in ctx.lines), ctx.lines)
         story = mod.STORY_APP
         check("作成画面の4つと続きからを包み、絵の関数は包まない",
@@ -444,6 +594,24 @@ def main():
               all(w in log for w in ("[SCREEN] open", "[SCREEN] load", "[SCREEN] dice", "[SCREEN] look")), log[-600:])
         check("[SKIP] が残る（読めない世界）", log.count("[SKIP]") == 1 and "無い世界" in log, log[-400:])
         check("例外を握り潰していない", not ctx.errors, ctx.errors)
+
+        # 英語表示: 英語のプロンプトに英語の世界と作りが付く（作成画面の世界はファイルから読む）。
+        ctx.hooks[story + ".generate_random_character"](lambda self, *a, **k: None, screen)
+        with i18n.override("en"):
+            client.chat("m", [{"role": "system", "content": EN_CHARACTER[0]},
+                              {"role": "user", "content": EN_CHARACTER[1]}])
+            sent = client.sent[-1][1]["content"]
+            check("chat（英語）: 英語の見出しで世界と作り", EN_HEAD in sent and EN_HEAD_BUILD in sent
+                  and "剣も魔法も無い企業都市" in sent and mod.HEAD not in sent, sent[-400:])
+            client.chat("m", [{"role": "system", "content": CHARACTER[0]}, {"role": "user", "content": CHARACTER[1]}])
+            check("chat（英語）: 日本語の本文はそのまま", client.sent[-1][1]["content"] == CHARACTER[1])
+        # 言語は送り口のモジュールで決まる（窓口の `p.lang`。TECH.md §5.18）
+        client.chat("m", [{"role": "system", "content": EN_CHARACTER[0]},
+                          {"role": "user", "content": EN_CHARACTER[1]}], lang="en")
+        sent = client.sent[-1][1]["content"]
+        check("chat: 英語のモジュールの送り口なら、日本語表示でも英語の頼みに英語の世界と作り",
+              EN_HEAD in sent and EN_HEAD_BUILD in sent and mod.HEAD not in sent, sent[-400:])
+        check("例外を握り潰していない（英語）", not ctx.errors, ctx.errors)
     finally:
         mod.ui.find_app = old_find
         mod.forget_world()

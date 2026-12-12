@@ -141,6 +141,10 @@ try:
     check("検査: 置換前が空", "置換前が空" in why(tool.Rule(True, False, 100, "", "後")))
     check("検査: 確率の範囲", "0〜100" in why(tool.Rule(True, False, 120, "前", "後")))
     check("検査: => の混入", "=>" in why(tool.Rule(True, False, 100, "前=>x", "後")))
+    check("検査: 読み直して同じに戻る置換後の => は通す（ゲームで効いている行を保存で断らない）",
+          why(tool.Rule(True, False, 100, "古い", "新しい=>説明")) == "")
+    check("検査: 末尾が確率に読まれる置換後の => は断る",
+          "確率" in why(tool.Rule(True, False, 100, "古い", "新しい=>50")))
     check("検査: 不正な正規表現", "正規表現" in why(tool.Rule(True, True, 100, "(未閉じ", "後")))
     check("検査: 置換前が regex: 始まり",
           "regex:" in why(tool.Rule(True, False, 100, "regex:前", "後")))
@@ -216,6 +220,46 @@ try:
     check("保存: 中身は往復したまま（行数が変わらない）",
           len(model.doc.render().split("\n")) == len(SAMPLE.split("\n")))
     check("保存: .tmp を残さない", not os.path.isfile(state_file + ".tmp"))
+
+    # 英語表示では英語のルール（本体が英語のプロンプトに当てるファイル）を読み書きする。
+    with tool.i18n.override("en"):
+        model.repath()
+        en_state = os.path.join(fake_state, tool.STATE_DIRNAME, "llm_replacements.en.txt")
+        check("英語: 保存先は state\\ の英語のルール", model.target_path == en_state, model.target_path)
+        check("英語: 候補は英語のルール → 旧い置き場の英語 → 同梱の英語の既定",
+              model.candidates == [en_state, os.path.join(fake_mod, "llm_replacements.en.txt"),
+                                   os.path.join(fake_mod, "llm_replacements.default.en.txt")],
+              model.candidates)
+        check("英語: 日本語のルールは読まない（英語のファイルが無ければ missing）",
+              model.kind() == "missing" and model.source_path != state_file, (model.kind(), model.source_path))
+    model.repath()
+    check("日本語に戻すと日本語のルールを読む", model.kind() == "state" and model.source_path == state_file,
+          model.source_path)
+
+    # 起動: 画面の言語は Model() が最初のルールを読む前に決まっている（--dump も同じ）。
+    seen = []
+    saved_env = os.environ.get("IML_LANG")
+    saved_parts = (tool.Model, tool.modtool.use_game_language, tool.dump)
+
+    class _Recorder(object):
+        def __init__(self):
+            seen.append(tool.i18n.locale())
+
+    def _use_en(mod_dir="", root=""):
+        os.environ["IML_LANG"] = "en"
+        return "en"
+
+    try:
+        os.environ.pop("IML_LANG", None)
+        tool.Model, tool.modtool.use_game_language, tool.dump = _Recorder, _use_en, lambda model: None
+        tool.main(["--dump"])
+    finally:
+        tool.Model, tool.modtool.use_game_language, tool.dump = saved_parts
+        if saved_env is None:
+            os.environ.pop("IML_LANG", None)
+        else:
+            os.environ["IML_LANG"] = saved_env
+    check("起動: 言語を決めてからルールを読む", seen == ["en"], seen)
 
     # ------------------------------------------------------------ 置き場の指定
     elsewhere = os.path.join(tmp, "別の場所", "別名.txt")

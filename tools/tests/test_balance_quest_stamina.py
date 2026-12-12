@@ -105,9 +105,14 @@ class FakeUI(object):
 
 class FakeCtx(object):
     _mod = "142_balance_quest_stamina"
+    _seq = 0
 
     def __init__(self, out_dir):
         self.out_dir = out_dir
+        # 世代は apply() ごとに違う（本物の `ctx.generation`）。ローダの窓口の包みは世代ごとに1枚なので
+        # （`saving.install`）、ここが同じ値だと作り直した ctx に包みが渡らない。
+        FakeCtx._seq += 1
+        self.generation = FakeCtx._seq
         self.hooks = {}
         self.errors = []
 
@@ -151,7 +156,6 @@ def setup(party=True, **settings):
     module, _meta = load_mod(**settings)
     module.ui = FakeUI(app, ml.ui)
     ctx = FakeCtx(OUT_DIR)
-    setattr(sys, module.INSTALLED_MARK, False)    # 1プロセス1回の印を外す（毎回の記録を見るため）
     module.apply(ctx)
     return app, module, ctx
 
@@ -209,6 +213,17 @@ check("同行者は本人のレベル（60）で決める: 難易度72 は +12 �
       app.member.physical_integrity == 57, app.member.physical_integrity)
 check("記録で落ちていない", not ctx.errors, ctx.errors)
 
+print("掲示板へ渡す減る量")
+app, module, ctx = setup(party=False)
+app.world.quests = {"1": {"difficulty": 72}}
+app.world.story_quests = {"1": {"difficulty": 92}}
+from instantale_modloader import board  # noqa: E402
+check("減る量を渡す（49 の 33%）", board.notes(app, "1")["stamina"] == 16, board.notes(app, "1"))
+check("id の同じ物語の依頼は、その難易度で答える（49 の 50%）", board.notes(app, "1", story=True)["stamina"] == 25,
+      board.notes(app, "1", story=True))
+app.player.physical_integrity = 10
+check("残りより多くは出さない", board.notes(app, "1")["stamina"] == 10, board.notes(app, "1"))
+
 print("易しい依頼と難しい依頼")
 app, module, ctx = setup(party=False)
 start(app, ctx, "1")
@@ -242,6 +257,21 @@ clear(app, ctx)
 # 最大 HP の不足 200 / 1000 -> 満額の 40% -> +8% -> 41% of 49 = 20.09 -> 20
 check("数えていなくても最大 HP の不足を使う（49 -> 29）", app.player.physical_integrity == 29,
       app.player.physical_integrity)
+
+app, module, ctx = setup(party=False)
+app.player.current_hp = 500          # 依頼の前から体力が半分（前の戦闘の傷）
+start(app, ctx, 72)
+clear(app, ctx)                      # 依頼の間は1度も被弾していない
+check("受けた時点から数えた依頼では、依頼の前から減っていた体力を被弾に数えない（49 -> 33）",
+      app.player.physical_integrity == 33, app.player.physical_integrity)
+
+app, module, ctx = setup(party=False)
+saved_values = []
+app.save_game = lambda: saved_values.append(app.player.physical_integrity)
+start(app, ctx, 72)
+clear(app, ctx)
+check("決め直したスタミナをゲーム自身の保存でセーブへ載せる",
+      saved_values and saved_values[-1] == app.player.physical_integrity, saved_values)
 
 print("同行者を切る")
 app, module, ctx = setup(PARTY_TOO=False)

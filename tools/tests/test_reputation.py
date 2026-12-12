@@ -53,6 +53,7 @@ from instantale_modloader import state as state_module              # noqa: E402
 from instantale_modloader import ui as ui_module                    # noqa: E402
 from instantale_modloader import gates, modnpc                      # noqa: E402
 from instantale_modloader import hudicons as hudicons_module        # noqa: E402
+from instantale_modloader import i18n                                # noqa: E402
 
 CONV = "scripts.llm.llm_manager:"
 CONVERSATION_TARGETS = (
@@ -228,6 +229,8 @@ class FakeLLM(object):
 
 class FakeCtx(object):
     _mod = MOD_FOLDER
+    # 窓口に名乗る持ち主の名前（本物は apply() の間フォルダ名を返す）。
+    mod_name = MOD_FOLDER
 
     def __init__(self):
         self.out_dir = OUT_DIR
@@ -256,6 +259,10 @@ class FakeCtx(object):
 
     def logger(self, name, **kw):
         return ml.ModContext.logger(self, name, **kw)
+
+    # 1回だけ書く関数も本物を借りる（`logger` と同じ理由）。
+    def once(self, write, *args, **kw):
+        return ml.ModContext.once(self, write, *args, **kw)
 
     def log(self, msg, level="INFO"):
         self.logs.append((level, msg))
@@ -567,11 +574,10 @@ def run():
     check("説明が無ければ空文字",
           module.parse_epithet('{"epithet": "影"}')
           == {"epithet": "影", "description": ""})
-    check("説明は上限で切り詰める（名と違って捨てない）",
-          len(module.parse_epithet(json.dumps(
+    check("説明は字数で切らない（画面に出すだけで、欄が伸びる）",
+          module.parse_epithet(json.dumps(
               {"epithet": "影", "description": "あ" * 300},
-              ensure_ascii=False))["description"])
-          <= module.EPITHET_DESC_CHARS + 1)
+              ensure_ascii=False))["description"] == "あ" * 300)
     check("鉤括弧付きの二つ名から括弧を外す",
           module.parse_epithet('{"epithet": "「影」"}')["epithet"] == "影")
     check("「なし」は名なし（消費）として読む",
@@ -667,7 +673,8 @@ def run():
     check("二つ名の頼み文には各地の評判文が載る",
           "灰の街" in epi_prompt and "盗賊団を退けた者として" in epi_prompt,
           epi_prompt)
-    check("頼み文に説明の指示が載る", "description" in epi_prompt, epi_prompt)
+    check("頼み文に説明の指示が載る（名の元になった出来事を書かせる）",
+          "description には、その名の元になった出来事を" in epi_prompt, epi_prompt)
     check("説明が控えに載る",
           read_cache(module)["epithet"]["description"].startswith("盗賊団から"),
           read_cache(module)["epithet"])
@@ -709,6 +716,17 @@ def run():
     trigger(module, ctx, app_k)
     check("消費した後は同じ問いを繰り返さない",
           len(module.llm.asked) == asks, managers(module))
+
+    # 据え置きの回は、名が付いたときの説明を残す（画面に出ている文を「既存の名を継承する」で上書きしない）。
+    keep = json.dumps({"epithet": "灰の街の盾", "description": "既存の名を継承する。"}, ensure_ascii=False)
+    for law in (-5, 10):                                  # 手配の反転で2回編み直させ、印を元へ戻す
+        app_k.player.area_history["7"]["lawfulness"] = law
+        module.llm.replies = [keep]
+        trigger(module, ctx, app_k)
+    record = read_cache(module)["epithet"]
+    check("据え置きの回は説明を書き換えない",
+          record["epithet"] == "灰の街の盾" and record["description"].startswith("盗賊団から")
+          and record["mark"]["wanted"] == [], record)
 
     app_k.player.area_history["3"]["achievements"] += [
         "手柄{}".format(i) for i in range(4)]          # 合計 4 → 8（倍）
@@ -794,8 +812,13 @@ def run():
           module.area_fame({"achievements": 2, "difficulties": []}) == 0)
     check("物語の依頼は2倍",
           module.area_fame({"story_difficulties": [25]}) == 50)
-    check("闘技場は破った相手の格ごとに数える",
-          module.area_fame({"arena_ranks": [30, 44]}) == 113)
+    check("闘技場は破った相手の格ごとに、同じ格の依頼の ¼ で数える",
+          module.area_fame({"arena_ranks": [30, 44]}) == 28)
+    check("闘技場の相手の格は 70 で頭打ち（その上の1勝は 49）",
+          module.area_fame({"arena_ranks": [70]}) == 49
+          and module.area_fame({"arena_ranks": [150]}) == 49)
+    check("終盤の闘技場の10勝は依頼3件分ほどに収まる",
+          module.area_fame({"arena_ranks": [30, 43, 57, 70, 83, 97, 110, 123, 137, 150]}) == 403)
     check("開始の村の依頼は20件重ねても名声は小さい",
           module.area_fame({"done_difficulties": [3] * 20, "done": 20}) == 7)
     check("名声に手配度は混ぜない",
@@ -895,6 +918,12 @@ def run():
           stats_g["3"]["arena_ranks"] == [30, 44], stats_g["3"])
     check("物語の依頼と闘技場の勝ちも行いの件数に入る",
           stats_g["3"]["deeds"] == 2 + 1 + 2, stats_g["3"])
+    fresh_win = make_app()
+    fresh_win.world.areas["3"].nodes = {"1": Node({"5": Facility("colosseum", "灰の闘技場", {
+        "current_phase": 4, "enemy_data": {"0": {"data": {"rank": 30}}, 2: {"data": {"rank": 44}}}})})}
+    check("読み込みの後に勝った試合（段の鍵が数）の相手の格も数える",
+          material.survey(fresh_win)["3"]["arena_ranks"] == [30, 44],
+          material.survey(fresh_win)["3"])
     item_g = material.gather(saga, "3")
     check("評判の素材に物語の依頼と闘技場の戦績が載る",
           item_g["story"] == ["霧の境界の捕食者"]
@@ -1052,12 +1081,32 @@ def run():
     # -- 評判の画面 --
     check("評判の画面の行を MOD 用のボタンの一覧に足す", module.ICON_KEY in hudicons_module.keys(),
           hudicons_module.keys())
+    # 土地の呼び名の再生成。ワーカーが積んだ側より先に終えても「再生成中」の印が残らない
+    captured = {}
+    window_mod = sys.modules["reputation_mod.window"]
+    saved_open = window_mod.open_window
+    window_mod.open_window = lambda app, model, **kw: captured.update(kw) or object()
+    worker = store_of(module)["worker"]
+    saved_enqueue = worker.enqueue
+    # 積んだ直後に片付くまで待つ（ワーカーが先に終える回を毎回起こす）
+    worker.enqueue = lambda job: saved_enqueue(job) and (worker.drain(10) or True)
+    try:
+        hudicons_module._store()["icons"][module.ICON_KEY]["on_press"](app_f)
+        store_of(module)["view"] = None       # 開き直し（Kivy の Clock）を起こさない
+        module.llm.replies = []
+        queued = captured["on_land_reroll"]("3")
+    finally:
+        window_mod.open_window = saved_open
+        del worker.enqueue
+    check("土地の呼び名の再生成が先に終わっても、再生成中の印は残らない",
+          queued is True and "3" not in store_of(module)["state"].get("rerolling_lands", set()),
+          (queued, store_of(module)["state"].get("rerolling_lands")))
     check("行の絵の3枚が揃っている",
           all(os.path.isfile(os.path.join(MOD_DIR, name)) for name in module.ICON_FILES))
     bucket = {"areas": {"3": {"name": "灰の街", "reputation": "盗賊団を退けた者として知られている。",
                               "nickname": "峠の守り手"},
                         "7": {"name": "遠い港", "reputation": "噂がある。", "nickname": "港の影"}},
-              "epithet": {"epithet": "灰の街の盾"},
+              "epithet": {"epithet": "灰の街の盾", "description": "盗賊団を退け、街の門を守り抜いた。"},
               "fame": {"total": 150, "notoriety": 30, "threshold": 100, "lands": 2, "min_lands": 2,
                        "eligible": True, "land_threshold": 100,
                        "areas": {"3": {"fame": 140, "notoriety": 0, "standing": True},
@@ -1084,11 +1133,34 @@ def run():
           model["rows"][1]["lawfulness"] == -5 and model["epithet"] == "灰の街の盾"
           and model["fame"] == 150 and model["notoriety"] == 30 and model["here"] == "灰の街",
           model)
+    check("二つ名の元になった出来事を画面に渡す",
+          model["epithet_description"] == "盗賊団を退け、街の門を守り抜いた。"
+          and "epithet_description" in module.view_model({}, {}, {}), model.get("epithet_description"))
     bucket["fame"]["eligible"] = False
     check("線に届く前は控えに名があっても画面に出さない",
-          module.view_model(bucket, {}, {})["epithet"] == "")
+          module.view_model(bucket, {}, {})["epithet"] == ""
+          and module.view_model(bucket, {}, {})["epithet_description"] == "")
     check("控えが空でも画面は組める",
           module.view_model({}, {}, {})["rows"] == [])
+    # 画面の文の訳（表は lang/en.json）。二つ名や土地の名前は値として埋めるだけ
+    window_mod = sys.modules["reputation_mod.window"]
+    with i18n.override("en"):
+        english = (window_mod.t(window_mod.TITLE),
+                   window_mod.t(window_mod.NO_STANDING, count=2),
+                   window_mod.t(window_mod.QUOTED, name="Ash Shield"),
+                   window_mod.t(window_mod.NOTORIETY_PART),
+                   window_mod.t(window_mod.HERE_SUBTITLE, here="Ashen Town"))
+    check("英語では画面の見出し・埋め込みの文・部品を表から引く",
+          english == ("Reputation", "No reputation yet (forms at 2 deeds)", '"Ash Shield"',
+                      "  Notoriety ", "Current location  Ashen Town"), english)
+    check("日本語では画面の文は原文のまま（埋め込みと全角の空きも前と同じ）",
+          window_mod.t(window_mod.HERE_SUBTITLE, here="灰の街") == "現在地　灰の街"
+          and window_mod.t(window_mod.LANDS_COUNT, lands=1, min_lands=2) == "1／2"
+          and window_mod.t(window_mod.NO_EPITHET_SUB, threshold=500, lands=2)
+          == "名声と悪名の合計が500、評判の立つ土地が2つで付く")
+    check("一覧の行の名前は日本語では原文のまま",
+          hudicons_module._store()["icons"][module.ICON_KEY].get("label") == "評判",
+          hudicons_module._store()["icons"][module.ICON_KEY].get("label"))
 
     print("長さ")
     module, ctx = fresh_mod(app, INJECT_DETAIL="brief")
@@ -1104,6 +1176,19 @@ def run():
     check("句点が無い返答は字数で頭打ちにする",
           len(module.clean_reputation("あ" * 500)) <= module.char_limit() + 1,
           len(module.clean_reputation("あ" * 500)))
+    module, ctx = fresh_mod(app, INJECT_DETAIL="brief")
+    long_sentence = "あ" * (module.char_limit() + 80) + "。"
+    check("控えに書く形は字数で切らない（文の数だけ）",
+          module.parse_result(json.dumps({"reputation": long_sentence + "二つ目。"}, ensure_ascii=False))
+          == {"reputation": long_sentence}
+          and module.parse_result(long_sentence) == {"reputation": long_sentence})
+    full_model = module.view_model({"areas": {"3": {"area": "3", "reputation": long_sentence}}}, {"3": "灰の街"}, {})
+    check("画面には上限を超えた評判の文も全文を出す",
+          full_model["rows"][0]["reputation"] == long_sentence, full_model["rows"][0]["reputation"])
+    check("会話に入れる文だけ上限で切る",
+          module.reputation_block({"reputation": long_sentence}, "リン", "灰の街").splitlines()[1]
+          == module.clean_reputation(long_sentence)
+          and len(module.clean_reputation(long_sentence)) <= module.char_limit() + 1)
     module, ctx = fresh_mod(app, INJECT_DETAIL="brief")
     check("知らない長さの指定は brief に倒す",
           module.sentence_limit() == 1)
@@ -1208,6 +1293,18 @@ def run():
                         player_profile="旅人の素性")
     check("player_profile がキーワードで来ても足す",
           "灰の街の盾" in seen["kwargs"]["player_profile"])
+    calls = []
+
+    def narrator_fails(*args, **kwargs):
+        calls.append(args)
+        raise TimeoutError("llm timed out")
+
+    try:
+        ctx.hooks[NARRATOR](narrator_fails, "log", "action", "旅人の素性", "area", "loc")
+        raised = False
+    except TimeoutError:
+        raised = True
+    check("情景描写そのものが失敗したら、呼び直さずに例外を返す", raised and len(calls) == 1, calls)
 
     print("控え")
     clear_cache(module)
@@ -1368,6 +1465,70 @@ def run():
     ctx.hooks[AREA_MOVE](lambda *a, **k: calls.append(a), app_s, "移動する")
     ctx.hooks[MOVE_PHASE](lambda *a, **k: calls.append(a), app_s)
     check("到着の2経路とも本体を必ず呼ぶ", len(calls) == 2, calls)
+
+    print("英語")
+    from instantale_modloader import i18n as _i18n, llm as _llm
+    module = load_mod()
+    ja_record = {"reputation": "灰の街を守った盾として知られている。二つ目。"}
+    ja_block = module.reputation_block(ja_record, "リン", "灰の街", epithet="灰の盾", nickname="灰守")
+    check("日本語の注入文は前と同じ形",
+          ja_block == "\n".join([module.HEADING.format(area="灰の街", player="リン"),
+                                 "灰の街を守った盾として知られている。",
+                                 module.LAND_NAME_LINE.format(nickname="灰守"),
+                                 module.EPITHET_LINE.format(epithet="灰の盾"),
+                                 module.GUIDE.format(player="リン")]), ja_block)
+    # 訳の表の無い言語の文は英語に落ちる（TECH.md §5.17。前の版は日本語の形だった）。
+    # 字数の倍率と名の長さの言い方も英語の値に揃えて落ちる（前の版は日本語の字数と「全角」の言い方だった）。
+    ru_block = module.reputation_block(ja_record, "リン", "灰の街", "灰の盾", "灰守", lang="ru")
+    check("表に無い言語は英語の文と英語の字数",
+          ru_block.startswith("【リン's reputation in 灰の街】\n")
+          and "In this land, リン is called \"灰守\"." in ru_block
+          and module.char_limit("ru") == module.char_limit("en") == 300, ru_block)
+    check("表に無い言語の名の長さは英語の倍率と英語の言い方の組",
+          module.epithet_chars("zh-Hant") == module.epithet_chars("en") == 28
+          and module.form_of(module.NAME_LENGTH_FORMS, "zh-Hant") == module.NAME_LENGTH_FORMS["en"]
+          and module.form_of(module.NAME_QUOTES, "zh-Hant") == module.NAME_QUOTES["en"],
+          (module.epithet_chars("zh-Hant"), module.form_of(module.NAME_LENGTH_FORMS, "zh-Hant")))
+    check("日本語の名の長さは前と同じ（全角8字・倍率1）",
+          module.epithet_chars("ja") == 8 and module.char_limit("ja") == 120
+          and module.form_of(module.NAME_LENGTH_FORMS, "ja") == module.NAME_LENGTH_FORMS["ja"],
+          (module.epithet_chars("ja"), module.char_limit("ja")))
+    ja_prompt = module.build_messages({"area_name": "灰の街", "achievements": ["盾"]}, "リン",
+                                      nickname=True)[0]["content"]
+    check("日本語の編纂のプロンプトは前と同じ言い方",
+          "- 日本語で1文以内、120字以内" in ja_prompt and "- 全角8字以内" in ja_prompt
+          and _llm.LANGUAGE_RULE.split("{")[0] not in ja_prompt, ja_prompt)
+    with _i18n.override("en"):
+        check("英語の上限は文 2.5 倍・名 3.5 倍",
+              module.char_limit() == 300 and module.epithet_chars() == 28,
+              (module.char_limit(), module.epithet_chars()))
+        en_block = module.reputation_block(
+            {"reputation": "Known as the shield who saved the ashen town. A second sentence."},
+            "Rin", "Ash Town", epithet="The Ashen Shield", nickname="Ash Guard")
+        check("英語の注入文は英語の見出しと文で、1文に切る",
+              en_block == "\n".join([
+                  "【Rin's reputation in Ash Town】",
+                  "Known as the shield who saved the ashen town.",
+                  "In this land, Rin is called \"Ash Guard\".",
+                  "Across every land, Rin is known by the epithet \"The Ashen Shield\".",
+                  "This is a rumor that has spread through this land, and you have heard it too. "
+                  "Whether you like or dislike Rin is up to your own personality."]), en_block)
+        check("英語の名は曲がった引用符を外し、空の語と上限超えを捨てる",
+              module.clean_epithet("“The Ashen Shield”") == "The Ashen Shield"
+              and module.clean_epithet("None.") == "" and module.clean_epithet("N/A") == ""
+              and module.clean_epithet("x" * 29) == "" and module.clean_epithet("x" * 28) == "x" * 28)
+        en_prompt = module.build_messages({"area_name": "Ash Town", "achievements": ["shield"]}, "Rin",
+                                          nickname=True)[0]["content"]
+        check("英語の世界の編纂は英語で書かせ、字数も英語の長さ",
+              "- 英語で1文以内、300字以内" in en_prompt and "- 半角28字以内" in en_prompt
+              and en_prompt.endswith(_llm.LANGUAGE_RULE.format(language="英語")), en_prompt)
+        epithet_prompt = module.build_epithet_messages("Rin", [("Ash Town", "A rumor.")], "",
+                                                       length=10)[0]["content"]
+        check("英語の二つ名の狙いと上限は半角の字数",
+              "- 長さは半角10字くらい。28字は超えない" in epithet_prompt
+              and epithet_prompt.endswith(_llm.LANGUAGE_RULE.format(language="英語")), epithet_prompt)
+        check("英語の狙いの長さは 10〜28 字",
+              all(10 <= module.pick_epithet_length() <= 28 for _ in range(50)))
 
     print("名乗り")
     with io.open(os.path.join(MOD_DIR, "mod.json"), encoding="utf-8") as fh:

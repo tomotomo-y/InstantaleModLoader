@@ -56,7 +56,7 @@ b10642 は MTP（複数トークン予測）を受け付ける。
 - 本体に無い: 別の下書き役を `--model-draft` で渡す（下の通り）
 
 Gemma 4 26B A4B 系に Gemma の下書き役（`mtp-gemma-4-26B-A4B-it.gguf`、252 MB）を付けると、
-戦闘の頼みで生成が約 1.5 倍、全体が約 2 割速い（ゲームと同じ温度 1.0。温度 0 では 1.7 倍・3 割）。Fenrir-X のような調整済みのモデルにも当たる（VERIFICATION.md §3.100）。
+戦闘の頼みで生成が約 1.5 倍、全体が約 2 割速い（ゲームと同じ温度 1.0。温度 0 では 1.7 倍・3 割）。Gemma 4 26B A4B を調整したモデルにも当たる（VERIFICATION.md §3.100）。
 ゲームは `--model-draft` を渡さないので、ここで足す。
 
 - 下書き役は、起動するモデルと同じフォルダの `mtp\` から探す（モデルの置き場に直に置くとゲームの一覧に並ぶ）
@@ -67,7 +67,7 @@ Gemma 4 26B A4B 系に Gemma の下書き役（`mtp-gemma-4-26B-A4B-it.gguf`、2
 - 設定欄に投機の旗（`--spec-type` など）があれば触らない
 
 MTP を付けるときは `ngram-mod`（頼みの文や書いた分の繰り返しを写して下書きする）も重ねる（`MTP_NGRAM`）。
-Fenrir-X・温度 1.0 で、MTP だけと比べて戦闘の頼みの生成が +5%、それ以外の頼みは +1%。VRAM は増えない。
+Gemma 4 26B A4B を調整したモデル・温度 1.0 で、MTP だけと比べて戦闘の頼みの生成が +5%、それ以外の頼みは +1%。VRAM は増えない。
 Qwen3.8-27B では −2% / +1% で、効かないが害も無い（VERIFICATION.md §3.100）。
 下書き役が無いモデルに `ngram-mod` だけを付けることはしない（測っていない）。
 起きなかったときは MTP ごと外して起こし直す。
@@ -137,7 +137,7 @@ config.json の欄  --parallel 2 --ctx-size 32768 --cache-reuse 256
 `tools\llm_ctx_probe.bat` が実測して出す。
 溢れてもエラーにはならず「異様に遅い」になるだけなので、勘で上げないこと。
 
-## 窓を共有する起動ではスキーマ説明を縮める（版6）
+## 窓を共有する起動ではスキーマ説明を縮める
 
 統合 KV（`--parallel` 無し）は4スロットが窓を1つの領域で分け合うので、
 2本が同時に走ると1件あたりは約半分になり、足りなければ `context-exceeded` で止まる。
@@ -153,7 +153,6 @@ config.json の欄  --parallel 2 --ctx-size 32768 --cache-reuse 256
 起動を見ていないうちに頼みが来たら（注入がサーバより後）、走っているサーバの引数を読んで決め、
 読めなければ縮める。
 縮め方の部品は `schema_compact.py`。
-`105_` は取込済として伏せた。
 
 ## 割り切り
 
@@ -174,6 +173,7 @@ config.json の欄  --parallel 2 --ctx-size 32768 --cache-reuse 256
 """
 
 import glob
+import hashlib
 import importlib
 import os
 import re
@@ -181,6 +181,8 @@ import struct
 import subprocess
 import sys
 import types
+
+from instantale_modloader import frames
 
 from . import schema_compact
 
@@ -303,24 +305,17 @@ _COMPACT_STATE.__dict__.setdefault("why", "")
 
 
 def is_llama_server(argv):
-    """この argv が llama-server の起動か。実行ファイル名で判定する。
+    """この argv が llama-server の起動か。argv のどれかに実行ファイル名の目印が含まれるかで判定する。
 
     背景除去のサイドカーも同じ関数を通るので、
     ここを緩めると無関係なプロセスに `--ctx-size` を足すことになる。
     """
     if not isinstance(argv, (list, tuple)):
         return False
-    for item in argv:
-        try:
-            text = str(item).lower()
-        except Exception:
-            continue
-        # 実行ファイルは argv[0] に来るはずだが、
-        # 位置は決め打ちしない（ゲームが
-        # python 経由で起こす形に変わっても拾えるように）。
-        if EXE_MARK in os.path.basename(text) or EXE_MARK in text:
-            return True
-    return False
+    # 実行ファイルは argv[0] に来るはずだが、
+    # 位置は決め打ちしない（ゲームが
+    # python 経由で起こす形に変わっても拾えるように）。
+    return any(EXE_MARK in str(item).lower() for item in argv)
 
 
 def server_exe(argv):
@@ -388,6 +383,11 @@ def set_flag(argv, flag, value):
         out, removed = drop_flag(out, alias)      # 短い綴りは長い綴りへまとめる（1つだけ持つ）
         alias_value = alias_value if removed is None else removed
     for i, item in enumerate(out):
+        if str(item).startswith(flag + "="):
+            # `--parallel=2` の形（設定欄に等号で書かれた）は同じ形のまま値だけ書き換える
+            before = str(item).split("=", 1)[1]
+            out[i] = "{}={}".format(flag, text)
+            return out, before
         if str(item) != flag:
             continue
         if i + 1 < len(out):
@@ -405,7 +405,8 @@ def set_flag(argv, flag, value):
 def has_flag(argv, flag):
     """`flag` が既に argv にあるか。設定欄からの指定を上書きしないための確認。"""
     names = _flag_names(flag)
-    return any(str(item) in names for item in argv)
+    return any(str(item) in names or any(str(item).startswith(name + "=") for name in names)
+               for item in argv)
 
 
 def flag_value(argv, flag):
@@ -454,6 +455,9 @@ def drop_flag(argv, flag):
                 removed = str(argv[i + 1])
                 skip = True
             continue
+        if any(str(item).startswith(name + "=") for name in names):
+            removed = str(item).split("=", 1)[1]      # `--parallel=2` の形（`flag_value` と同じく読む）
+            continue
         out.append(item)
     return out, removed
 
@@ -481,10 +485,15 @@ def _gguf_value(fh, kind):
             fh.seek(count * struct.calcsize(_GGUF_SCALAR[inner]), 1)    # 長い数の並びは読まない
             return ("array", count)
         if inner == 8 and count > 64:
-            for _ in range(count):                                       # 語彙など。長さだけ見て飛ばす
-                (size,) = struct.unpack("<Q", fh.read(8))
-                fh.seek(size, 1)
-            return ("array", count)
+            # 語彙など。値は持たず、件数と中身の印（SHA-1）だけ返す。
+            # 件数だけでは、件数が同じで中身の違う語彙の下書き役を「同じ」と読む（`mtp_matches`）
+            digest = hashlib.sha1()
+            for _ in range(count):
+                raw_size = fh.read(8)
+                (size,) = struct.unpack("<Q", raw_size)
+                digest.update(raw_size)
+                digest.update(fh.read(size))
+            return ("array", count, digest.hexdigest())
         return [_gguf_value(fh, inner) for _ in range(count)]
     raise ValueError("unknown GGUF value type {}".format(kind))
 
@@ -528,7 +537,7 @@ def mtp_matches(target, draft):
 
     構造の名前が「本体の名前 + `-assistant`」で、出口の幅（`embedding_length_out`）が本体の幅と同じ、
     注意の形と RoPE（`MTP_SAME_KEYS`）と語彙が同じこと。どれかが読めなければ付けない。
-    Gemma 4 26B A4B の下書き役は、同じ構造を調整したモデル（Fenrir-X など）にも当たる（VERIFICATION.md §3.100）。
+    Gemma 4 26B A4B の下書き役は、同じ構造を調整したモデルにも当たる（VERIFICATION.md §3.100）。
     """
     arch = target.get("general.architecture")
     draft_arch = draft.get("general.architecture")
@@ -754,10 +763,9 @@ def running_flags():
         return None
 
     def value_of(cmdline, flag):
-        for i, item in enumerate(cmdline):
-            if str(item) == flag and i + 1 < len(cmdline):
-                return str(cmdline[i + 1])
-        return None
+        # 短い綴り（-c / -np）と `--parallel=2` の形も `flag_value` で読む。呼び手は文字列で受ける
+        value = flag_value(cmdline, flag)
+        return None if value is None else str(value)
 
     try:
         for proc in psutil.process_iter(["name", "cmdline"]):
@@ -836,8 +844,7 @@ def apply(ctx):
         # `popen_sidecar` は Popen の薄い包みなので、
         # argv は第1位置引数かキーワード `args` のどちらかで来る。
         # 受け取ったのと同じ渡し方で返す。
-        from_kwargs = "args" in kwargs
-        argv = kwargs.get("args") if from_kwargs else (args[0] if args else None)
+        argv = frames.arg(args, kwargs, "args", 0)
 
         if not is_llama_server(argv):
             return orig(*args, **kwargs)
@@ -858,10 +865,7 @@ def apply(ctx):
                 flag, before if before is not None else "(無し)", after))
         write("[REWRITE] {}".format(describe(new_argv)))
 
-        if from_kwargs:
-            kwargs = dict(kwargs, args=new_argv)
-        else:
-            args = (new_argv,) + tuple(args[1:])
+        args, kwargs, _ = frames.replace_arg(args, kwargs, "args", 0, new_argv)
         return orig(*args, **kwargs)
 
     def report():
@@ -900,7 +904,7 @@ def apply(ctx):
 
 
 def install_schema_compact(ctx, write):
-    """窓を共有する起動のときだけ、頼みの本文のスキーマ説明を縮める（版6。docstring）。"""
+    """窓を共有する起動のときだけ、頼みの本文のスキーマ説明を縮める（モジュールの docstring）。"""
     compact_write = ctx.logger(COMPACT_LOG)
     state = {"hits": 0}
 
@@ -923,13 +927,16 @@ def install_schema_compact(ctx, write):
         return _COMPACT_STATE.need
 
     @ctx.wrap(CHAT_TARGET, required=False, safe=True)
-    def chat(orig, self, model, messages, format=None, *args, **kwargs):
+    def chat(orig, self, *args, **kwargs):
+        # LlamaCppClient.chat(self, model, messages, format=...)。位置は self を除いて数える
+        messages = frames.arg(args, kwargs, "messages", 1)
+        format = frames.arg(args, kwargs, "format", 2)
         # format が dict のとき（＝実体のあるスキーマが渡っているとき）だけ。
         # "json" のような汎用指定はフィールド単位の強制をしないので触らない。
         if isinstance(format, dict) and format and isinstance(messages, list) and need_now():
             new_messages, done = schema_compact.compact_messages(messages)
             if new_messages is not None:
-                messages = new_messages
+                args, kwargs, _ = frames.replace_arg(args, kwargs, "messages", 1, new_messages)
                 for role, before, after, compact in done:
                     state["hits"] += 1
                     compact_write("[COMPACT] chat {} | スキーマ説明を圧縮 {} -> {} 文字 (削減 {})".format(
@@ -937,14 +944,7 @@ def install_schema_compact(ctx, write):
                     if state["hits"] <= COMPACT_AUDIT_FIRST_N:
                         for line in compact.split("\n"):
                             compact_write("    {}".format(line))
-        return orig(self, model, messages, format, *args, **kwargs)
+        return orig(self, *args, **kwargs)
 
-    # 実経路はゲームが構造付きの頼みを出したときにしか通らず、起動直後に通る保証が無いので、
-    # 注入の時点で見本を通して正しさを確かめておく。
-    failure, sizes = schema_compact.verify()
-    if failure:
-        ctx.log("llm speed: VERIFY FAILED: schema compaction " + failure, level="ERROR")
-    else:
-        ctx.log("llm speed: verified schema compaction {} -> {} chars, idempotent, "
-                "no-op without a schema or under {} chars".format(
-                    sizes[0], sizes[1], schema_compact.MIN_SCHEMA_CHARS))
+    # 見本での正しさの確かめ（`schema_compact.verify`）は固定の入力の計算なので、注入のたびには走らせず
+    # tools/tests/test_schema_compact.py に置く（TECH.md §6.1）。

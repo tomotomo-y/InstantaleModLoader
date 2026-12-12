@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""316_bounty_hunter をゲーム抜きで通す。
+"""336_crime_overhaul の追手（`hunter.py`。もと 316_bounty_hunter）をゲーム抜きで通す。
 
     python tools/tests/test_bounty_hunter.py
 
@@ -18,8 +18,14 @@
   合図     … 契機は決めるだけで、起こすのは refresh_choice_buttons の中だけ
   窓口     … 全域手配の線を `wanted` に置く（追手が来ない設定では置かない）。
              追手の戦闘の終わりだけを勝敗つきで1回知らせる。ゲーム自身の衛兵・途中で別の戦闘に変わった回は知らせない
+  入切     … 336 で足した入切（`HUNTER_ENABLED`）を切れば、追手は来ず、全域手配の線も置かない
+  裏の事務所 … `env.sanctuary` が施設の名前を返す間は控えたまま待ち、出たところで出す
   変えない … どのフックでも本体が1回だけ呼ばれ、戻り値がそのまま返る
   補う     … 取り残された右の欄は自分で畳まない（版4から窓口 `choices`）
+
+336 の入口は読み込むだけで、`hunter.install(env)` だけを当てる（ほかの機能は入れない）。
+設定は 316 の頃の名前で書き、336 の名前（`HUNTER_*` / `BOUNTY_*`）へ読み替えて入口の定数に置く
+（読み替えの表はローダの `MERGED_MODS`。設定を引き継ぐときと同じ表）。
 """
 import importlib.util
 import io
@@ -37,7 +43,8 @@ STATE_DIR = os.path.join(OUT_DIR, "state")
 if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
-from instantale_modloader import arrivals, confinement, durations, gates, guards  # noqa: E402
+import instantale_modloader as ml  # noqa: E402
+from instantale_modloader import arrivals, battles, confinement, durations, gates, guards  # noqa: E402
 
 TARGETS = (
     "scripts.llm.llm_manager:guard_npc_generator",
@@ -47,6 +54,7 @@ TARGETS = (
     "__main__:BattleEndManager.end_phase",
     # 着いた後・日数が進んだ後はローダの窓口（`arrivals` / `durations.on_days`）が包む。
     "__main__:AreaMoveManager.execute",
+    "__main__:AreaMoveManager.__init__",    # AREA の窓口が行き先と手段を控えるために一緒に包む
     "__main__:MovePhaseManager.move_phase",
     "__main__:InstantaleApp.elapse_days",
     "__main__:InstantaleApp.refresh_choice_buttons",
@@ -56,10 +64,17 @@ TARGETS = (
     # ローダの窓口 `choices`（組み直しの後の合図を預けた）が、押下と保存も包む。
     "__main__:InstantaleApp.on_button_press",
     "__main__:InstantaleApp.save_game",
+    # 新しい主人公を始めたら控えを読み直す（ローダの窓口 `loads.NEW_GAME`）。
+    "__main__:InstantaleApp.start_game",
 )
 #: TARGETS のうち、この MOD ではなくローダの窓口が包む対象
+#: 戦闘の組み立て・始まり・終わりは窓口 `battles`（始まりは窓口 `guards` も包む）。
 WINDOW_TARGETS = (
+    "__main__:BattleStartManager.__init__",
+    "__main__:BattleStartManager.start_battle",
+    "__main__:BattleEndManager.end_phase",
     "__main__:AreaMoveManager.execute",
+    "__main__:AreaMoveManager.__init__",
     "__main__:MovePhaseManager.move_phase",
     "__main__:InstantaleApp.elapse_days",
 )
@@ -71,7 +86,6 @@ def find_mod(suffix, exclude=None):
     """mod を **番号を除いた名前** で探す（番号は振り直されることがある）。
 
     `exclude` は名前に含まれていたら外す語。
-    この MOD には同じ語尾の計測（`220_probe_bounty_hunter`）が居る。
     """
     matches = sorted(name for name in os.listdir(MODS_DIR)
                      if name.endswith(suffix)
@@ -87,7 +101,11 @@ def find_mod(suffix, exclude=None):
     return folder, os.path.join(folder, entry), matches[0]
 
 
-MOD_DIR, MOD, MOD_FOLDER = find_mod("_bounty_hunter", exclude="_probe_")
+MOD_DIR, MOD, MOD_FOLDER = find_mod("_crime_overhaul")
+#: 追手が窓口に名乗る持ち主（336 の中の機能ごとの名前）。
+HUNTER_OWNER = MOD_FOLDER + ":hunter"
+#: 316 の頃の設定名 → 336 の設定名。
+RENAMED = dict(ml.MERGED_MODS["316_bounty_hunter"][2])
 
 failures = []
 
@@ -115,7 +133,7 @@ class BattleStartManager(object):
 
 
 class App(object):
-    def __init__(self, lawfulness, area_id="0", flags=(), world="テストワールド",
+    def __init__(self, lawfulness, area_id="0", flags=(), world="世界F",
                  buttons=()):
         self.player = types.SimpleNamespace(
             experience_level=60,
@@ -204,8 +222,12 @@ class FakeUI(object):
         self.game_day = real.game_day
         self.gold_of = real.gold_of
         self.add_gold = real.add_gold
+        self.refresh_status = real.refresh_status
         self.money = real.money
         self.rewrite_coins = real.rewrite_coins
+        self.battle_flags = real.battle_flags
+        self.busy_flags = real.busy_flags
+        self.BATTLE_FLAGS = real.BATTLE_FLAGS
 
     def scheduler(self, ctx, tag="mod"):
         """本物と同じく「次のフレーム」。ゲームの外ではその場で実行する。"""
@@ -297,26 +319,60 @@ def load_mod(name="bounty_hunter_mod"):
     return module
 
 
-def fresh_mod(app, screen_cls=FakeScreen, **settings):
-    """mod を読み直して当て直す。設定は当てる前に差し替える。"""
+class Handle(object):
+    """追手の機能（`hunter`）を、316 の頃の MOD と同じ名前で触る仲介。
+
+    設定（316 の頃の名前）と抽選の乱数は 336 の入口の定数へ、ほかは `hunter` のモジュールへ読み書きする。
+    `OWNER` は追手が窓口に名乗る持ち主。
+    """
+
+    def __init__(self, crime, hunter):
+        object.__setattr__(self, "_crime", crime)
+        object.__setattr__(self, "_hunter", hunter)
+
+    def _where(self, name):
+        if name in RENAMED:
+            return self._crime, RENAMED[name]
+        if name == "_RNG" or name in ("HUNTER_ENABLED",):
+            return self._crime, name
+        return self._hunter, name
+
+    def __getattr__(self, name):
+        if name == "OWNER":
+            return HUNTER_OWNER
+        target, real = self._where(name)
+        return getattr(target, real)
+
+    def __setattr__(self, name, value):
+        target, real = self._where(name)
+        setattr(target, real, value)
+
+
+def fresh_mod(app, screen_cls=FakeScreen, sanctuary=None, **settings):
+    """336 を読み直して追手だけを当て直す。設定は当てる前に差し替える。"""
     path = os.path.join(OUT_DIR, LOG_NAME)
     if os.path.exists(path):
         os.remove(path)
     BattleStartManager.built = []
     BattleStartManager.last = None
-    module = load_mod()
+    crime = load_mod()
+    module = crime.hunter
     module.ui = FakeUI(app, screen_cls)
     # 衛兵の戦闘を組むのと強さの差し替えはローダの窓口 `guards`。偽の画面を同じに見せ、包みは当て直す。
     guards.reset()
     guards.ui = module.ui
-    module._RNG = types.SimpleNamespace(random=lambda: 0.0)   # 抽選は必ず当たる
+    handle = Handle(crime, module)
+    handle._RNG = types.SimpleNamespace(random=lambda: 0.0)   # 抽選は必ず当たる
     for name, value in settings.items():
-        setattr(module, name, value)
+        setattr(handle, name, value)
     ctx = FakeCtx(OUT_DIR)
     # 窓口（arrivals / durations）の包みは1つの世代に1枚。偽の ctx を作り直すたびに忘れさせる
     gates.reset_all()
-    module.apply(ctx)
-    return module, ctx
+    env = types.SimpleNamespace(ctx=ctx, cfg=crime._Settings(), owner=MOD_FOLDER)
+    if sanctuary is not None:
+        env.sanctuary = sanctuary          # 336 の `sanctuary` が置く口（裏の事務所に居れば施設の名前）
+    module.install(env)
+    return handle, ctx
 
 
 def read_log():
@@ -395,7 +451,46 @@ def main():
     wanted = {"0": -22, "1": 10, "2": -18}
     module, ctx = fresh_mod(App(wanted))
     hunt = module.hunt
-    check("注入時の自己検証が通っている",
+    # 以前は注入時に確かめていた固定の入力（TECH.md §6.1。ここへ移した）
+    cases = (
+        # (ここの重さ, 合計, 出すか, 難易度)
+        (0, 0, False, 20),
+        (20, 20, True, 40),
+        (19, 19, False, 39),        # どちらの条件にも届かない
+        (0, 40, True, 60),          # 手配されていない土地でも合計で来る
+        (0, 500, True, 75),         # 上限で頭打ち
+    )
+    check("条件と難易度の表",
+          all((hunt.should_send(here, total, 20, 40), hunt.difficulty_of(total, 20, 1.0, 75))
+              == (expected, level) for here, total, expected, level in cases),
+          [(here, total, hunt.should_send(here, total, 20, 40), hunt.difficulty_of(total, 20, 1.0, 75))
+           for here, total, _e, _l in cases])
+    scenes = (
+        # (画面に並ぶクラス名, 場面の最中か)
+        (["MovePhaseManager", "DisplayVacationChoice"], False),
+        (["VacationStartManager", "MovePhaseManager"], True),
+        (["VacationRestManager", "VacationTrainManager"], True),
+        (["DisplayTrainingChoice", "DisplayQuestChoice"], False),
+        ([None, ""], False),
+    )
+    check("場面の最中の見分けの表",
+          all(bool(module.sequence_in(names)) == expected for names, expected in scenes),
+          [(names, module.sequence_in(names)) for names, _e in scenes])
+    sample = {"衛兵1": type("E", (), {})(), "衛兵2": type("E", (), {})()}
+    held = sample
+    renamed = module.rename_enemies(sample, "賞金稼ぎ")
+    check("改名は入れ物を作り直さずに鍵を付け替える",
+          renamed == 2 and sorted(sample) == ["賞金稼ぎ1", "賞金稼ぎ2"] and sample is held,
+          (renamed, sorted(sample)))
+    from instantale_modloader import i18n as _i18n
+    check("既定の追手の名前は日本語では原文のまま", module.hunter_name("賞金稼ぎ") == "賞金稼ぎ",
+          module.hunter_name("賞金稼ぎ"))
+    with _i18n.override("en"):
+        check("既定の追手の名前は英語では訳す", module.hunter_name(" 賞金稼ぎ ") == "Bounty Hunter",
+              module.hunter_name(" 賞金稼ぎ "))
+        check("手で書いた追手の名前は英語でも書いたまま", module.hunter_name("黒狼団") == "黒狼団")
+    check("空の名前は空（ゲームのまま）", module.hunter_name("") == "" and module.hunter_name(None) == "")
+    check("注入で ERROR を出さない",
           not [level for level, _ in ctx.logs if level == "ERROR"], ctx.logs)
     check("手配された土地だけに重さが付く",
           hunt.weights(wanted) == {"0": 22, "2": 18}, hunt.weights(wanted))
@@ -404,10 +499,12 @@ def main():
     check("今いる土地の重さを引ける",
           hunt.area_weight(wanted, "0") == 22 and hunt.area_weight(wanted, "1") == 0)
     check("平常（10）は重さ0", hunt.weight_of(10) == 0)
-    check("手配度 0 も重さ0（309_ と同じ境界）", hunt.weight_of(0) == 0)
+    check("手配度 0 も重さ0（役場の罰金と同じ境界）", hunt.weight_of(0) == 0)
     check("数でない値は重さ0",
           hunt.weight_of(True) == 0 and hunt.weight_of(None) == 0
           and hunt.weight_of("-5") == 0)
+    check("NaN と inf も重さ0（落ちない）",
+          hunt.weight_of(float("nan")) == 0 and hunt.weight_of(float("-inf")) == 0)
     check("今いる土地だけで条件を満たす",
           hunt.should_send(20, 20, 20, 40) and not hunt.should_send(19, 19, 20, 40))
     check("合計だけでも条件を満たす（逃げても追ってくる）",
@@ -443,6 +540,10 @@ def main():
           and own <= set(ctx.hooks),
           (arrivals.owners(arrivals.AREA), arrivals.owners(arrivals.FACILITY),
            durations.DAYS_HOOKS.owners()))
+    check("戦闘の組み立て・始まり・終わりは窓口 battles に登録する（自分では包まない）",
+          all(module.OWNER in battles.owners(kind)
+              for kind in (battles.BUILD, battles.START, battles.END_NORMAL)),
+          [battles.owners(kind) for kind in (battles.BUILD, battles.START, battles.END_NORMAL)])
     returned, times = arrive(ctx, app)
     check("土地に着くと追手が出る", BattleStartManager.built == [("guard", None)],
           BattleStartManager.built)
@@ -638,6 +739,9 @@ def main():
         orig, calls = counting(None)
         instance(orig, app, {"type": "normal"}, "base.png", "pos")
         seen["none"] = calls
+        orig, calls = counting(None)
+        instance(orig, app, {"type": "normal"}, "base.png", "pixel.png", "pos", "neg", difficulty=20)
+        seen["named"] = calls
         return None
 
     ctx.hooks["__main__:BattleStartManager.start_battle"](
@@ -647,6 +751,8 @@ def main():
     check("数が無ければ素のまま作らせる",
           seen["none"][0][0] == (app, {"type": "normal"}, "base.png", "pos"),
           seen["none"])
+    check("難易度が名前で渡されても差し替える",
+          seen["named"][0][1].get("difficulty") == 50, seen["named"])
 
     print("ゲーム自身の衛兵とぶつからない")
     app = App({"0": -30})
@@ -873,15 +979,19 @@ def main():
     app = App({"0": -25})
     module, ctx = fresh_mod(app, CHANCE_PERCENT=100)
     wanted.on_hunt_end("listener", None, listen)
-    check("全域手配の線を窓口に置く", wanted.hunted_line(app) == (40, "316_bounty_hunter"),
+    check("全域手配の線を窓口に置く", wanted.hunted_line(app) == (40, HUNTER_OWNER),
           wanted.hunted_line(app))
+    wanted.declare_hunted("broken_line", None, lambda _app: float("nan"))
+    check("NaN を返す登録は線を置かなかったものとみなす（落ちない）",
+          wanted.hunted_line(app) == (40, HUNTER_OWNER), wanted.hunted_line(app))
+    wanted.withdraw("broken_line")
     arrive(ctx, app)
     start_of(ctx, app, BattleStartManager.last)
     end(app, "won")
     check("勝った追手の戦闘を知らせる（勝敗・難易度・重さ・持ち主）",
           len(heard) == 1 and heard[0]["outcome"] == "won"
           and heard[0]["difficulty"] == 45 and heard[0]["here"] == 25
-          and heard[0]["by"] == "316_bounty_hunter", heard)
+          and heard[0]["by"] == HUNTER_OWNER, heard)
     end(app, "won")
     check("知らせるのは1回だけ", len(heard) == 1, heard)
 
@@ -1081,7 +1191,7 @@ def main():
           BattleStartManager.built == [("guard", None)], BattleStartManager.built)
     key = list(ctx2.files)[0]
     check("控えは世界ごとのファイルに置く",
-          "テストワールド" in key or key.endswith(".json"), key)
+          "世界F" in key or key.endswith(".json"), key)
 
     # 関所（durations）が 90 を 14 に縮めた移動。この包みには素の 90 が来る。
     app = App({"0": -25})
@@ -1104,6 +1214,42 @@ def main():
     check("週単位の宿泊（30 が 7 に縮む）も7日と数える",
           [v for v in ctx.files.values()] == [{"days": 21.0, "last": None}],
           ctx.files)
+
+    print("入切")
+    wanted.reset()
+    app = App({"0": -25})
+    module, ctx = fresh_mod(app, CHANCE_PERCENT=100, HUNTER_ENABLED=False)
+    arrive(ctx, app)
+    check("切ってあれば、条件を満たしても追手は来ない",
+          not app.choices and BattleStartManager.built == [], (app.choices, BattleStartManager.built))
+    check("切ってあれば、全域手配の線を置かない",
+          wanted.hunted_line(app) == (None, None), wanted.hunted_line(app))
+    wanted.reset()
+    app = App({"0": -25})
+    module, ctx = fresh_mod(app, CHANCE_PERCENT=100)
+    orig, _calls = counting("戻り値")
+    ctx.hooks["__main__:AreaMoveManager.execute"](orig, types.SimpleNamespace(app=app), "馬車(1000G)")
+    module.HUNTER_ENABLED = False
+    ready_screen(ctx, app)
+    check("決まった後に切ったら、その追手も出さない",
+          not app.choices and BattleStartManager.built == [], (app.choices, BattleStartManager.built))
+
+    print("裏の事務所")
+    app = App({"0": -25})
+    place = {"name": "闇の窓口"}
+    module, ctx = fresh_mod(app, CHANCE_PERCENT=100, sanctuary=lambda _app: place["name"])
+    arrive(ctx, app)
+    check("裏の事務所の中では、決まっても出さない",
+          not app.choices and BattleStartManager.built == [], (app.choices, BattleStartManager.built))
+    check("出るまで待つと記録に1行", sum("の中なので、出るまで待つ" in line for line in read_log()) == 1,
+          read_log())
+    ready_screen(ctx, app)
+    check("中に居る間は何度画面が整っても出さない（記録も増やさない）",
+          not app.choices and sum("出るまで待つ" in line for line in read_log()) == 1, read_log())
+    place["name"] = None
+    ready_screen(ctx, app)
+    check("出て画面が整ったら出る", len(app.choices) == 1 and BattleStartManager.built == [("guard", None)],
+          (app.choices, BattleStartManager.built))
 
     print("変えない")
     app = App({"0": 10})

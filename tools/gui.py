@@ -19,9 +19,9 @@ mod のトップレベルを走らせない）。
 以前はここに同じ規則（`_` で始まるフォルダを除く / `mod.json` を持つものだけ
 / 未記載は末尾）を書き写していたので、片方だけ直すと一覧と実際の適用順がずれた。
 
-名前は日本語と英語を別の列に出す。
-`mod.json` は片方しか持たないことがあるので、
-無い側はもう片方で埋める（列を空のまま並べるより、同じ文字を2つ並べる方が読める）。
+画面の文はメニューの「言語 / Language」で選んだ言語、既定ではゲームの表示言語に合わせる（`main()` が決める。`decide_language`）。
+名前と説明は `mod.json` の `{"ja": …, "en": …}` から画面の言語の側を出し、
+無い側はもう片方で埋める（`modtool.text_of`）。
 
 有効/無効は `load_order.json` の `"disabled"` に入る。
 フォルダ名を変えて切る方式（先頭に `_`）を GUI から使うと、
@@ -61,10 +61,16 @@ sys.path.insert(0, os.path.join(ROOT, "runtime"))
 
 import injector                                  # noqa: E402
 import logrotate                                 # noqa: E402
+import modtool                                   # noqa: E402
 import watcher                                   # noqa: E402
 import instantale_modloader as ml                # noqa: E402
 from instantale_modloader import config as C     # noqa: E402
 from instantale_modloader import drift as D      # noqa: E402
+from instantale_modloader import i18n            # noqa: E402
+
+# 画面の文の訳。日本語の原文をキーに `tools/lang/<言語>.json` を引く（`modtool.t` と同じ表。TECH.md §5.17）。
+# 言語は `main()` が `decide_language()` で決める（メニューで選んだ言語、無ければゲームの表示言語。`IML_LANG` が在ればそれ）。
+t = i18n.translator(__file__)
 
 RUNTIME_DIR = os.path.join(ROOT, "runtime")
 MODS_DIR = os.path.join(RUNTIME_DIR, "mods")
@@ -118,6 +124,7 @@ UPDATE_KEEPS = ("settings\\・state\\・local\\・手元で足した MOD\n"
 # 新しい zip の中身と比べる形にすると、こちらが default を更新するたびに
 # 手を付けていない人まで旧ルールに固定されるので、履歴で持つ。
 # default を変えて配るときはここへ値を足す（tools/tests/test_update.py が git の履歴と突き合わせる）。
+# 新しく足す default は、次に配る版の中身を足す（版の印は次の版。リリースまでに中身を変えたら、その指紋も足す）。
 SHIPPED_DEFAULTS = {
     "llm_replacements.default.txt": {                   # 111_
         "ef1b44300f470d97c740fc54a058c878a50d3264",     # v1.1.0
@@ -132,17 +139,29 @@ SHIPPED_DEFAULTS = {
         "321d4fb19f0f2ad1a8e6f0af64f0829eb7716c63",
         "cd5d840b44a381d37d7c7322b79f143935ba9a4f",     # v1.20.0
     },
+    "llm_replacements.default.en.txt": {                # 111_（英語表示のルール）
+        "7716238024b2706dbaa92005c27a5797057dab75",     # v1.24.0
+    },
     "npc.default.json": {                               # 120_
         "3986fdec474b1280e5acf34f6727b3706a8ebc71",     # v1.3.1
         "c4279b19eb4fc6f93919fdc1ff82f2f3e06a2bb6",     # v1.6.0
+    },
+    "npc.default.en.json": {                            # 120_（英語の世界の名簿）
+        "327aa451913913a302723f3aa0b1323c98b58e21",     # v1.24.0
     },
     "seeds.default.json": {                             # 132_
         "285b98a366715f380345f9de53a9da29357187b0",     # v1.10.0
         "953f661242a0386c611af7ffc92a3c4b8f08398e",     # v1.16.0（説明欄を直す前）
         "32365bacaed81311de5166f4eefaa14d245843aa",     # v1.16.0
     },
+    "seeds.default.en.json": {                          # 132_（英語の世界の表）
+        "64ce554b1a4556b3386a643494e7fb05b7f33128",     # v1.24.0
+    },
     "incidents.default.json": {                         # 338_
         "76a134d36f37e00dae3b1d51f9cc78ea53b3a253",     # v1.16.0
+    },
+    "incidents.default.en.json": {                      # 338_（英語の世界の文）
+        "93aeb87dffcfe61d092944936a5f5c68ead37991",     # v1.24.0
     },
 }
 
@@ -153,7 +172,7 @@ def default_hash(data: bytes) -> str:
 
 
 def user_name(default_name: str) -> str | None:
-    """`npc.default.json` → `npc.json`。同梱の既定でなければ None。"""
+    """`npc.default.json` → `npc.json`（`npc.default.en.json` → `npc.en.json`）。同梱の既定でなければ None。"""
     stem, dot, ext = default_name.rpartition(".default.")
     return stem + "." + ext if dot else None
 
@@ -247,14 +266,65 @@ def _mb(size: int) -> str:
     return "{:.1f}MB".format(size / 2 ** 20)
 
 
+# Release の本文の言語ごとの節（`tools/release_body.py` が組む。TECH.md §2.7 の「リリースノート」）。
+# 節は `<!-- lang:<コード> -->` の行で始まり、日本語以外は `<details>` で畳んである。
+# コードはローダの `i18n.locale()` と同じ（`ja` / `en` / `zh-Hant` / `ru`）。
+NOTES_LANG_LINE = "<!-- lang:{} -->"
+_NOTES_LANG = re.compile(r"^<!--\s*lang:([A-Za-z]+(?:-[A-Za-z]+)*)\s*-->[ \t]*$", re.M)
+# 畳むための行。節の中から外して、GUI には本文だけを出す。
+_NOTES_FOLD = re.compile(r"^\s*(?:<details>\s*(?:<summary>.*?</summary>)?|<summary>.*?</summary>|</details>)\s*$")
+#: 画面の言語の節が無いときに探す順（MOD の文と同じく英語、次に原文）。
+NOTES_FALLBACK = ("en", "ja")
+
+
+def split_note_languages(body: str) -> dict[str, str]:
+    """本文を言語ごとの節に分ける。`{コード: 本文}`、並びは本文の順。
+
+    区切りが1つも無い本文（v1.24.0 より前の Release）は、全体を `ja` の節とする。
+    最初の区切りより前に文があれば、`ja` の節が無いときだけ `ja` とする。
+    同じコードが2回あれば前の節を使う。
+    """
+    text = body.replace("\r\n", "\n")
+    marks = list(_NOTES_LANG.finditer(text))
+    if not marks:
+        return {"ja": text}
+    sections = {}
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        lines = [ln for ln in text[m.end():end].split("\n") if not _NOTES_FOLD.match(ln)]
+        part = "\n".join(lines).strip("\n")
+        if part.strip():
+            sections.setdefault(m.group(1), part + "\n")
+    head = text[:marks[0].start()].strip("\n")
+    if head.strip() and "ja" not in sections:
+        sections["ja"] = head + "\n"
+    return sections
+
+
+def note_in_language(body: str, lang: str) -> tuple[str, str]:
+    """本文から出す節を選ぶ。`(本文, 選んだコード)`。
+
+    探す順は `lang` → `NOTES_FALLBACK`。どれも無ければ最初の節。
+    """
+    sections = split_note_languages(body)
+    for code in (lang,) + NOTES_FALLBACK:
+        if code in sections:
+            return sections[code], code
+    code = next(iter(sections), "ja")
+    return sections.get(code, body), code
+
+
 def pick_notes(releases: list, since: str | None,
-               current: str = ml.__version__) -> list[dict]:
+               current: str = ml.__version__, lang: str | None = None) -> list[dict]:
     """Release の一覧から、`since` より新しく `current` 以下のものを新しい順に返す。
 
     `since` が None なら `current` と同じ版だけ（前の版を覚えていない。`App._check_notes`）。
     下書きと pre-release は出さない（更新ボタンも `/releases/latest` なので拾わない）。
     並びは GitHub の返す順（新しい順）のまま。上げた先の版が一番上に来る。
+    本文は版ごとに `lang`（省くと画面の言語）の節を選ぶ（`note_in_language`）。
     """
+    if lang is None:
+        lang = modtool.screen_language()
     cur = _vtuple(current)
     low = _vtuple(since) if since else None
     picked = []
@@ -269,12 +339,13 @@ def pick_notes(releases: list, since: str | None,
                 continue
         elif ver <= low:
             continue
-        tag, body = str(r["tag_name"]), (r.get("body") or "")
+        tag = str(r["tag_name"])
+        body, code = note_in_language(r.get("body") or "", lang)
         # 続けて出したときの境目。
         # v1.8.0 から本文は `# InstantaleModLoader v…` で始めているが、それより前は見出しが無い。
         if not body.lstrip().startswith("# "):
             body = "# {}\n\n{}".format(tag, body)
-        picked.append({"tag": tag, "body": body, "url": r.get("html_url") or ""})
+        picked.append({"tag": tag, "body": body, "url": r.get("html_url") or "", "lang": code})
     return picked
 
 
@@ -289,7 +360,8 @@ def fetch_releases() -> list:
 
 
 def fetch_notes(since: str | None, current: str = ml.__version__,
-                cache: str | None = None, fetch=fetch_releases) -> list[dict]:
+                cache: str | None = None, fetch=fetch_releases,
+                lang: str | None = None, refresh_missing: bool = False) -> list[dict]:
     """`pick_notes` を Release の一覧に掛ける。一覧は控え（`NOTES_CACHE`）を先に見る。
 
     控えに `current` の Release があれば、ネットに出ずに控えから選ぶ。
@@ -297,20 +369,31 @@ def fetch_notes(since: str | None, current: str = ml.__version__,
     何版か飛ばした起動時の分も控えで足りる。
     無ければ取り直して控えを置き換える。
     GitHub で後から本文を直しても、控えに今の版がある間は取り直さない（窓の「GitHub で開く」で最新を読める）。
+    例外は `refresh_missing`（メニューから開いたとき）で、控えの今の版に `lang` の節が無ければ1回取り直す。
+    リリースの後で Release に言語を足したとき、控えを持つ人にも届くように。
+    取り直せなければ控えから選ぶ。
     """
     cache = cache or NOTES_CACHE
+    if lang is None:
+        lang = modtool.screen_language()
     cur = _vtuple(current)
     kept = _read_json(cache)
-    if isinstance(kept, list) and any(
-            isinstance(r, dict) and _vtuple(str(r.get("tag_name", ""))) == cur
-            for r in kept):
-        return pick_notes(kept, since, current)
-    data = fetch()
+    mine = [r for r in kept if isinstance(r, dict) and _vtuple(str(r.get("tag_name", ""))) == cur] \
+        if isinstance(kept, list) else []
+    if mine:
+        if not (refresh_missing and lang not in split_note_languages(mine[0].get("body") or "")):
+            return pick_notes(kept, since, current, lang)
+        try:
+            data = fetch()
+        except Exception:
+            return pick_notes(kept, since, current, lang)
+    else:
+        data = fetch()
     # 窓に出すのに要る分だけ残す（一覧の生の形は assets や作者の情報で 10 倍ほど重い）。
     keys = ("tag_name", "body", "html_url", "draft", "prerelease")
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     ml.write_json(cache, [{k: r.get(k) for k in keys} for r in data], indent=1)
-    return pick_notes(data, since, current)
+    return pick_notes(data, since, current, lang)
 
 
 # 本文の Markdown のうち、リリースノートで使っている分だけを読む。
@@ -387,6 +470,7 @@ def extract_release(zip_path: str, dest: str = ROOT) -> int:
     新しい版で無くなった MOD は、配る側がデバッグモード限定か読み込まない形にして
     出す約束（消す判断をここでしない）。ただし改名した MOD（`ml.RENAMED_MODS`）の古いフォルダは、
     新しい名前のフォルダが届いたら消し、入切を新しい名前へ移す（`ml.drop_renamed`）。
+    ローダに取り込んだ MOD（`ml.ABSORBED_MODS`）のフォルダも同じ所で消す。
 
     開発の作業ツリーで押すと、配布物の中身で作業中の変更が上書きされる
     （実際に起きた。git で戻せるが、戻す前に何を失ったか見ること）。
@@ -490,15 +574,18 @@ def carry_order(path: str, old: dict) -> bool:
 FIND_POLL = 1.0      # ゲームのプロセスを探す間隔（秒）
 FIND_TRIES = 60      # 何回まで探すか（Epic 経由だと立ち上がりが遅いので長めに）
 
-# 適用結果（status.json の ["mods"]）を日本語にする。
+# 名前の並びの区切り（`、`。英語は `, `）。部品をつなぐだけの記号なので記号だけのキーにしてある（TECH.md §5.17）。
+LIST_SEP = i18n.mark("、")
+
+# 適用結果（status.json の ["mods"]）を画面の文にする。値は日本語の原文で、出す所で `t()` に通す。
 RESULT_TEXT = {
-    "ok": "適用",
-    "no-entry": "入口なし",
-    "load-error": "読込失敗",
-    "apply-error": "適用失敗",
-    "no-apply": "apply なし",
-    "api-too-new": "ローダが古い",
-    "api-too-old": "mod が古い",
+    "ok": i18n.mark("適用"),
+    "no-entry": i18n.mark("入口なし"),
+    "load-error": i18n.mark("読込失敗"),
+    "apply-error": i18n.mark("適用失敗"),
+    "no-apply": i18n.mark("apply なし"),
+    "api-too-new": i18n.mark("ローダが古い"),
+    "api-too-old": i18n.mark("mod が古い"),
 }
 
 
@@ -694,8 +781,11 @@ def setup_theme(root: tk.Tk) -> ttk.Style:
                     background=p["surface"], bordercolor=p["control_edge"],
                     lightcolor=p["control_edge"], darkcolor=p["control_edge"],
                     arrowcolor=p["text_sub"], padding=3)
+    # 字の色も決める。clam は読み取り専用の欄にフォーカスがある間の字を白にするので、
+    # 地だけ白へ上書きすると、選ばずに一覧を閉じたときに白い欄に白い字で描かれて値が消えて見えた。
     style.map("TCombobox",
               fieldbackground=[("readonly", p["surface"])],
+              foreground=[("disabled", p["text_faint"]), ("readonly", p["text"])],
               bordercolor=[("focus", p["accent"])],
               lightcolor=[("focus", p["accent"])],
               darkcolor=[("focus", p["accent"])])
@@ -732,6 +822,21 @@ def setup_theme(root: tk.Tk) -> ttk.Style:
                     troughcolor=p["raised"], background=p["accent"],
                     bordercolor=p["raised"], lightcolor=p["accent"],
                     darkcolor=p["accent"], borderwidth=0)
+
+    # タブ（同梱の設定画面が使う）。clam の既定は茶色がかった灰色で、他の部品の色から浮く。
+    # 選んでいるタブは中身の地と同じ色にして、つながって見えるようにする。
+    style.configure("TNotebook", background=p["bg"], bordercolor=p["border"],
+                    lightcolor=p["border"], darkcolor=p["border"],
+                    tabmargins=(2, 4, 2, 0))
+    style.configure("TNotebook.Tab", background=p["pressed"], foreground=p["text_sub"],
+                    bordercolor=p["border"], lightcolor=p["pressed"],
+                    darkcolor=p["pressed"], padding=(12, 5))
+    style.map("TNotebook.Tab",
+              background=[("selected", p["bg"]), ("active", p["raised"])],
+              foreground=[("selected", p["text"])],
+              lightcolor=[("selected", p["bg"]), ("active", p["raised"])],
+              darkcolor=[("selected", p["bg"]), ("active", p["raised"])],
+              bordercolor=[("selected", p["control_edge"])])
 
     style.configure("Vertical.TScrollbar",
                     background=p["border"], troughcolor=p["bg"],
@@ -878,10 +983,10 @@ def _read_json(path: str):
 # 名乗る ― フォルダ名の番号帯からは導かない（帯は置き場の整理であって
 # 分類の軸ではない。TECH.md §3.2.2）。
 KIND_LABELS = {
-    "core": "基盤",       # リコン・クラッシュ記録。他が触る前の素の状態を押さえる
-    "fix": "修正",        # 既にある動作を直す・調整する
-    "probe": "計測",      # 読み取り専用。値を変えない
-    "feature": "追加",    # 元々無かったものを足す
+    "core": i18n.mark("基盤"),       # リコン・クラッシュ記録。他が触る前の素の状態を押さえる
+    "fix": i18n.mark("修正"),        # 既にある動作を直す・調整する
+    "probe": i18n.mark("計測"),      # 読み取り専用。値を変えない
+    "feature": i18n.mark("追加"),    # 元々無かったものを足す
 }
 
 
@@ -898,22 +1003,23 @@ def mod_kind(name: str, manifest: dict, local: bool = False) -> str:
 
     どれも名乗っていない mod は空 ― 無理に当てはめるより、
     規約の外に居ることがそのまま見える方が良い。
+    返すのは日本語の原文（一覧の値と検索の材料）。画面に出す所で `t()` に通す。
     """
     if manifest.get("superseded"):
-        return "取込済"
+        return i18n.mark("取込済")
     # 在り処が番号に勝つ。`local/` へ移した mod は 9xx の番号を残したままなので
     # （`is_wip` が真になる）、先に見ないと全部「開発中」になる。
     if local:
-        return "ローカル"
+        return i18n.mark("ローカル")
     if ml.is_wip(name):
-        return "開発中"
+        return i18n.mark("開発中")
     label = KIND_LABELS.get(manifest.get("kind") or "")
     if label:
         return label
     # kind を書いていない開発者向け mod の受け皿。旗はローダが読み込みに
     # 使う値なので、名乗りが無くても計測であることだけは確か。
     if manifest.get("debug"):
-        return "計測"
+        return i18n.mark("計測")
     return ""
 
 
@@ -949,6 +1055,9 @@ def read_mods() -> dict:
             "name_en": (manifest.get("name") or {}).get("en") or name,
             "desc_ja": (manifest.get("description") or {}).get("ja") or "",
             "desc_en": (manifest.get("description") or {}).get("en") or "",
+            # 画面の言語の名前と説明（無い側はもう片方。`modtool.text_of`）。一覧と右の枠と通知はこちらを出す
+            "name": modtool.text_of(manifest.get("name"), name),
+            "desc": modtool.text_of(manifest.get("description")),
             "version": manifest.get("version") or "",
             "author": manifest.get("author") or "",
             "entry": manifest.get("entry") or "mod.py",
@@ -976,11 +1085,16 @@ def read_mods() -> dict:
             "local": name in local,
             # MOD 同梱の道具（`323_` §4）。GUI はボタンを出して別プロセスで開くだけ。
             "tool": manifest.get("tool"),
-            # 記録の置き場所（`state/` からの相対）。行の右クリックの「state/ を開く」が開く先。
+            # 記録の置き場所（`state/` からの相対）。行の右クリックの「記録を開く」が開く先。
             "state": manifest.get("state") or [],
         })
     return {"mods": mods, "disabled": disabled, "problems": found["problems"],
             "debug_mode": bool(found.get("debug_mode"))}
+
+
+def mod_title(mod: dict) -> str:
+    """画面に出す MOD の名前（`read_mods` の `name`）。`name` を持たない行は日本語の名前かフォルダ名。"""
+    return mod.get("name") or mod.get("name_ja") or mod.get("dir") or ""
 
 
 def state_targets(mod: dict) -> list[tuple[str, str]]:
@@ -1041,7 +1155,7 @@ def warning_until(until, now: datetime.datetime | None = None) -> tuple[bool, st
         return True, ""
     if (now or datetime.datetime.now()) >= moment:
         return False, ""
-    return True, "{:%Y-%m-%d %H:%M} まで表示".format(moment)
+    return True, t("{moment} まで表示", moment="{:%Y-%m-%d %H:%M}".format(moment))
 
 
 def update_config(**values) -> None:
@@ -1058,6 +1172,42 @@ def update_config(**values) -> None:
         write_config(cfg)
     except Exception:
         pass
+
+
+# --------------------------------------------------------------------------
+# 画面の言語（メニューの「言語 / Language」）
+# --------------------------------------------------------------------------
+# `gui.json` の `language`。`game` はゲームの表示言語に合わせる（既定）。
+# メニューの見出しは訳さない。読めない言語の画面になっても戻る口を見つけられるように。
+LANGUAGE_MENU = "言語 / Language"
+LANGUAGE_GAME = "game"
+LANGUAGE_CHOICES = (
+    (LANGUAGE_GAME, i18n.mark("ゲームに合わせる")),
+    ("ja", "日本語"),
+    ("en", "English"),
+)
+
+
+def chosen_language(cfg: dict) -> str:
+    """`gui.json` に覚えた言語の選び方。知らない値と未設定は `game`。"""
+    value = cfg.get("language")
+    if any(value == code for code, _label in LANGUAGE_CHOICES):
+        return value
+    return LANGUAGE_GAME
+
+
+def decide_language(cfg: dict) -> str:
+    """画面の言語を決めて `IML_LANG` に入れ、その言語コードを返す。
+
+    決める順は「`IML_LANG` → `gui.json` の `language` → ゲームの表示言語 → `ja`」。
+    後ろの2つは `modtool.use_game_language`。
+    `IML_LANG` に入れるので、ここから開く MOD の設定画面（別プロセス）も同じ言語で開く。
+    """
+    if not (os.environ.get(modtool.LANG_ENV) or "").strip():
+        choice = chosen_language(cfg)
+        if choice != LANGUAGE_GAME:
+            os.environ[modtool.LANG_ENV] = choice
+    return modtool.use_game_language(root=ROOT)
 
 
 # --------------------------------------------------------------------------
@@ -1226,7 +1376,7 @@ class SettingsDialog(tk.Toplevel):
 
     def __init__(self, master: tk.Misc, mod: dict, chosen: dict):
         super().__init__(master)
-        self.title("{} の設定".format(mod["name_ja"]))
+        self.title(t("{name} の設定", name=mod_title(mod)))
         # Toplevel は素の tk widget なので、
         # ttk の
         # style ではなく直に地の色を渡す（渡さないと本体の窓と違う灰色が出る）。
@@ -1234,6 +1384,8 @@ class SettingsDialog(tk.Toplevel):
         self.transient(master)
         self.resizable(True, True)
         self.mod = mod
+        # 文字列の既定値の訳を引く MOD の表（`_default_text`）。mod の辞書に実在パスが無ければ表は引かない
+        self.tr = i18n.translator(mod["path"]) if mod.get("path") else None
         self.result: dict | None = None
         self.vars: dict[str, tuple[dict, tk.Variable]] = {}
 
@@ -1270,9 +1422,16 @@ class SettingsDialog(tk.Toplevel):
 
         row = 1
         group = ""
+        # 説明の折り返しは枠の幅に合わせる（幅を決め打つと、ウィンドウを広げても細く折れたままになる）。
+        notes = []
+        frame.bind("<Configure>", lambda e: [
+            label.configure(wraplength=max(240, e.width - frame.grid_bbox(0, 0)[2] - 24))
+            for label in notes], add="+")
+        # 宣言の表示名は画面の言語の側（`modtool.label_lang`）
+        self.lang = lang = modtool.label_lang()
         for name, decl in mod["settings"].items():
             # 見出し（`"group"`）が変わる所で区切る。同じ見出しは並んでいる間だけまとまる。
-            heading = decl.get("group", {}).get("ja", "")
+            heading = decl.get("group", {}).get(lang, "")
             if heading and heading != group:
                 # 2つ目からは線も引く。見出しの字は控えめなので、字だけだと境目が弱い。
                 if row > 1:
@@ -1284,35 +1443,38 @@ class SettingsDialog(tk.Toplevel):
                 row += 1
             group = heading
             value = chosen.get(name, decl["default"])
-            ttk.Label(frame, text=decl["label"]["ja"]).grid(
+            ttk.Label(frame, text=decl["label"][lang]).grid(
                 row=row, column=0, sticky="w", padx=(0, 10), pady=3)
             widget, var = self._field(frame, decl, value)
-            widget.grid(row=row, column=1, sticky="ew", pady=3)
+            # 伸ばすのは文字列と選択肢だけ。数の欄は短いまま左に置く。
+            widget.grid(row=row, column=1, pady=3,
+                        sticky="ew" if decl["type"] in ("str", "choice") else "w")
             self.vars[name] = (decl, var)
             row += 1
-            note = decl["note"]["ja"]
+            note = decl["note"][lang]
             if note:
-                ttk.Label(frame, text=note, style="Sub.TLabel",
-                          wraplength=420, justify="left").grid(
-                    row=row, column=1, sticky="w", pady=(0, 6))
+                label = ttk.Label(frame, text=modtool.by_sentence(note), style="Sub.TLabel",
+                                  wraplength=420, justify="left")
+                label.grid(row=row, column=1, sticky="w", pady=(0, 2))
+                notes.append(label)
                 row += 1
             # 既定値を必ず見せる。
             # 「元に戻したい」ときに何に戻すのかが分かるように。
-            # 表示名のある選択肢は、欄と同じ表示名で見せる（値の綴りと見比べさせない）。
-            default_text = repr(decl["default"])
-            if decl["type"] == "choice" and \
-                    C.choice_text(decl, decl["default"]) != str(decl["default"]):
-                default_text = C.choice_text(decl, decl["default"])
-            ttk.Label(frame, text="既定: " + default_text,
-                      style="Faint.TLabel").grid(row=row, column=1, sticky="w")
+            # 書き方は同梱の設定画面と揃える（真偽は ON / OFF、空は（空）、選択肢は表示名）。
+            ttk.Label(frame, text=t("既定: {value}", value=modtool.shown(self._default_text(decl), decl)),
+                      style="Faint.TLabel").grid(row=row, column=1, sticky="w", pady=(0, 8))
             row += 1
 
         frame.columnconfigure(1, weight=1)
         bar = ttk.Frame(outer)
-        bar.grid(row=1, column=0, columnspan=2, sticky="e", pady=(12, 0))
-        ttk.Button(bar, text="既定に戻す", command=self._reset).pack(side="left", padx=4)
-        ttk.Button(bar, text="キャンセル", command=self._close).pack(side="left", padx=4)
-        ttk.Button(bar, text="OK", command=self._ok).pack(side="left")
+        bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        # 並びと色は同梱の設定画面と揃える（書き込む操作に色を持たせ、右に寄せる）。
+        ttk.Button(bar, text=t("既定に戻す"), command=self._reset).pack(side="left")
+        ttk.Label(bar, text=t("次にゲームを起動したときから効きます"),
+                  style="Faint.TLabel").pack(side="left", padx=12)
+        ttk.Button(bar, text=t("キャンセル"), command=self._close).pack(side="right")
+        ttk.Button(bar, text=t("保存"), style="Accent.TButton", command=self._ok).pack(
+            side="right", padx=6)
 
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Escape>", lambda _e: self._close())
@@ -1384,21 +1546,37 @@ class SettingsDialog(tk.Toplevel):
         update_config(settings_window=self.geometry())
         self.destroy()
 
+    def _default_text(self, decl):
+        """欄と「既定:」に出す既定値。文字列の既定値は MOD の表で画面の言語に引く（無ければ原文）。
+
+        MOD は既定値と同じ文字列をゲームの言語で出す（`DEFAULT_… = i18n.mark(…)` と比べて `t()` で引く）ので、
+        英語の画面で日本語の既定値を見せると、ゲームに出る文と食い違う。
+        保存する値は原文のまま（`_ok` が欄の訳を原文へ戻す）。日本語の画面では原文がそのまま出る。
+        """
+        default = decl["default"]
+        if decl["type"] != "str" or not isinstance(default, str) or self.tr is None:
+            return default
+        return self.tr.lookup(default)
+
     def _field(self, parent, decl, value):
         kind = decl["type"]
+        if kind == "str" and value == decl["default"]:
+            value = self._default_text(decl)
         if kind == "bool":
             var = tk.BooleanVar(value=bool(value))
             return ttk.Checkbutton(parent, variable=var), var
         if kind == "choice":
             # 欄には表示名（`value_labels`）を出す。値へ戻すのは `_ok` の `choice_value`。
-            var = tk.StringVar(value=C.choice_text(decl, value))
+            var = tk.StringVar(value=C.choice_text(decl, value, self.lang))
             box = ttk.Combobox(parent, textvariable=var, state="readonly",
-                               values=[C.choice_text(decl, v) for v in decl["values"]])
+                               values=[C.choice_text(decl, v, self.lang) for v in decl["values"]])
             return box, var
         # int / float / str。
         # int / float の空欄は「未指定」（allow_null の設定で許される）。
         # str の空欄は**空文字列という値**（`_ok` を参照）。
         var = tk.StringVar(value="" if value is None else str(value))
+        if kind in ("int", "float"):
+            return ttk.Entry(parent, textvariable=var, width=14), var
         return ttk.Entry(parent, textvariable=var), var
 
     def _reset(self) -> None:
@@ -1407,8 +1585,9 @@ class SettingsDialog(tk.Toplevel):
             if decl["type"] == "bool":
                 var.set(bool(default))
             elif decl["type"] == "choice":
-                var.set(C.choice_text(decl, default))
+                var.set(C.choice_text(decl, default, self.lang))
             else:
+                default = self._default_text(decl)
                 var.set("" if default is None else str(default))
 
     def _ok(self) -> None:
@@ -1416,7 +1595,10 @@ class SettingsDialog(tk.Toplevel):
         for name, (decl, var) in self.vars.items():
             raw = var.get()
             if decl["type"] == "choice":
-                raw = C.choice_value(decl, raw)
+                raw = C.choice_value(decl, raw, self.lang)
+            elif decl["type"] == "str" and raw == self._default_text(decl):
+                # 欄に出した既定値の訳は、既定値（原文）として扱う（書かない）
+                raw = decl["default"]
             if isinstance(raw, str) and raw.strip() == "" \
                     and decl["type"] != "str":
                 # 空欄 = 未指定。
@@ -1425,15 +1607,15 @@ class SettingsDialog(tk.Toplevel):
                 # None に変えると coerce が「null は許されていない」で弾き、
                 # 既定が空の欄は未編集で OK を押しただけでエラーになる。
                 raw = None
-            ok, value, why = C.coerce(decl, raw)
+            ok, value, why = C.coerce(decl, raw, shown=True)
             if not ok:
-                bad.append("{}: {}".format(C.full_label(decl), why))
+                bad.append("{}: {}".format(C.full_label(decl, self.lang), why))
                 continue
             # 既定と同じなら書かない（上記の docstring 参照）。
             if value != decl["default"]:
                 chosen[name] = value
         if bad:
-            messagebox.showerror("値が不正です", "\n".join(bad), parent=self)
+            messagebox.showerror(t("値が不正です"),"\n".join(bad), parent=self)
             return
         self.result = chosen
         self._close()
@@ -1453,9 +1635,9 @@ class ReleaseNotesDialog(tk.Toplevel):
     def __init__(self, master: tk.Misc, notes: list[dict]):
         super().__init__(master)
         if len(notes) == 1:
-            self.title("{} の更新内容".format(notes[0]["tag"]))
+            self.title(t("{tag} の更新内容", tag=notes[0]["tag"]))
         else:
-            self.title("{} から {} までの更新内容".format(notes[-1]["tag"], notes[0]["tag"]))
+            self.title(t("{first} から {last} までの更新内容", first=notes[-1]["tag"], last=notes[0]["tag"]))
         self.configure(background=PALETTE["bg"])
         self.transient(master)
         self.url = notes[0]["url"]
@@ -1504,21 +1686,25 @@ class ReleaseNotesDialog(tk.Toplevel):
         text.tag_configure("bold", font=bold)
         text.tag_configure("code", foreground=PALETTE["text_sub"],
                            background=PALETTE["raised"])
+        # 日本語は字で、ほかの言語は語の切れ目で折り返す（一覧の説明欄と同じ。`App._build_info`）。
+        # 版ごとに選んだ言語が違うことがあるので、窓全体でなく版の文に tag で掛ける。
+        text.tag_configure("words", wrap="word")
 
         for note in notes:
+            extra = ("words",) if note.get("lang", "ja") != modtool.SOURCE_LANG else ()
             for chunk, tags in markdown_runs(note["body"]):
-                text.insert("end", chunk, tags)
+                text.insert("end", chunk, tags + extra)
             text.insert("end", "\n", ("gap",))
         text.configure(state="disabled")
         self.text = text
 
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(bar, text="GitHub の Release と同じ内容です",
+        ttk.Label(bar, text=t("GitHub の Release と同じ内容です"),
                   style="Faint.TLabel").pack(side="left")
-        ttk.Button(bar, text="閉じる", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text=t("閉じる"), command=self.destroy).pack(side="right")
         if self.url:
-            ttk.Button(bar, text="GitHub で開く", command=self._open).pack(
+            ttk.Button(bar, text=t("GitHub で開く"), command=self._open).pack(
                 side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda _e: self.destroy())
@@ -1615,43 +1801,49 @@ class Tooltip:
 class App(ttk.Frame):
     # (キー, 見出し, 幅, 寄せ, 伸ばすか)「有効」はここに無い。
     # チェックは絵なので、Treeview で絵を置ける唯一の列（一番左の #0）に入れる。
+    # 見出しは日本語の原文。出す所で `t()` に通す。
     COLUMNS = (
-        ("order", "順", 40, "center", False),
-        ("kind", "種別", 56, "center", False),
-        ("name_ja", "Name（日本語）", 200, "w", True),
+        ("order", i18n.mark("順"), 40, "center", False),
+        ("kind", i18n.mark("種別"), 56, "center", False),
+        ("name_ja", i18n.mark("名前"), 230, "w", True),
+        # 設定の有無と前回の結果は名前のすぐ右に置く。一覧が狭いと右の列から
+        # 枠の外へ出るので、切れてよい列（フォルダ名・版・作者）を右へ寄せる。
+        ("cfg", i18n.mark("設定"), 44, "center", False),
+        ("state", i18n.mark("前回"), 64, "center", False),
         # 英名（mod.json の name.en）ではなくフォルダ名を出す。ログ・
         # load_order.json・`after` の宣言はどれもフォルダ名で書かれるので、
         # 一覧と突き合わせるときはこちらのほうが役に立つ。英名は検索
         # （`_matches`）と mod.json には残っている。
-        ("dir", "フォルダ名", 200, "w", True),
-        ("cfg", "設定", 44, "center", False),
-        ("version", "Ver", 46, "center", False),
-        ("author", "Author", 120, "w", False),
-        ("state", "前回", 76, "center", False),
+        ("dir", i18n.mark("フォルダ名"), 170, "w", True),
+        ("version", i18n.mark("版"), 40, "center", False),
+        ("author", i18n.mark("作者"), 110, "w", False),
     )
+
+    #: 名前の列をこれより狭くしない。一覧を狭めたときに名前が1文字幅まで潰れるのを止める。
+    NAME_MIN = 150
 
     # 列に指したときに出す説明。
     # 記号だけの列（有効・設定）は、意味と「押せる」ことの両方を書く
     # ― 見出しの文字数では入りきらない。
     COLUMN_HELP = {
-        "on": "この MOD を適用するかどうか。クリックで切り替え（Space キーでも同じ）",
-        "order": "上から適用される順番。無効なものには番号を振りません",
-        "kind": "修正 = 本体の挙動を直す ／ 計測 = 読み取り専用の記録（開発者向け）\n"
-                "追加 = 新しい機能 ／ 取込済 = 本体か別の MOD が同じ修正を取り込んだもの\n"
-                "基盤 = 他より先に動く土台 ／ 開発中 = 未公開（手元だけ）",
-        "name_ja": "行をドラッグすると適用順を変えられます",
-        "dir": "MOD の実体（runtime\\mods\\ のフォルダ名）。ログや load_order.json は\n"
-               "この名前で書かれます。行をドラッグすると適用順を変えられます",
-        "cfg": "● = 既定から変更あり ／ ○ = 既定のまま。クリックで設定を開きます\n"
-               "（印が無い MOD は、変更できる設定を持っていません）",
-        "version": "mod.json に書かれた版",
-        "author": "mod.json に書かれた作者",
-        "state": "前回の注入の結果。「適用」以外だった行は赤で出ます",
+        "on": i18n.mark("この MOD を適用するかどうか。クリックで切り替え（Space キーでも同じ）"),
+        "order": i18n.mark("適用される順番"),
+        "kind": i18n.mark("修正 = 本体の挙動を直す ／ 計測 = 読み取り専用の記録（開発者向け）\n"
+                          "追加 = 新しい機能 ／ 取込済 = 本体か別の MOD が同じ修正を取り込んだもの\n"
+                          "基盤 = 他より先に動く土台 ／ 開発中 = 未公開（手元だけ）"),
+        "name_ja": i18n.mark("行をドラッグすると適用順を変えられます"),
+        "dir": i18n.mark("ログに出る MOD の名前"),
+        "cfg": i18n.mark("● 変更あり ／ ○ 既定のまま。クリックで設定を開く"),
+        "version": i18n.mark("mod.json に書かれた版"),
+        "author": i18n.mark("mod.json に書かれた作者"),
+        "state": i18n.mark("前回の注入の結果。「適用」以外だった行は赤で出ます"),
     }
 
     # 絞り込みの種類。
     # 並び順は「よく使う順」。
-    FILTERS = ("すべて", "有効のみ", "無効のみ", "前回失敗", "設定あり")
+    # 値は日本語の原文で、絞り込みの判定（`_filter_key`）もこの字で行う。欄に出すのは `t()` に通した字。
+    FILTERS = (i18n.mark("すべて"), i18n.mark("有効のみ"), i18n.mark("無効のみ"),
+               i18n.mark("前回失敗"), i18n.mark("設定あり"))
 
     def __init__(self, master: tk.Tk) -> None:
         super().__init__(master, padding=10)
@@ -1677,7 +1869,7 @@ class App(ttk.Frame):
         # 絞り込みの条件。
         # widget より先に作る（`_build` の中で参照する）。
         self.query = tk.StringVar()
-        self.filter_mode = tk.StringVar(value=self.FILTERS[0])
+        self.filter_mode = tk.StringVar(value=t(self.FILTERS[0]))
         # メニューのチェックの見た目。
         # 実体は `self.debug_mode` の方で、こちらは表示専用（`reload` が毎回
         # `set` で揃える）。
@@ -1697,13 +1889,22 @@ class App(ttk.Frame):
         # 次に開いたときに画面いっぱいの「普通の窓」になってしまうので分けて持つ。
         self.geom = master.geometry()
 
-        # 改名した MOD の古いフォルダは一覧を読む前に消す。
+        # 改名した MOD とローダに取り込んだ MOD の古いフォルダは一覧を読む前に消す。
         # 前の版の GUI の「更新」と、zip の手での展開は古いフォルダを残すので、ここで片付ける。
         dropped = ml.drop_renamed(MODS_DIR)
         self._build()
         self.reload()
         if dropped:
-            self._set_status("名前の変わった MOD の古いフォルダを消しました: {}".format("、".join(dropped)))
+            absorbed = [name for name in dropped if name in ml.ABSORBED_MODS]
+            renamed = [name for name in dropped if name not in ml.ABSORBED_MODS]
+            notes = []
+            if renamed:
+                notes.append(t("名前の変わった MOD の古いフォルダを消しました: {names}",
+                               names=t(LIST_SEP).join(renamed)))
+            if absorbed:
+                notes.append(t("ローダに取り込んだ MOD のフォルダを消しました: {names}",
+                               names=t(LIST_SEP).join(absorbed)))
+            self._set_status(" / ".join(notes))
         threading.Thread(target=self._check_update, daemon=True).start()
         threading.Thread(target=self._check_notes, args=(read_config(),),
                          daemon=True).start()
@@ -1723,7 +1924,7 @@ class App(ttk.Frame):
         head.pack(fill="x")
         ttk.Label(head, text="Instantale ModLoader",
                   style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="上から順に適用されます（行をドラッグして並べ替え）",
+        ttk.Label(head, text=t("上から順に適用。行のドラッグで並べ替え"),
                   style="Sub.TLabel").pack(side="left", padx=(12, 0))
         # 新しい版が在るときだけ pack する（`_drain_events` の "update"）。
         self.update_btn = ttk.Button(head, command=self._update)
@@ -1732,17 +1933,19 @@ class App(ttk.Frame):
         # MOD が 30 個を超えると、上から目で追うしか無くなる。
         filters = ttk.Frame(self)
         filters.pack(fill="x", pady=(10, 0))
-        ttk.Label(filters, text="検索", style="Sub.TLabel").pack(side="left")
+        ttk.Label(filters, text=t("検索"), style="Sub.TLabel").pack(side="left")
         entry = ttk.Entry(filters, textvariable=self.query, width=28)
         entry.pack(side="left", padx=(6, 0))
         entry.bind("<Escape>", lambda _e: self.clear_filter())
         self.search_entry = entry
-        ttk.Label(filters, text="表示", style="Sub.TLabel").pack(
+        ttk.Label(filters, text=t("表示"), style="Sub.TLabel").pack(
             side="left", padx=(16, 0))
+        modes = [t(mode) for mode in self.FILTERS]
+        # 幅は字数で決まる。訳の長い言語では一番長い条件が収まるまで広げる（日本語は 10 に収まる）
         ttk.Combobox(filters, textvariable=self.filter_mode, state="readonly",
-                     values=list(self.FILTERS), width=10).pack(
+                     values=modes, width=max(10, max(len(mode) for mode in modes) + 1)).pack(
             side="left", padx=(6, 0))
-        ttk.Button(filters, text="解除", width=6,
+        ttk.Button(filters, text=t("解除"), width=6,
                    command=self.clear_filter).pack(side="left", padx=(8, 0))
         self.count_label = ttk.Label(filters, text="", style="Faint.TLabel")
         self.count_label.pack(side="left", padx=(12, 0))
@@ -1775,15 +1978,20 @@ class App(ttk.Frame):
         self.tree = ttk.Treeview(body, columns=[c[0] for c in self.COLUMNS],
                                  show="tree headings", selectmode="browse",
                                  height=15)
-        self.tree.heading("#0", text="有効", anchor="center")
+        self.tree.heading("#0", text=t("有効", _ctx="列"), anchor="center")
         self.tree.column("#0", width=52, minwidth=52, stretch=False,
                          anchor="center")
+        # 見出しの字が列の幅より広い言語では、字が収まる幅まで広げる（日本語の見出しは元の幅に収まる）。
+        heading_font = tkfont.nametofont("TkHeadingFont")
         for key, title, width, anchor, stretch in self.COLUMNS:
             # 見出しは中身と同じ側に寄せる。
             # ttk の既定は中央なので、左寄せの列（名前・作者）で見出しだけが中に浮いて、
             # 列の切れ目が読めなくなる。
+            title = t(title)
+            width = max(width, heading_font.measure(title) + 16)
             self.tree.heading(key, text=title, anchor=anchor)
             self.tree.column(key, width=width, anchor=anchor, stretch=stretch)
+        self.tree.column("name_ja", minwidth=self.NAME_MIN)
         # 無効な行は灰色にする。
         # チェックだけだと、一覧を眺めたときに「効いていない
         # mod がある」ことに気付きにくい。
@@ -1844,16 +2052,16 @@ class App(ttk.Frame):
         # このウィンドウで押すものの中で、これだけが「実際にゲームが変わる」操作。
         # 他と同じ濃さで並べると毎回探すことになるので、
         # 色を持たせて1つだけ立たせる。
-        self.launch_btn = ttk.Button(foot, text="MOD を注入してゲームを起動",
+        self.launch_btn = ttk.Button(foot, text=t("MOD を注入してゲームを起動"),
                                      style="Accent.TButton", command=self.launch)
         self.launch_btn.pack(side="left")
-        self.unload_btn = ttk.Button(foot, text="MOD を外す", command=self.unload)
+        self.unload_btn = ttk.Button(foot, text=t("MOD を外す"), command=self.unload)
         self.unload_btn.pack(side="left", padx=6)
         # 保存は一覧の脇ではなく起動の隣に置く。
         # 「並べ替えて、保存して、起動する」が一続きの流れなので、
         # 最後の2つが同じ場所にある方が追える。
         # 押せるかどうかが未保存の有無をそのまま表す（`_update_actions`）。
-        self.save_btn = ttk.Button(foot, text="保存", command=self.save)
+        self.save_btn = ttk.Button(foot, text=t("保存"), command=self.save)
         self.save_btn.pack(side="left")
         self.status_label = ttk.Label(foot, text="", style="Sub.TLabel")
         self.status_label.pack(side="left", padx=10)
@@ -1880,8 +2088,22 @@ class App(ttk.Frame):
 
     # -- MOD 情報（右の枠）--------------------------------------------------
     INFO_WIDTH = 430          # 初めて開いたときの幅
+    TOGGLE_IDLE = i18n.mark("有効 / 無効")    # 何も選んでいないときの切り替えボタンの字（出す所で t()）
     INFO_MIN = 260            # これより狭いと中身が読めなくなる
     LIST_MIN = 420            # 一覧側にも同じだけ最低限を残す
+
+    @staticmethod
+    def _button_width(texts, source_width: int) -> int:
+        """ボタンの幅（`ttk.Button` の `width`。平均の字幅の数）。
+
+        日本語の画面では `source_width` のまま。ほかの言語では字の幅から決める
+        （日本語に合わせた幅のままだと、英語では右の枠の一行が枠より広くなり右端が切れた）。
+        """
+        if modtool.label_lang() == modtool.SOURCE_LANG:
+            return source_width
+        font = tkfont.nametofont("TkDefaultFont")
+        unit = font.measure("0") or 1
+        return max(math.ceil(font.measure(text) / unit) for text in texts) + 1
 
     def _build_info(self, parent) -> None:
         """選んでいる mod の情報を出す枠。
@@ -1898,22 +2120,27 @@ class App(ttk.Frame):
         # 手が行き来する。
         top = ttk.Frame(info)
         top.pack(fill="x")
-        self.info_toggle = ttk.Button(top, text="有効 / 無効", width=11,
-                                      command=self._toggle)
+        # 字は選んだ行に合わせて「無効にする」「有効にする」に替える（`_show_detail`）。
+        # 幅は3つの字の最長に揃える（替わるたびに右の並びが動かないように）。
+        self.info_toggle = ttk.Button(
+            top, text=t(self.TOGGLE_IDLE), command=self._toggle,
+            width=self._button_width((t(self.TOGGLE_IDLE), t("有効にする"), t("無効にする")), 11))
         self.info_toggle.pack(side="left")
-        ttk.Label(top, text="位置", style="Group.TLabel").pack(
+        ttk.Label(top, text=t("位置"), style="Group.TLabel").pack(
             side="left", padx=(14, 5))
         self.info_move = []
-        # 横に並べるので字は矢印だけにする。何をするかは指せば出る
-        # （`Tooltip`）。同じ操作はメニューにも語で載っている。
+        # 1つずつ動かす方は矢印だけにする。何をするかは指せば出る（`Tooltip`）。
+        # 端まで送る方は語で書く（⤒ ⤓ はこの書体だと潰れて読めなかった）。
         for label, tip, command in (
-                ("▲", "1つ上へ", lambda: self._move(-1)),
-                ("▼", "1つ下へ", lambda: self._move(1)),
-                ("⤒", "一番上へ", lambda: self._move_to(0)),
-                ("⤓", "一番下へ", lambda: self._move_to(-1))):
-            button = ttk.Button(top, text=label, width=3, command=command)
+                ("▲", i18n.mark("1つ上へ"), lambda: self._move(-1)),
+                ("▼", i18n.mark("1つ下へ"), lambda: self._move(1)),
+                (i18n.mark("先頭へ"), i18n.mark("一番上へ"), lambda: self._move_to(0)),
+                (i18n.mark("末尾へ"), i18n.mark("一番下へ"), lambda: self._move_to(-1))):
+            label = t(label)
+            button = ttk.Button(top, text=label, command=command,
+                                width=3 if len(label) == 1 else self._button_width((label,), 6))
             button.pack(side="left", padx=1)
-            Tooltip(button, tip)
+            Tooltip(button, t(tip))
             self.info_move.append(button)
 
         self.info_name = ttk.Label(info, text="", style="InfoName.TLabel",
@@ -1926,19 +2153,19 @@ class App(ttk.Frame):
         # フォルダ名は読み取り専用の入力欄にする。ログ・load_order.json・
         # `after` の宣言はどれもフォルダ名で書かれるので、**選んで写せる**のが
         # 効く（ラベルだと写せない）。
-        ttk.Label(info, text="フォルダ名", style="Group.TLabel").pack(
+        ttk.Label(info, text=t("フォルダ名"), style="Group.TLabel").pack(
             anchor="w", pady=(12, 2))
         line = ttk.Frame(info)
         line.pack(fill="x")
         self.info_dir = ttk.Entry(line, state="readonly")
         self.info_dir.pack(side="left", fill="x", expand=True)
-        self.info_open = ttk.Button(line, text="開く", width=5,
+        self.info_open = ttk.Button(line, text=t("開く"), width=5,
                                     command=self.open_mod_dir)
         self.info_open.pack(side="left", padx=(6, 0))
 
         # 「設定…」は1つ。`mod.json` に "tool" を宣言した MOD では、
         # 宣言の設定ダイアログではなく同梱の設定画面を開く（`_edit_settings`）。
-        self.info_cfg = ttk.Button(info, text="設定…", width=12,
+        self.info_cfg = ttk.Button(info, text=t("設定…"), width=12,
                                    command=self._edit_settings)
         self.info_cfg.pack(anchor="w", pady=(12, 0))
 
@@ -1946,7 +2173,7 @@ class App(ttk.Frame):
         # ように見える。折返し幅は枠に追従させる（`_build_info` の外で
         # 幅が決まるので、決め打ちにすると狭いときに右端が切れる）。
         self.info_hint = ttk.Label(
-            info, text="そのほかの操作は、一覧の行を右クリック、または上のメニュー",
+            info, text=t("ほかの操作は行の右クリックかメニューから"),
             style="Faint.TLabel", justify="left")
         self.info_hint.pack(anchor="w", fill="x", pady=(8, 0))
         info.bind("<Configure>", self._fit_hint)
@@ -1955,9 +2182,9 @@ class App(ttk.Frame):
         meta.pack(fill="x", pady=(12, 0))
         meta.columnconfigure(1, weight=1)
         self.info_meta = {}
-        for row, (key, title) in enumerate((("author", "作者"),
-                                            ("version", "バージョン"))):
-            ttk.Label(meta, text=title, style="Group.TLabel", width=10).grid(
+        for row, (key, title) in enumerate((("author", i18n.mark("作者")),
+                                            ("version", i18n.mark("バージョン")))):
+            ttk.Label(meta, text=t(title), style="Group.TLabel", width=10).grid(
                 row=row, column=0, sticky="w", pady=1)
             value = ttk.Label(meta, text="", style="Sub.TLabel")
             value.grid(row=row, column=1, sticky="w", pady=1)
@@ -1965,13 +2192,14 @@ class App(ttk.Frame):
 
         head = ttk.Frame(info)
         head.pack(fill="x", pady=(14, 3))
-        ttk.Label(head, text="説明", style="Group.TLabel").pack(side="left")
-        # 英文は既定で畳む。説明の総量の 7 割近く（実測 9,774 / 14,273 字）が
+        ttk.Label(head, text=t("説明"), style="Group.TLabel").pack(side="left")
+        # もう片方の言語の説明は既定で畳む。説明の総量の 7 割近く（実測 9,774 / 14,273 字）が
         # 英文で、しかも和文の訳なので、常に出すと読む所を探すことになる。
-        # 検索（`_matches`）の対象には残してあるので、英語の語でも見つかる。
+        # 検索（`_matches`）の対象には両方の言語を残してあるので、どちらの語でも見つかる。
+        # 日本語の画面では英文を、ほかの言語の画面では和文を足す（覚えの鍵は前と同じ `show_en`）。
         self.show_en = tk.BooleanVar(value=bool(read_config().get("show_en")))
         self.show_en.trace_add("write", self._on_show_en)
-        ttk.Checkbutton(head, text="English", variable=self.show_en).pack(
+        ttk.Checkbutton(head, text=t("English"), variable=self.show_en).pack(
             side="right")
 
         box = ttk.Frame(info)
@@ -1982,7 +2210,10 @@ class App(ttk.Frame):
         # 書体は明示する。tk.Text の既定は **TkFixedFont**（Windows では
         # ＭＳ ゴシック）で、窓の他の場所とは別の書体になる ― 一番よく読む
         # 場所だけ字面が変わって、読みにくさの元になっていた。
-        self.desc = tk.Text(box, wrap="word", relief="flat", bd=0,
+        # 折り返しは、日本語の画面では字の単位。語の単位だと、和文の中の英字（NPC・MOD）の前後で行が切れる。
+        # ほかの言語の画面では語の単位（字の単位だと英語の語の途中で切れる）。
+        wrap = "char" if modtool.label_lang() == modtool.SOURCE_LANG else "word"
+        self.desc = tk.Text(box, wrap=wrap, relief="flat", bd=0,
                             width=1, height=1, padx=8, pady=6,
                             font="TkDefaultFont",
                             background=PALETTE["surface"],
@@ -2002,6 +2233,9 @@ class App(ttk.Frame):
         self.desc.tag_configure("body", spacing2=3, spacing3=8)
         self.desc.tag_configure("en", foreground=PALETTE["text_sub"],
                                 spacing1=4, spacing2=3, spacing3=8)
+        if wrap != "char":
+            # ほかの言語の画面で足す段は和文なので、字の単位で折り返す
+            self.desc.tag_configure("en", wrap="char")
         self.desc.tag_configure("note", foreground=PALETTE["warn"],
                                 spacing2=3, spacing3=10)
         caption = tkfont.nametofont("TkDefaultFont").copy()
@@ -2099,7 +2333,7 @@ class App(ttk.Frame):
                             mod["author"], mod["desc_ja"], mod["desc_en"])).lower()
             if text not in hay:
                 return False
-        mode = self.filter_mode.get()
+        mode = self._filter_key()
         if mode == "有効のみ":
             return mod["dir"] not in self.disabled
         if mode == "無効のみ":
@@ -2108,24 +2342,24 @@ class App(ttk.Frame):
             result = (self.status.get("mods") or {}).get(mod["dir"], "")
             return bool(result) and result != "ok"
         if mode == "設定あり":
-            return bool(mod["settings"])
+            return bool(mod["settings"] or mod.get("tool"))
         return True
+
+    def _filter_key(self) -> str:
+        """表示条件の欄の字を、日本語の原文（`FILTERS` の値）に戻す。欄には `t()` に通した字が入っている。"""
+        shown = self.filter_mode.get()
+        return next((mode for mode in self.FILTERS if shown in (mode, t(mode))), self.FILTERS[0])
 
     def _visible_mods(self) -> list[dict]:
         """今その順で一覧に並んでいるものだけ。"""
         return [m for m in self.mods if self._matches(m)]
 
     def _filtering(self) -> bool:
-        return bool(self.query.get().strip()) or self.filter_mode.get() != self.FILTERS[0]
+        return bool(self.query.get().strip()) or self._filter_key() != self.FILTERS[0]
 
     def _on_filter_change(self, *_args) -> None:
         keep = self.tree.selection()
         self._refresh(keep=keep[0] if keep else None)
-        if self._filtering():
-            self._set_status("{} 個中 {} 個を表示しています（絞り込み中）".format(
-                len(self._known_mods()), self.shown_count))
-        else:
-            self._set_status("絞り込みを解除しました")
 
     def focus_search(self) -> None:
         self.search_entry.focus_set()
@@ -2135,7 +2369,7 @@ class App(ttk.Frame):
         """検索語と表示条件を戻す。どちらも既定なら何もしない。"""
         if not self._filtering():
             return
-        self.filter_mode.set(self.FILTERS[0])
+        self.filter_mode.set(t(self.FILTERS[0]))
         self.query.set("")          # 2つ目の書き換えで `_on_filter_change` が走る
 
     def _tip_for(self, event: tk.Event) -> str:
@@ -2147,8 +2381,8 @@ class App(ttk.Frame):
         # cell ではなく "tree" として来るが、見出しの上では "heading" になるので、
         # 列番号でも見る。
         if region == "tree" or self.tree.identify_column(event.x) == "#0":
-            return self.COLUMN_HELP["on"]
-        return self.COLUMN_HELP.get(self._column_key(event.x), "")
+            return t(self.COLUMN_HELP["on"])
+        return t(self.COLUMN_HELP.get(self._column_key(event.x), ""))
 
     # -- メニュー ------------------------------------------------------------
     # 一覧の脇から外した操作の行き先。
@@ -2169,72 +2403,82 @@ class App(ttk.Frame):
         bar = tk.Menu(master, tearoff=0)
 
         m_file = tk.Menu(bar, tearoff=0)
-        m_file.add_command(label="MOD を追加…", accelerator="Ctrl+O",
+        m_file.add_command(label=t("MOD を追加…"), accelerator="Ctrl+O",
                            command=self.add_mod)
         m_file.add_separator()
-        m_file.add_command(label="保存", accelerator="Ctrl+S", command=self.save)
-        m_file.add_command(label="再読み込み", accelerator="F5",
+        m_file.add_command(label=t("保存"), accelerator="Ctrl+S", command=self.save)
+        m_file.add_command(label=t("読み直す"), accelerator="F5",
                            command=self.reload_from_disk)
         m_file.add_separator()
-        m_file.add_command(label="ゲームの場所を設定…", command=self.choose_game)
+        m_file.add_command(label=t("ゲームの場所を設定…"), command=self.choose_game)
         m_file.add_separator()
-        m_file.add_command(label="終了", command=self._on_close)
-        bar.add_cascade(label="ファイル", menu=m_file)
+        m_file.add_command(label=t("終了"), command=self._on_close)
+        bar.add_cascade(label=t("ファイル"), menu=m_file)
 
         # 開いた瞬間に押せる項目を揃える（postcommand）。
         # 選択が変わるたびに更新すると、
         # 見ていないメニューのために毎回書き換えることになる。
         self.mod_menu = tk.Menu(bar, tearoff=0, postcommand=self._sync_mod_menu)
-        self.mod_menu.add_command(label="有効 / 無効", accelerator="Space",
+        self.mod_menu.add_command(label=t("有効 / 無効"), accelerator="Space",
                                   command=self._toggle)
-        self.mod_menu.add_command(label="全て有効にする", command=self._enable_all)
-        self.mod_menu.add_command(label="設定…", accelerator="Enter",
+        self.mod_menu.add_command(label=t("すべて有効にする"), command=self._enable_all)
+        self.mod_menu.add_command(label=t("設定…"), accelerator="Enter",
                                   command=self._edit_settings)
         self.mod_menu.add_separator()
-        self.mod_menu.add_command(label="一番上へ", command=lambda: self._move_to(0))
-        self.mod_menu.add_command(label="上へ", command=lambda: self._move(-1))
-        self.mod_menu.add_command(label="下へ", command=lambda: self._move(1))
-        self.mod_menu.add_command(label="一番下へ", command=lambda: self._move_to(-1))
+        self.mod_menu.add_command(label=t("先頭へ"), command=lambda: self._move_to(0))
+        self.mod_menu.add_command(label=t("上へ"), command=lambda: self._move(-1))
+        self.mod_menu.add_command(label=t("下へ"), command=lambda: self._move(1))
+        self.mod_menu.add_command(label=t("末尾へ"), command=lambda: self._move_to(-1))
         self.mod_menu.add_separator()
-        self.mod_menu.add_command(label="この MOD のフォルダを開く",
+        self.mod_menu.add_command(label=t("MOD のフォルダを開く"),
                                   command=self.open_mod_dir)
-        self.mod_menu.add_command(label="mods/ フォルダを開く",
+        self.mod_menu.add_command(label=t("mods フォルダを開く"),
                                   command=self.open_mods_dir)
         bar.add_cascade(label="MOD", menu=self.mod_menu)
 
         m_run = tk.Menu(bar, tearoff=0)
-        m_run.add_command(label="MOD を注入してゲームを起動", accelerator="F9",
+        m_run.add_command(label=t("MOD を注入してゲームを起動"), accelerator="F9",
                           command=self.launch)
-        m_run.add_command(label="MOD を外す", command=self.unload)
+        m_run.add_command(label=t("MOD を外す"), command=self.unload)
         m_run.add_separator()
         # 失敗したときの案内文が out/bootstrap.log を指すのに、
         # そこへ行く手段がどこにも無かった。
-        m_run.add_command(label="out/ フォルダを開く（ログ。消してよい）",
+        m_run.add_command(label=t("ログのフォルダを開く"),
                           command=self.open_out_dir)
         # 「out/ を消してください」と案内できるのは、
         # 消えては困るものが別に置いてあると示せるときだけ。
         # 開く手段もここに並べておく。
-        m_run.add_command(label="state/ フォルダを開く（MOD の記録。消すと巻き戻る）",
+        m_run.add_command(label=t("MOD の記録のフォルダを開く"),
                           command=self.open_state_dir)
         m_run.add_separator()
         # 絞り込み（`FILTERS`）ではなくメニューに置く。
         # あちらは「表示だけ」の条件で揃えてあり、
         # 注入する中身まで変わる項目を混ぜると意味が濁る。
-        m_run.add_checkbutton(label="デバッグモード（開発者向けの MOD を使う）",
+        m_run.add_checkbutton(label=t("デバッグモード"),
                               variable=self.debug_var,
                               command=self._toggle_debug_mode)
         # 切ると注入をまたいでログが積み上がる。
         # 複数回のプレイを追う検証で要る。
-        m_run.add_checkbutton(label="注入のたびにログを新しくする",
+        m_run.add_checkbutton(label=t("注入のたびにログを新しくする"),
                               variable=self.log_rotate_var,
                               command=self._toggle_log_rotate)
-        bar.add_cascade(label="実行", menu=m_run)
+        bar.add_cascade(label=t("実行"), menu=m_run)
 
         # 更新の直後に出る窓（`_check_notes`）を閉じた後で、もう一度読むための口。
         m_help = tk.Menu(bar, tearoff=0)
-        m_help.add_command(label="このバージョンの更新内容…", command=self.show_notes)
-        m_help.add_command(label="GitHub を開く", command=self.open_github)
-        bar.add_cascade(label="ヘルプ", menu=m_help)
+        m_help.add_command(label=t("このバージョンの更新内容…"), command=self.show_notes)
+        m_help.add_command(label=t("GitHub を開く"), command=self.open_github)
+        bar.add_cascade(label=t("ヘルプ"), menu=m_help)
+
+        # 選ぶとウィンドウを開き直す（組んだ画面の字を後から全部差し替える口が無いため）。
+        self.language_var = tk.StringVar(value=chosen_language(read_config()))
+        m_lang = tk.Menu(bar, tearoff=0)
+        for code, label in LANGUAGE_CHOICES:
+            # 言語の名前はその言語の字のまま出す（`English` は説明欄のチェックの原文で、訳すと `Japanese` になる）
+            m_lang.add_radiobutton(label=t(label) if code == LANGUAGE_GAME else label, value=code,
+                                   variable=self.language_var,
+                                   command=self._switch_language)
+        bar.add_cascade(label=LANGUAGE_MENU, menu=m_lang)
 
         master.configure(menu=bar)
 
@@ -2258,29 +2502,30 @@ class App(ttk.Frame):
         `_build_menu` と一緒には作れない）。
         """
         self.row_menu = tk.Menu(self.tree, tearoff=0)
-        self.row_menu.add_command(label="有効 / 無効", command=self._toggle)
-        self.row_menu.add_command(label="設定…", command=self._edit_settings)
+        self.row_menu.add_command(label=t("有効 / 無効"), command=self._toggle)
+        self.row_menu.add_command(label=t("設定…"), command=self._edit_settings)
         self.row_menu.add_separator()
-        self.row_menu.add_command(label="一番上へ", command=lambda: self._move_to(0))
-        self.row_menu.add_command(label="一番下へ", command=lambda: self._move_to(-1))
+        self.row_menu.add_command(label=t("先頭へ"), command=lambda: self._move_to(0))
+        self.row_menu.add_command(label=t("末尾へ"), command=lambda: self._move_to(-1))
         self.row_menu.add_separator()
-        self.row_menu.add_command(label="フォルダを開く", command=self.open_mod_dir)
+        self.row_menu.add_command(label=t("フォルダを開く"), command=self.open_mod_dir)
         # 記録は MOD のフォルダではなく `state/` に在り、名前もフォルダ名と違う
         # （`320_guild_adventurer_recruit` → `adventurer_recruit`）。探さずに行けるように。
-        self.row_menu.add_command(label="state/ を開く", command=self.open_mod_state)
+        self.row_menu.add_command(label=t("記録を開く"), command=self.open_mod_state)
 
     def _sync_mod_menu(self) -> None:
         """メニューバーの「MOD」を開く直前に、押せる項目だけを押せる状態にする。"""
         mod = self._selected()
         picked = "normal" if mod else "disabled"
-        for label in ("有効 / 無効", "一番上へ", "上へ", "下へ", "一番下へ",
-                      "この MOD のフォルダを開く"):
-            self.mod_menu.entryconfigure(label, state=picked)
+        for label in (i18n.mark("有効 / 無効"), i18n.mark("先頭へ"), i18n.mark("上へ"), i18n.mark("下へ"),
+                      i18n.mark("末尾へ"), i18n.mark("MOD のフォルダを開く")):
+            # 項目は字で引くので、作るときと同じく訳した字で指す
+            self.mod_menu.entryconfigure(t(label), state=picked)
         self.mod_menu.entryconfigure(
-            "設定…",
-            state="normal" if (mod and mod["settings"]) else "disabled")
+            t("設定…"),
+            state="normal" if (mod and (mod["settings"] or mod.get("tool"))) else "disabled")
         self.mod_menu.entryconfigure(
-            "全て有効にする", state="normal" if self._off_known() else "disabled")
+            t("すべて有効にする"), state="normal" if self._off_known() else "disabled")
 
     def _on_context(self, event: tk.Event) -> None:
         row = self.tree.identify_row(event.y)
@@ -2293,10 +2538,10 @@ class App(ttk.Frame):
         self.tree.focus(row)
         mod = self._selected()
         self.row_menu.entryconfigure(
-            "設定…",
-            state="normal" if (mod and mod["settings"]) else "disabled")
+            t("設定…"),
+            state="normal" if (mod and (mod["settings"] or mod.get("tool"))) else "disabled")
         self.row_menu.entryconfigure(
-            "state/ を開く",
+            t("記録を開く"),
             state="normal" if (mod and state_targets(mod)) else "disabled")
         try:
             self.row_menu.tk_popup(event.x_root, event.y_root)
@@ -2344,34 +2589,35 @@ class App(ttk.Frame):
         self._update_actions()
 
         known, off = len(self._known_mods()), len(self._off_known())
-        msg = "{} 個の MOD（有効 {} / 無効 {}）".format(known, known - off, off)
+        msg = t("{count} 個の MOD（有効 {on} / 無効 {off}）", count=known, on=known - off, off=off)
         results = self.status.get("mods") or {}
         if results:
             bad = sorted(k for k, v in results.items() if v != "ok")
             ok = len(results) - len(bad)
-            msg += " ｜ 前回の注入: {}/{} 適用".format(ok, len(results))
+            msg += t(" ｜ 前回の注入: {ok}/{total} 適用", ok=ok, total=len(results))
             if bad:
-                msg += "（失敗 {}）".format(len(bad))
+                msg += t("（失敗 {count}）", count=len(bad))
         # 「待たない」と決めた保留（ローダの `settle_deferred`）。
         # 件数だけ出す。
         # 黙って消すと、クラウド実行のときに `102_` などが何も当てていない理由が一覧から読めなくなる ― 失敗ではないので
         # ⚠ には出さない。
         skipped = (self.status.get("patches") or {}).get("skipped") or []
-        if skipped:
-            msg += " ｜ この実行では通らない経路のフック {} 件".format(len(skipped))
+        # フックの数は作る側が見るものなので、デバッグモードのときだけ出す（下の on_demand も同じ）。
+        if skipped and self.debug_mode:
+            msg += t(" ｜ この実行では通らない経路のフック {count} 件", count=len(skipped))
         # 画面を開くまで来ないモジュール宛て（ローダの `ON_DEMAND_MODULES`）。
         # 待ちの途中ではないので「段階適用の途中」にも ⚠ にも出さず、件数だけ出す。
         on_demand = (self.status.get("patches") or {}).get("on_demand") or []
-        if on_demand:
-            msg += " ｜ 画面を開いたときに当たるフック {} 件".format(len(on_demand))
+        if on_demand and self.debug_mode:
+            msg += t(" ｜ 画面を開いたときに当たるフック {count} 件", count=len(on_demand))
         if self.dirty:
-            msg += " ｜ 順序と有効/無効の変更は未保存"
+            msg += t(" ｜ 順序と有効/無効の変更は未保存")
         self._set_status(msg)
         self._show_warnings()
 
     def reload_from_disk(self) -> None:
-        """F5 とメニューの「再読み込み」。未保存の編集があれば先に聞く。"""
-        if self._settle_unsaved("読み直します"):
+        """F5 とメニューの「読み直す」。未保存の編集があれば先に聞く。"""
+        if self._settle_unsaved(i18n.mark("読み直します")):
             self.reload()
 
     def _settle_unsaved(self, doing: str) -> bool:
@@ -2383,10 +2629,10 @@ class App(ttk.Frame):
         """
         if not self.dirty:
             return True
+        # `doing` は日本語の原文（印つきの定数）。文全体を1つの原文にして、動詞だけ訳して埋める
         answer = messagebox.askyesnocancel(
-            "未保存の変更",
-            "順序と有効/無効の変更が未保存です。保存してから{}か？\n"
-            "「いいえ」を選ぶと、変更は失われます。".format(doing))
+            t("未保存の変更"),
+            t("未保存の変更があります。保存してから{doing}か？", doing=t(doing)))
         if answer is None:
             return False
         if answer:
@@ -2410,14 +2656,12 @@ class App(ttk.Frame):
             # まだ待っている対象があるうちは「途中」と言い、
             # 本当に消えた可能性の話は待ちが無くなってからにする。
             if deferred:
-                lines.append(
-                    "注入は段階適用の途中です（未 import のモジュール待ち {} 件、"
-                    "対象が見つからないフック {} 件）。"
-                    "揃うまで数十秒かかります ― 一覧を開き直すと確定した数が出ます"
-                    .format(len(deferred), len(unresolved)))
+                lines.append(t("注入の途中です。数十秒で揃います") + (
+                    t("（未 import のモジュール待ち {deferred} 件、対象が見つからないフック {unresolved} 件）",
+                      deferred=len(deferred), unresolved=len(unresolved)) if self.debug_mode else ""))
             else:
-                lines.append("前回の注入で対象が見つからなかったフック {} 件"
-                             "（ゲームが更新された可能性があります）".format(len(unresolved)))
+                lines.append(t("前回の注入で効かなかった箇所 {count} 件"
+                               "（ゲームが更新された可能性があります）", count=len(unresolved)))
         # 名前は残っているのに効かなくなったもの（ローダの drift.py。詳しくは modloader.log の drift: の行）。
         # 確かめて直すのは作る側なので、デバッグモードのときだけ出す（普段の遊びでは不安を煽るだけ）
         drift = (self.status.get("drift") or {}) if self.debug_mode else {}
@@ -2428,29 +2672,30 @@ class App(ttk.Frame):
         update_shown, update_until = warning_until((update or {}).get("until") or fallback)
         if update and update_shown:
             # 引数の変化が0件でも出す（中身だけの更新でも、前と同じに動くかを確かめる合図）
-            lines.append("ゲームが更新されました（{} から。{} に検出{}）。"
-                         "MOD が前と同じに動くか確かめてください".format(
-                             update.get("since") or "前の版", str(update.get("detected_at") or "?")[:10],
-                             "。" + update_until if update_until else ""))
+            lines.append(t("ゲームが更新されました（{since} から。{detected} に検出{until}）。"
+                           "MOD が前と同じに動くか確かめてください",
+                           since=update.get("since") or t("前の版"),
+                           detected=str(update.get("detected_at") or "?")[:10],
+                           until=t("。{text}", text=update_until) if update_until else ""))
         lost = drift.get("lost") or []
         if lost:
             healed = sum(1 for item in lost if item.get("healed"))
-            lines.append("遊んでいる途中でゲームが関数を差し替え、MOD の処理が外れた箇所 {} 件"
-                         "（うち付け直した {} 件）".format(len(lost), healed))
+            lines.append(t("遊んでいる途中でゲームが関数を差し替え、MOD の処理が外れた箇所 {count} 件"
+                           "（うち付け直した {healed} 件）", count=len(lost), healed=healed))
         signatures = [item for item in drift.get("signatures") or []
                       if warning_until(item.get("until") or fallback)[0]]
         if signatures:
             # 1回の注入で出る変化は同じ recon の比べから来るので、期限は揃っている。早い方を出す
             untils = sorted(text for text in (warning_until(item.get("until") or fallback)[1]
                                               for item in signatures) if text)
-            lines.append("MOD が手を入れている箇所のうち、前の版から引数が変わった・無くなったもの {} 件"
-                         "（MOD が想定どおりに動かないおそれがあります{}）".format(
-                             len(signatures), "。" + untils[0] if untils else ""))
+            lines.append(t("MOD が手を入れている箇所のうち、前の版から引数が変わった・無くなったもの {count} 件"
+                           "（MOD が想定どおりに動かないおそれがあります{until}）",
+                           count=len(signatures), until=t("。{text}", text=untils[0]) if untils else ""))
         rewrites = drift.get("rewrites") or []
         if rewrites:
-            lines.append("前の版では効いていたプロンプトの書き換えが、今の版で効いていない MOD {} 件"
-                         "（ゲームのプロンプトが変わった可能性があります）".format(
-                             len({item.get("label") for item in rewrites})))
+            lines.append(t("前の版では効いていたプロンプトの書き換えが、今の版で効いていない MOD {count} 件"
+                           "（ゲームのプロンプトが変わった可能性があります）",
+                           count=len({item.get("label") for item in rewrites})))
         self.warn.configure(text="\n".join("⚠ " + line for line in lines))
 
     def _refresh(self, keep: str | None = None) -> None:
@@ -2506,20 +2751,22 @@ class App(ttk.Frame):
             # 名前の後ろに取り込まれた版を出す。
             # 行そのものに書くのは、
             # 選ばないと分からない状態にしないため（一覧を眺めるだけで仕分けられる）。
-            # **`mod["name_ja"]` は書き換えない** ― 絞り込みの対象は元の名前のまま。
-            label_ja = mod["name_ja"]
+            # **`mod` の名前は書き換えない** ― 絞り込みの対象は元の名前のまま。
+            # 名前の列（列の鍵は前のまま `name_ja`）には画面の言語の名前を出す。
+            label = mod_title(mod)
             if mod.get("superseded"):
-                label_ja += "　〔{} で本体が取込〕".format(mod["superseded"])
+                label += t("　〔{version} で本体が取込〕", version=mod["superseded"])
             self.tree.insert("", "end", iid=name, tags=tuple(tags),
                              image=self.check_on if on else self.check_off,
-                             values=(n if on else "-", mod["kind"] or "-",
-                                     label_ja, mod["dir"], cfg,
-                                     mod["version"] or "-", mod["author"] or "-",
-                                     RESULT_TEXT.get(result, result or "-")))
+                             values=(n if on else "-", t(mod["kind"]) or "-",
+                                     label, cfg,
+                                     t(RESULT_TEXT[result]) if result in RESULT_TEXT else (result or "-"),
+                                     mod["dir"],
+                                     mod["version"] or "-", mod["author"] or "-"))
         self.shown_count = shown
         if self._filtering():
             self.count_label.configure(
-                text="{} / {} 件".format(shown, len(self._known_mods())))
+                text=t("{shown} / {total} 件", shown=shown, total=len(self._known_mods())))
         else:
             self.count_label.configure(text="")
         if keep and self.tree.exists(keep):
@@ -2547,8 +2794,9 @@ class App(ttk.Frame):
     def _show_detail(self) -> None:
         mod = self._selected()
         if not mod:
-            self.info_name.configure(text="MOD を選んでください")
-            self.info_state.configure(text="一覧の行を選ぶと、ここに出ます")
+            self.info_name.configure(text=t("MOD を選んでください"))
+            self.info_state.configure(text="")
+            self.info_toggle.configure(text=t(self.TOGGLE_IDLE))
             self._set_entry(self.info_dir, "")
             for value in self.info_meta.values():
                 value.configure(text="")
@@ -2566,56 +2814,75 @@ class App(ttk.Frame):
         self.info_cfg.state(["!disabled"] if (mod["settings"] or mod.get("tool"))
                             else ["disabled"])
 
-        state = "無効" if mod["dir"] in self.disabled else "有効"
-        self.info_name.configure(text=mod["name_ja"] or mod["dir"])
-        self.info_state.configure(text="{} ／ {} ／ entry: {}".format(
-            mod["kind"] or "-", state, mod["entry"]))
+        off = mod["dir"] in self.disabled
+        state = t("無効") if off else t("有効")
+        self.info_name.configure(text=mod_title(mod))
+        # 押したらどうなるかを字にする（「有効 / 無効」では、押すとどちらになるかが読めない）。
+        self.info_toggle.configure(text=t("有効にする") if off else t("無効にする"))
+        # 入口のファイル・API の版・当てた対象は作る側が見るものなので、デバッグモードのときだけ出す。
+        self.info_state.configure(text=t("{kind} ／ {state}", kind=t(mod["kind"]) or "-", state=state) + (
+            t(" ／ entry: {entry}", entry=mod["entry"]) if self.debug_mode else ""))
         self._set_entry(self.info_dir, mod["dir"])
         self.info_meta["author"].configure(text=mod["author"] or "-")
         self.info_meta["version"].configure(
-            text="{}　（API {}）".format(mod["version"] or "-", mod["api"]))
+            text=t("{version}　（API {api}）", version=mod["version"] or "-", api=mod["api"])
+            if self.debug_mode else str(mod["version"] or "-"))
 
         blocks = []
         # 伏せられている理由は行の色だけでは伝わらないので、選んだら言葉で出す。
         # 「戻すかどうか」を判断する材料なので、取り込まれた版まで書く。
         if mod.get("superseded"):
             blocks.append(("note",
-                           "ゲーム本体が {} で同じ修正を取り込んだため降ろして"
-                           "います（デバッグモードのときだけ読み込まれます）。"
-                           "その版より古いゲームで遊ぶなら戻してください。"
-                           .format(mod["superseded"])))
+                           t("ゲーム本体が {version} で同じ修正を取り込みました。"
+                             "デバッグモードのときだけ読み込まれます。", version=mod["superseded"])))
         elif mod["debug"]:
-            blocks.append(("note", "開発者向けの計測 MOD です"
-                                   "（デバッグモードのときだけ読み込まれます）。"))
+            blocks.append(("note", t("開発者向けの計測 MOD です。デバッグモードのときだけ読み込まれます。")))
         elif mod["wip"]:
-            blocks.append(("note", "開発中の MOD です（デバッグモードのときだけ"
-                                   "読み込まれます。配布物には入りません。"
-                                   "TECH.md §2.6）。"))
+            blocks.append(("note", t("開発中の MOD です。デバッグモードのときだけ読み込まれます。")))
 
-        blocks.append(("body", mod["desc_ja"] or "（説明なし）"))
-        if (self.show_en.get() and mod["desc_en"]
-                and mod["desc_en"] != mod["desc_ja"]):
-            blocks.append(("en", mod["desc_en"]))
+        # 一文一行で出す（mod.json の説明は1段落に続けて書いてある）。
+        # 本文は画面の言語の説明。チェックを入れると、もう片方の言語の説明を下に足す
+        # （日本語の画面なら英文、ほかの画面なら和文）。
+        japanese = modtool.label_lang() == modtool.SOURCE_LANG
+        body = mod["desc_ja"] if japanese else (mod.get("desc") or mod["desc_ja"])
+        other = mod["desc_en"] if japanese else mod["desc_ja"]
+        blocks.append(("body", modtool.by_sentence(body) or t("（説明なし）")))
+        if self.show_en.get() and other and other != body:
+            blocks.append(("en", other if japanese else modtool.by_sentence(other)))
 
         # 適用順の制約は一覧の並びからは読めないので、選んだときに出す。
-        for key, word in (("after", "これより後に適用"),
-                          ("before", "これより先に適用")):
+        for key, word in (("after", i18n.mark("これより後に適用")),
+                          ("before", i18n.mark("これより先に適用"))):
             if mod[key]:
-                blocks.append(("label", word))
-                blocks.append(("meta", "、".join(mod[key])))
+                blocks.append(("label", t(word)))
+                blocks.append(("meta", t(LIST_SEP).join(mod[key])))
         chosen = self.settings.get(mod["dir"]) or {}
         if chosen:
-            blocks.append(("label", "変更済みの設定"))
-            blocks.append(("meta", "、".join(
-                "{}={!r}".format(k, v) for k, v in sorted(chosen.items()))))
+            blocks.append(("label", t("変更済みの設定")))
+            # 設定画面と同じ項目名と値の書き方で、設定画面と同じ順に出す
+            # （キーと Python の値では読めない）。宣言から消えた項目だけ、キーのまま後ろに出す。
+            decls = mod["settings"]
+            order = list(decls)
+            blocks.append(("meta", "\n".join(
+                "{}: {}".format(C.full_label(decls[k], modtool.label_lang()), modtool.shown(v, decls[k]))
+                if k in decls else "{}: {}".format(k, v)
+                for k, v in sorted(chosen.items(),
+                                   key=lambda kv: (order.index(kv[0]) if kv[0] in decls
+                                                   else len(order), kv[0])))))
         # 前回の注入で当てた対象。どこを触る mod なのかは、これが一番確か。
-        by_mod = ((self.status.get("patches") or {}).get("by_mod") or {})
-        targets = by_mod.get(mod["dir"]) or []
-        if targets:
-            blocks.append(("label", "前回適用した対象"))
-            shown = "、".join(targets[:4])
+        patches = self.status.get("patches") or {}
+        targets = list((patches.get("by_mod") or {}).get(mod["dir"]) or [])
+        # 関所に前後の処理を預けた対象は台帳に載らないので、関所の名前を添えて後ろに足す。
+        # 持ち主の名前は `<フォルダ名>` か `<フォルダ名>:<用途>`（TECH.md §3.7.2）
+        for target, gates in sorted((patches.get("gates") or {}).items()):
+            for name, owners in sorted(gates.items()):
+                if any(str(owner).split(":", 1)[0] == mod["dir"] for owner in owners):
+                    targets.append("{} ({})".format(target, name))
+        if targets and self.debug_mode:
+            blocks.append(("label", t("前回適用した対象")))
+            shown = t(LIST_SEP).join(targets[:4])
             if len(targets) > 4:
-                shown += " ほか {} 件".format(len(targets) - 4)
+                shown += t(" ほか {count} 件", count=len(targets) - 4)
             blocks.append(("meta", shown))
         self._set_desc(blocks)
 
@@ -2656,11 +2923,12 @@ class App(ttk.Frame):
         self.mods.insert(len(self.mods) if pos < 0 else pos, mod)
         self._mark_dirty(mod["dir"])
 
-    def _mark_dirty(self, keep: str, what: str = "順序を変更しました") -> None:
+    def _mark_dirty(self, keep: str, what: str = "") -> None:
+        """未保存の印を付けて一覧を描き直し、`what`（画面の言語の文。空なら「順序を変更しました」）を出す。"""
         self.dirty = True
         self._refresh(keep=keep)
         self._update_actions()
-        self._set_status(f"{what}（未保存）")
+        self._set_status(what or t("順序を変更しました"))
 
     # -- ドラッグでの並べ替え ------------------------------------------------
     # 行を掴んで動かす。
@@ -2741,10 +3009,10 @@ class App(ttk.Frame):
         name = mod["dir"]
         if name in self.disabled:
             self.disabled.discard(name)
-            what = f"{mod['name_ja']} を有効にしました"
+            what = t("{name} を有効にしました", name=mod_title(mod))
         else:
             self.disabled.add(name)
-            what = f"{mod['name_ja']} を無効にしました"
+            what = t("{name} を無効にしました", name=mod_title(mod))
         self._mark_dirty(name, what)
 
     def _enable_all(self) -> None:
@@ -2753,7 +3021,7 @@ class App(ttk.Frame):
             return
         keep = self.tree.selection()
         self.disabled -= off
-        self._mark_dirty(keep[0] if keep else "", "全て有効にしました")
+        self._mark_dirty(keep[0] if keep else "", t("すべて有効にしました"))
 
     def _toggle_debug_mode(self) -> None:
         """デバッグモードの入切。`settings/loader.json` に書いて一覧を作り直す。
@@ -2768,31 +3036,27 @@ class App(ttk.Frame):
         """
         want = bool(self.debug_var.get())
         # 一覧を作り直すと未保存の並びが消える。
-        # `launch()` と同じ聞き方で先に促す。
-        if self.dirty and messagebox.askyesno(
-                "未保存の変更",
-                "順序と有効/無効の変更が未保存です。保存してから切り替えますか？\n"
-                "保存しない場合、変更は失われます。"):
-            self.save()
+        # 再読み込みと同じ聞き方（キャンセルあり）で先に促し、
+        # キャンセルと保存の失敗では切り替えない（捨ててよいと言われていない編集を消さない）。
+        if not self._settle_unsaved(i18n.mark("切り替えます")):
+            self.debug_var.set(self.debug_mode)
+            return
         try:
-            flags = C.load_flags(RUNTIME_DIR)
+            flags = C.load_flags_for_write(RUNTIME_DIR)
             flags["debug"] = want
             C.save_flags(RUNTIME_DIR, flags)
         except Exception as exc:
             # 書けなかったのにチェックだけ入った状態にしない。
             self.debug_var.set(self.debug_mode)
-            messagebox.showerror("設定を保存できませんでした",
+            messagebox.showerror(t("設定を保存できませんでした"),
                                  f"{type(exc).__name__}: {exc}")
             return
 
         self.reload()           # 状態表示は件数で上書きされるので、案内はこの後
         if self.debug_mode:
-            self._set_status("デバッグモードを入れました"
-                             "（計測用・取込済・開発中の MOD が一覧に出ます。"
-                             "次の注入から効きます）")
+            self._set_status(t("デバッグモードを入れました。次の注入から効きます"))
         else:
-            self._set_status("デバッグモードを切りました"
-                             "（計測用・取込済・開発中の MOD は読み込まれません）")
+            self._set_status(t("デバッグモードを切りました。次の注入から効きます"))
 
     def _toggle_log_rotate(self) -> None:
         """out/*.log と *.jsonl を注入のたびに新しくするかを切り替える。
@@ -2812,13 +3076,13 @@ class App(ttk.Frame):
         """
         want = bool(self.log_rotate_var.get())
         try:
-            flags = C.load_flags(RUNTIME_DIR)
+            flags = C.load_flags_for_write(RUNTIME_DIR)
             flags[logrotate.SETTINGS_FLAG_KEY] = want
             C.save_flags(RUNTIME_DIR, flags)
         except Exception as exc:
             # 書けなかったのにチェックだけ動いた状態にしない。
             self.log_rotate_var.set(logrotate.enabled())
-            messagebox.showerror("設定を保存できませんでした",
+            messagebox.showerror(t("設定を保存できませんでした"),
                                  f"{type(exc).__name__}: {exc}")
             return
 
@@ -2828,15 +3092,12 @@ class App(ttk.Frame):
         self.log_rotate_var.set(actual)
         if actual != want:
             self._set_status(
-                "{} に保存しましたが、環境変数 {} が優先されるため今は{}のままです"
-                .format(C.FLAGS_NAME, logrotate.ENV_VAR,
-                        "ON" if actual else "OFF"))
+                t("{file} に保存しましたが、環境変数 {env} が優先されるため今は{value}のままです",
+                  file=C.FLAGS_NAME, env=logrotate.ENV_VAR, value="ON" if actual else "OFF"))
         elif actual:
-            self._set_status("注入のたびにログを新しくします"
-                             "（前回ぶんは .1 に残ります）")
+            self._set_status(t("注入のたびにログを新しくします"))
         else:
-            self._set_status("ログを入れ替えず追記し続けます"
-                             "（注入をまたいで比較したいときの設定です）")
+            self._set_status(t("ログを追記し続けます"))
 
     def save(self) -> None:
         try:
@@ -2845,13 +3106,12 @@ class App(ttk.Frame):
             # 保存のたびに記述が消えるのは困る。
             write_order([m["dir"] for m in self.mods], self.disabled)
         except Exception as exc:
-            messagebox.showerror("保存に失敗しました", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("保存に失敗しました"), f"{type(exc).__name__}: {exc}")
             return
         self.dirty = False
         self._update_actions()
         known, off = len(self._known_mods()), len(self._off_known())
-        self._set_status("load_order.json に保存しました"
-                         f"（有効 {known - off} / 無効 {off}）")
+        self._set_status(t("保存しました（有効 {on} / 無効 {off}）", on=known - off, off=off))
 
     # -- MOD 同梱の道具 ----------------------------------------------------
     def _open_tool(self) -> None:
@@ -2869,8 +3129,8 @@ class App(ttk.Frame):
         mod_dir = mod.get("path") or os.path.join(MODS_DIR, mod["dir"])
         entry = os.path.join(mod_dir, tool["entry"])
         if not os.path.isfile(entry):
-            messagebox.showerror("道具が見つかりません",
-                                 "{} がありません。\n{}".format(tool["entry"], mod_dir))
+            messagebox.showerror(t("道具が見つかりません"),
+                                 t("{entry} がありません。", entry=tool["entry"]) + "\n" + mod_dir)
             return
         env = dict(os.environ)
         env["IML_ROOT"] = ROOT
@@ -2880,10 +3140,10 @@ class App(ttk.Frame):
         try:
             subprocess.Popen([sys.executable, entry], cwd=mod_dir, env=env)
         except Exception as exc:
-            messagebox.showerror("開けませんでした", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("開けませんでした"), f"{type(exc).__name__}: {exc}")
             return
-        self._set_status("{} の設定画面を開きました（{}）".format(
-            mod["name_ja"], tool["label"]["ja"]))
+        self._set_status(t("{name} の設定画面を開きました（{label}）",
+                           name=mod_title(mod), label=modtool.text_of(tool.get("label"), tool["entry"])))
 
     # -- 設定 --------------------------------------------------------------
     def _edit_settings(self) -> None:
@@ -2898,9 +3158,8 @@ class App(ttk.Frame):
             return
         if not mod["settings"]:
             messagebox.showinfo(
-                "設定がありません",
-                "{} は GUI から変更できる設定を宣言していません。\n"
-                "コード側の定数を直接編集してください。".format(mod["name_ja"]))
+                t("設定がありません"),
+                t("{name} に変更できる設定はありません。", name=mod_title(mod)))
             return
         chosen = dict(self.settings.get(mod["dir"]) or {})
         dialog = SettingsDialog(self.winfo_toplevel(), mod, chosen)
@@ -2913,43 +3172,41 @@ class App(ttk.Frame):
             store[mod["dir"]] = dialog.result
             C.save_store(RUNTIME_DIR, store)
         except Exception as exc:
-            messagebox.showerror("保存に失敗しました", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("保存に失敗しました"), f"{type(exc).__name__}: {exc}")
             return
         self.settings = C.load_store(RUNTIME_DIR)
         self._refresh(keep=mod["dir"])
         if dialog.result:
-            self._set_status("{} の設定を保存しました（{} 件変更・次回の注入から反映）".format(
-                mod["name_ja"], len(dialog.result)))
+            self._set_status(t("{name} の設定を保存しました", name=mod_title(mod)))
         else:
-            self._set_status("{} の設定を既定値に戻しました".format(mod["name_ja"]))
+            self._set_status(t("{name} の設定を既定値に戻しました", name=mod_title(mod)))
 
     # -- mod の追加とフォルダ ------------------------------------------------
     def add_mod(self) -> None:
         # 追加の後は一覧を読み直して順序を書き戻すので、未保存の編集はその前に片付ける
         # （黙って読み直すと、捨てた編集の上にディスクの内容を書き戻すことになる）。
-        if not self._settle_unsaved("追加します"):
+        if not self._settle_unsaved(i18n.mark("追加します")):
             return
         path = filedialog.askopenfilename(
-            title="MOD の zip ファイルを選択（フォルダから追加する場合はキャンセル）",
-            filetypes=[("zip", "*.zip"), ("すべて", "*.*")])
+            title=t("MOD の zip ファイルを選択（フォルダから追加する場合はキャンセル）"),
+            filetypes=[("zip", "*.zip"), (t("すべて"), "*.*")])
         try:
             if path:
                 added = install_from_zip(path)
             else:
-                folder = filedialog.askdirectory(title="MOD のフォルダを選択")
+                folder = filedialog.askdirectory(title=t("MOD のフォルダを選択"))
                 if not folder:
                     return
                 added = [install_from_folder(folder)]
         except Exception as exc:
-            messagebox.showerror("追加に失敗しました", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("追加に失敗しました"), f"{type(exc).__name__}: {exc}")
             return
 
         self.reload()
         # 置いただけで動く（順序ファイルに無い mod は末尾に回る）が、
         # 順序は保存しておかないと宣言されないままになる。
         self.save()
-        self._set_status("追加しました: {}（一覧の末尾・次回の注入から反映）".format(
-            ", ".join(added)))
+        self._set_status(t("追加しました: {names}", names=", ".join(added)))
         if added and self.tree.exists(added[0]):
             self.tree.selection_set(added[0])
             self.tree.see(added[0])
@@ -2963,7 +3220,7 @@ class App(ttk.Frame):
         """
         mod = self._selected()
         if not mod:
-            self._set_status("一覧から MOD を選択してください")
+            self._set_status(t("一覧から MOD を選択してください"))
             return
         self._open(mod.get("path") or os.path.join(MODS_DIR, mod["dir"]))
 
@@ -2984,12 +3241,12 @@ class App(ttk.Frame):
         """選んでいる MOD の記録（`mod.json` の "state"）を開く。2つ以上在れば選ばせる。"""
         mod = self._selected()
         if not mod:
-            self._set_status("一覧から MOD を選択してください")
+            self._set_status(t("一覧から MOD を選択してください"))
             return
         targets = state_targets(mod)
         if not targets:
-            self._set_status("この MOD の記録はまだありません" if mod.get("state")
-                             else "この MOD は記録を持ちません")
+            self._set_status(t("この MOD の記録はまだありません") if mod.get("state")
+                             else t("この MOD は記録を持ちません"))
             return
         if len(targets) == 1:
             self._reveal(targets[0][1])
@@ -3012,34 +3269,33 @@ class App(ttk.Frame):
         try:
             subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
         except Exception as exc:
-            messagebox.showerror("開けませんでした", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("開けませんでした"), f"{type(exc).__name__}: {exc}")
 
     def _open(self, path: str) -> None:
         try:
             os.startfile(path)              # type: ignore[attr-defined]
         except Exception as exc:
-            messagebox.showerror("開けませんでした", f"{type(exc).__name__}: {exc}")
+            messagebox.showerror(t("開けませんでした"), f"{type(exc).__name__}: {exc}")
 
     # -- 起動と注入 --------------------------------------------------------
     def choose_game(self) -> str:
         """ゲームの exe を選ばせて覚える。Epic の URL でも構わない。"""
         path = filedialog.askopenfilename(
-            title="instantale.exe を選択",
-            filetypes=[("実行ファイル", "*.exe"), ("すべて", "*.*")])
+            title=t("instantale.exe を選択"),
+            filetypes=[(t("実行ファイル"), "*.exe"), (t("すべて"), "*.*")])
         if path:
             cfg = read_config()
             cfg["game_path"] = path
             write_config(cfg)
-            self._set_status(f"ゲームの場所を設定しました: {path}")
+            self._set_status(t("ゲームの場所を設定しました: {path}", path=path))
         return path
 
     def launch(self) -> None:
         if self.busy:
             return
         if self.dirty and messagebox.askyesno(
-                "未保存の変更",
-                "順序と有効/無効の変更が未保存です。保存してから起動しますか？\n"
-                "保存しない場合、保存済みの内容が注入されます。"):
+                t("未保存の変更"),
+                t("未保存の変更があります。保存してから起動しますか？")):
             self.save()
 
         running = injector.find_processes(injector.TARGET_EXE)
@@ -3048,9 +3304,8 @@ class App(ttk.Frame):
             game_path = read_config().get("game_path", "")
             if not game_path or not os.path.isfile(game_path):
                 messagebox.showinfo(
-                    "ゲームの場所が未設定",
-                    "起動するゲームの場所が未設定です。\n"
-                    "instantale.exe を選択してください。")
+                    t("ゲームの場所が未設定"),
+                    t("instantale.exe を選択してください。"))
                 game_path = self.choose_game()
                 if not game_path:
                     return
@@ -3068,22 +3323,16 @@ class App(ttk.Frame):
             return
         procs = injector.find_processes(injector.TARGET_EXE)
         if not procs:
-            messagebox.showinfo("ゲームが起動していません",
-                                "解除する対象がありません"
-                                "（MOD はプロセスの終了時に解除されます）。")
+            messagebox.showinfo(t("MOD を外す"), t("ゲームが起動していません。"))
             return
         if len(procs) > 1:
-            messagebox.showerror("ゲームが複数起動中",
-                                 "instantale.exe が複数起動しています。")
+            messagebox.showerror(t("ゲームが複数起動中"),
+                                 t("instantale.exe が複数起動しています。"))
             return
         if not messagebox.askyesno(
-                "MOD を外す",
-                "適用中のパッチを解除して本来の動作に戻します"
-                "（ゲームは終了しません）。\n\n"
-                "以下は元に戻りません:\n"
-                "  ・起動時に一度だけ実行された処理の結果\n"
-                "  ・MOD がセーブデータに書き込んだ値（パーティ・依頼など）\n\n"
-                "完全に素の状態で確認する場合は、注入せずに起動し直してください。"):
+                t("MOD を外す"),
+                t("MOD を外しますか？ ゲームは終了しません。\n"
+                  "MOD がセーブに書いた内容は元に戻りません。")):
             return
         self._start(self._unload_worker, procs[0][0])
 
@@ -3122,74 +3371,75 @@ class App(ttk.Frame):
 
         try:
             if game_path:
-                report("ゲームを起動中…")
+                report(t("ゲームを起動中…"))
                 # `InstantaleModLoader.bat` が GUI のために立てる `PYTHONUTF8` はゲームへ渡さない
                 # （Epic から起動したときと同じ環境で動かす）。
                 env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONUTF8"}
                 subprocess.Popen([game_path], cwd=os.path.dirname(game_path), env=env)
 
-            report("ゲームのプロセスを検索中…")
+            report(t("ゲームのプロセスを検索中…"))
             pid = None
             for attempt in range(1, FIND_TRIES + 1):
                 procs = injector.find_processes(injector.TARGET_EXE)
                 if len(procs) > 1:
                     # 複数動いていると取り違える。
                     # injector.py と同じく自動で選ばない。
-                    self.events.put(("error", "instantale.exe が複数起動しています。"
-                                              "一つだけにしてください"))
+                    self.events.put(("error", t("instantale.exe が複数起動しています。"
+                                                "一つだけにしてください")))
                     return
                 if procs:
                     pid = procs[0][0]
                     break
                 # Epic 経由だと 1 分近く待つことがある。
                 # 何回目かを出して、待っているのか見失ったのかが判るようにする。
-                report("ゲームのプロセスを検索中…（{}/{} 回）".format(
-                    attempt, FIND_TRIES))
+                report(t("ゲームのプロセスを検索中…（{attempt}/{tries} 回）",
+                         attempt=attempt, tries=FIND_TRIES))
                 time.sleep(FIND_POLL)
             if pid is None:
-                self.events.put(("error", "ゲームのプロセスが見つかりません"))
+                self.events.put(("error", t("ゲームのプロセスが見つかりません")))
                 return
 
-            report(f"pid {pid}: 準備待ち（Python の初期化とウィンドウの表示）…")
+            who = f"pid {pid}: " if self.debug_mode else ""
+            report(who + t("ゲームの準備を待っています…"))
             if not watcher.wait_until_ready(pid):
-                self.events.put(("error", f"pid {pid}: 起動に失敗しました"))
+                self.events.put(("error", who + t("起動に失敗しました")))
                 return
 
-            report(f"pid {pid}: 注入中…")
+            report(who + t("注入中…"))
             injector.rotate_logs(None, log=report)
             result = watcher.inject_pid(pid)
             if result == watcher.INJECTED:
-                self.events.put(("done", f"pid {pid} に注入しました"))
+                self.events.put(("done", who + t("注入しました")))
             elif result == watcher.PENDING:
                 # 失敗ではない。ゲームが処理中で GIL が空くのを待っているだけで、後から完走する。
                 # 結果は status.json の追従（`_reload_while_deferred`）で拾う。
-                self.events.put(("pending", f"pid {pid}: 注入の完了待ちです"
-                                            "（ゲームが処理中のため。手が空けば自動で完了します）"))
+                self.events.put(("pending", who + t("ゲームの処理が終わると、自動で注入が完了します")))
             else:
-                self.events.put(("error", f"pid {pid}: 注入に失敗しました"
-                                          "（out/bootstrap.log を確認してください）"))
+                self.events.put(("error", who + t("注入に失敗しました"
+                                                  "（ログのフォルダの bootstrap.log を確認してください）")))
         except Exception as exc:
             self.events.put(("error", f"{type(exc).__name__}: {exc}"))
 
     def _unload_worker(self, pid: int) -> None:
+        who = f"pid {pid}: " if self.debug_mode else ""
         try:
-            self.events.put(("status", f"pid {pid}: パッチを解除中…"))
+            self.events.put(("status", who + t("MOD を外しています…")))
             payload = injector.make_bootstrap(
                 injector.RUNTIME_DIR, injector.OUT_DIR, injector.BOOT_LOG,
                 action="unload")
             mark = injector.boot_log_size()
             rc = injector.inject(pid, payload)
             if rc == 0 and injector.boot_failed_since(mark):
-                self.events.put(("error", f"pid {pid}: 解除に失敗しました"
-                                          "（out/bootstrap.log を確認してください）"))
+                self.events.put(("error", who + t("MOD を外せませんでした"
+                                                  "（ログのフォルダの bootstrap.log を確認してください）")))
             elif rc == 0:
-                self.events.put(("done", f"pid {pid}: MOD を外しました"))
+                self.events.put(("done", who + t("MOD を外しました")))
             elif rc == injector.INJECT_PENDING:
-                self.events.put(("pending", f"pid {pid}: 解除の完了待ちです"
-                                            "（ゲームが処理中のため。手が空けば自動で完了します）"))
+                self.events.put(("pending", who + t("ゲームの処理が終わると、自動で MOD が外れます")))
             else:
-                self.events.put(("error", f"pid {pid}: 解除に失敗しました"
-                                          f"（PyRun_SimpleString が {rc}）"))
+                # 戻り値は作る側が見るもの。
+                self.events.put(("error", who + t("MOD を外せませんでした")
+                                 + (t("（PyRun_SimpleString が {rc}）", rc=rc) if self.debug_mode else "")))
         except Exception as exc:
             self.events.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -3203,12 +3453,12 @@ class App(ttk.Frame):
                     self._finish(msg, reload=True)
                 elif kind == "pending":
                     self._finish(msg, reload=True)
-                    messagebox.showinfo("注入の完了待ち", msg)
+                    messagebox.showinfo(t("完了待ち"), msg)
                 elif kind == "error":
                     self._finish(msg)
-                    messagebox.showerror("エラー", msg)
+                    messagebox.showerror(t("エラー"), msg)
                 elif kind == "update":
-                    self.update_btn.configure(text="更新 (v{})".format(msg))
+                    self.update_btn.configure(text=t("更新 (v{version})", version=msg))
                     self.update_btn.pack(side="right")
                 elif kind == "notes":
                     # 出したら覚える。空（この版の Release が無い）でも覚えて、次から取りに行かない。
@@ -3219,14 +3469,14 @@ class App(ttk.Frame):
                     # メニューから頼まれた分。
                     # 頼まれて何も出ないと押せていないように見えるので、無いときも知らせる。
                     if isinstance(msg, str):
-                        messagebox.showerror("更新内容", msg)
+                        messagebox.showerror(t("更新内容"), msg)
                     elif msg:
                         ReleaseNotesDialog(self.winfo_toplevel(), msg)
                     else:
                         messagebox.showinfo(
-                            "更新内容",
-                            "この版（v{}）の Release は GitHub にありません。".format(
-                                ml.__version__))
+                            t("更新内容"),
+                            t("この版（v{version}）の Release は GitHub にありません。",
+                              version=ml.__version__))
                 elif kind == "restart":
                     self._restart()
         except queue.Empty:
@@ -3267,8 +3517,8 @@ class App(ttk.Frame):
         if waiting and remaining > 0:
             # 残りの件数を出す。
             # 減っていくのが見えれば、止まっていないと判る。
-            self._set_status("{} ｜ 段階適用の途中（未 import {} 件・あと最大 {} 回確認）"
-                             .format(self._status_text, len(waiting), remaining))
+            self._set_status(t("{status} ｜ 注入の途中（残り {count} 件）",
+                               status=self._status_text, count=len(waiting)))
             self.after(self._SETTLE_INTERVAL,
                        lambda: self._reload_while_deferred(remaining - 1))
             return
@@ -3331,11 +3581,14 @@ class App(ttk.Frame):
         threading.Thread(target=self._fetch_current_notes, daemon=True).start()
 
     def _fetch_current_notes(self) -> None:
-        """別スレッド。取れなければ理由の文言を返す（起動時と違い、頼まれた操作なので黙らない）。"""
+        """別スレッド。取れなければ理由の文言を返す（起動時と違い、頼まれた操作なので黙らない）。
+
+        控えに画面の言語の節が無ければ取り直す（`fetch_notes` の `refresh_missing`）。
+        """
         try:
-            notes = fetch_notes(None)
+            notes = fetch_notes(None, refresh_missing=True)
         except Exception as e:
-            self.events.put(("notes_menu", "更新内容を取得できませんでした: {}".format(e)))
+            self.events.put(("notes_menu", t("更新内容を取得できませんでした: {error}", error=e)))
             return
         self.events.put(("notes_menu", notes))
 
@@ -3343,18 +3596,10 @@ class App(ttk.Frame):
         if self.busy or not self.available_update:
             return
         ver, package = self.available_update
-        if package["kind"] == "lite":
-            what = ("絵と辞書（大きいアセット）は変わっていないので、\n"
-                    "それを除いた版（{}）を落とします。".format(_mb(package["size"])))
-        else:
-            what = "全部入りの版（{}）を落とします。".format(_mb(package["size"]))
         if not messagebox.askokcancel(
-                "更新",
-                "v{} をダウンロードしてこのフォルダへ上書きし、\n"
-                "このウィンドウを開き直します。\n{}\n\n"
-                "{} は残ります。\n"
-                "新しい版に無くなった MOD のフォルダも消しません。".format(
-                    ver, what, UPDATE_KEEPS)):
+                t("更新"),
+                t("v{version}（{size}）をダウンロードして上書きし、このウィンドウを開き直します。\n"
+                  "設定・記録・手元で足した MOD は残ります。", version=ver, size=_mb(package["size"]))):
             return
         self._start(self._update_worker, package["url"])
 
@@ -3368,19 +3613,19 @@ class App(ttk.Frame):
         import urllib.request
         path = os.path.join(OUT_DIR, "update.zip")
         try:
-            self.events.put(("status", "ダウンロード中…"))
+            self.events.put(("status", t("ダウンロード中…")))
             os.makedirs(OUT_DIR, exist_ok=True)
             # 待ちには上限を付ける（`urlretrieve` には無い）。
             # 通信が止まったまま戻らないと `busy` が落ちず、起動ボタンが押せないまま残る。
             with urllib.request.urlopen(url, timeout=UPDATE_TIMEOUT) as r, \
                     open(path, "wb") as f:
                 shutil.copyfileobj(r, f)
-            self.events.put(("status", "展開中…"))
+            self.events.put(("status", t("展開中…")))
             if extract_release(path) == 0:
                 raise RuntimeError("zip に展開できるファイルがありません")
             os.remove(path)
         except Exception as e:
-            self.events.put(("error", "更新に失敗しました: {}".format(e)))
+            self.events.put(("error", t("更新に失敗しました: {error}", error=e)))
             return
         self.events.put(("restart", ""))
 
@@ -3391,16 +3636,49 @@ class App(ttk.Frame):
         subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=ROOT)
         self._close()
 
+    def _switch_language(self) -> None:
+        """メニューの「言語 / Language」。選び方を `gui.json` に書き、ウィンドウを開き直す。"""
+        choice = self.language_var.get()
+        current = chosen_language(read_config())
+        if choice == current:
+            return
+        if self.busy:
+            # 注入などの途中で開き直すと、別スレッドの結果を受け取る窓が無くなる
+            self.language_var.set(current)
+            self._set_status(t("処理の途中は言語を切り替えられません"))
+            return
+        if not self._settle_unsaved(i18n.mark("切り替えます")):
+            self.language_var.set(current)
+            return
+        update_config(language=choice)
+        # 今の `IML_LANG` は前の選び方で決めた値なので、開き直す側には渡さない
+        env = dict(os.environ)
+        env.pop(modtool.LANG_ENV, None)
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=ROOT, env=env)
+        self._close()
+
     def _on_close(self) -> None:
         """窓の ×・メニューの「終了」。未保存の編集があれば先に聞く。"""
-        if not self._settle_unsaved("閉じます"):
+        if not self._settle_unsaved(i18n.mark("閉じます")):
             return
         self._close()
 
     def _close(self) -> None:
         master = self.winfo_toplevel()
-        update_config(window=self.geom,
-                      window_maximized=(master.state() == "zoomed"),
+        maximized = master.state() == "zoomed"
+        geom = self.geom
+        if maximized:
+            # 最大化のまま開いて閉じると、`_on_configure` は一度も普通の大きさを拾わず、
+            # `self.geom` は描く前に取った `1x1` のまま残る。
+            # `modtool.save_window` と同じく、普通の大きさに戻してから測る。
+            try:
+                master.state("normal")
+                master.update_idletasks()
+                geom = master.geometry()
+            except tk.TclError:
+                pass
+        update_config(window=geom,
+                      window_maximized=maximized,
                       info_width=self._info_width())
         if self._tick is not None:
             self.after_cancel(self._tick)
@@ -3413,6 +3691,10 @@ def main() -> int:
         print("ERROR: Windows 専用です。", file=sys.stderr)
         return 2
 
+    # 画面の言語。メニューで選んだ言語、無ければゲームの表示言語（`IML_LANG` が在ればそれ）。
+    # 決めた値は環境変数に入るので、ここから開く MOD の設定画面（別プロセス）も同じ言語で開く。
+    decide_language(read_config())
+
     # 32bit の Python では注入できない（`instantale.exe` は x64。
     # injector.py も同じことを確かめている）。
     # ここで先に止めるのは、**ランチャーが pythonw で起動していて画面が無いから** ―
@@ -3423,11 +3705,11 @@ def main() -> int:
     if sys.maxsize <= 2 ** 32:
         tk.Tk().withdraw()
         messagebox.showerror(
-            "64bit の Python が必要です",
-            "いま動いている Python は 32bit です。\n"
-            "ゲーム（instantale.exe）は 64bit なので、注入できません。\n\n"
-            "python.org から 64bit 版の Python をインストールしてください。\n\n"
-            "いま動いている Python:\n" + sys.executable)
+            t("64bit の Python が必要です"),
+            t("いま動いている Python は 32bit です。\n"
+              "ゲーム（instantale.exe）は 64bit なので、注入できません。\n\n"
+              "python.org から 64bit 版の Python をインストールしてください。\n\n"
+              "いま動いている Python:\n") + sys.executable)
         return 2
 
     root = tk.Tk()

@@ -21,7 +21,7 @@
 
 手配度の**読み方**はローダ（`instantale_modloader.ui`）に移した。
 同じ読み方を要る MOD が3本になったため（TECH.md §3.2.3）。
-所持金の読み書きもローダ（`ui.gold_of` / `set_gold`）。
+所持金の読み書きと表示の塗り直しもローダ（`ui.gold_of` / `set_gold(refresh=True)`）。
 ここに残っているのは手配度を書き戻す側。
 """
 
@@ -39,34 +39,3 @@ lawfulness_of = ui.lawfulness_of
 set_lawfulness = ui.set_lawfulness
 
 
-def current_facility(app):
-    """いま居る施設。引き当てられなければ `None`。
-
-    `player.location` は施設のオブジェクトとは限らない。
-    セーブでは `"0"` という
-    id の文字列だった（`ui.current_area` が同じ理由で両対応になっている）。
-    """
-    player = getattr(app, "player", None)
-    if player is None:
-        return None
-    location = getattr(player, "location", None)
-    if isinstance(location, (str, int)):
-        facility, _node = ui.find_facility(ui.current_area(app), str(location))
-        return facility
-    return location
-
-
-def refresh_status(app):
-    """所持金の表示を今の値に合わせる。効かなくても処理は続ける。
-
-    `InstantaleApp.update_ui(self, *args)` はゲーム自身が画面上部の情報を塗り直すのに使っている入口。
-    無ければ何もしない（次にゲームが塗ったときに合う）。
-    """
-    updater = getattr(app, "update_ui", None)
-    if not callable(updater):
-        return False
-    try:
-        updater()
-        return True
-    except Exception:
-        return False

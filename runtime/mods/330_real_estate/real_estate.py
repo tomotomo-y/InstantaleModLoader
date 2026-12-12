@@ -7,7 +7,7 @@ r"""機能追加: 家を借りる・買う。役場で契約すると、その�
 
     [役場]  労働の募集をみる / 市民権の発行 / 家を借りる・買う / 出る
                                     ↓
-            借りる(1,600G・120日) / 建売を買い取る(30,000G) / やめる
+            借りる(1,600G・480日) / 建売を買い取る(30,000G) / やめる
                                     ↓
             街の入口に建物が1軒増える
 
@@ -53,9 +53,9 @@ GAME.md §2.28 の「遊んでいる最中に生まれた施設で売買を選�
 
 控えは2つに分かれる。
 
-    state\real_estate\<世界名>.json    契約（いつまで・いくら・管理人・保管庫の中身）
-    state\modfacility\<世界名>.json    建物そのもの（素データと置き場所）
-    state\modnpc\<世界名>.json         管理人の実体（会話の記憶・置き場所）
+    state\real_estate\<世界名×主人公名>.json    契約（いつまで・いくら・管理人・保管庫の中身）
+    state\modfacility\<世界名×主人公名>.json    建物そのもの（素データと置き場所）
+    state\modnpc\<世界名×主人公名>.json         管理人の実体（会話の記憶・置き場所）
 
 施設 id はローダの名前空間（`mod:330_real_estate:<土地 id>`）で、
 ゲームの採番台帳（`index['facility']`）を進めない。
@@ -70,7 +70,7 @@ GAME.md §2.28 の「遊んでいる最中に生まれた施設で売買を選�
 **実体はローダの `modnpc` に預ける**（TECH.md §5.7）。
 名簿に居る人物はゲームの保存が居場所の `.id` を読むので、保存の直前に引き上げる仕掛けが要る。
 それを持っているのはローダのほうで、こちらで同じものを作らない
-（自前で名簿へ足した版33 は、滞在が始まった直後の保存で落ちた。VERIFICATION.md §3.62）。
+（自前で名簿へ足すと、滞在が始まった直後の保存で落ちる。VERIFICATION.md §3.62）。
 
 **「会話する」の一覧には出さない**（`place(listed=False)`）。
 自分の家に他人が住んでいるように見えるため。
@@ -80,7 +80,7 @@ GAME.md §2.28 の「遊んでいる最中に生まれた施設で売買を選�
 主を据えるのは、ゲームの宿泊が**主を世界の名簿から引く**ため
 （主のいない施設で起こすと `KeyError: None` で落ちる。同 §3.62）。
 据えたままにしてよく、外すのは契約が切れたときだけ（`seat_keeper` / `drop_keeper`）。
-版31 までは役場の役人を借りていたが、宿の主人を見る MOD がその役人を宿の主人と読んだ（同 §3.62）。
+役場の役人を主に借りると、宿の主人を見る MOD がその役人を宿の主人と読む（同 §3.62）。
 役人を借りる道は、管理人が組めなかったときの逃げ道として残してある。
 
 契約が切れる・解約する・建物を壊すときは、控えからその人も落とす。
@@ -112,9 +112,9 @@ GAME.md §2.28 の「遊んでいる最中に生まれた施設で売買を選�
 窓口は月数と日数の両方を返すので、賃貸の1期もそこから数える
 （月数×30 とは限らない。315 の週単位は月数1のまま7日しか進めない）。
 
-版39 までは宿屋の部屋の選択肢から観測した月数のほうを答えにしていた。
-観測は**部屋の一覧を出したときにしか更新されない**ので、設定を変えても古いままで、
-`3ヵ月` に戻した後も1ヵ月で滞在していた（実機。VERIFICATION.md §3.62 #11）。
+宿屋の部屋の選択肢から観測した月数は答えにしない。
+観測は**部屋の一覧を出したときにしか更新されない**ので、設定を変えても古いまま残る
+（VERIFICATION.md §3.62 #11）。
 `1ヵ月` と `1週間` はどちらもゲームに渡る月数が 1 なので、
 「月数が変わったら測り直す」という見張り方でも見分けられない。
 
@@ -149,22 +149,22 @@ MOD が自分で起こす滞在（`331_facility_investment` の「無料で泊�
 
 ボタンはセーブに焼かれうる（GAME.md §2.2）。無害な既存クラスを持たせ、
 押下は `on_button_press` を包んで印（`mod_real_estate`）で横取りする。
-
-## 版46
-
-滞在の各段の `execute` と `InventoryItem.change_inventory` のフックは、引数を受け取った形のまま元の関数へ渡す
-（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。使っていない import（`copy`・`npcs`）を外した。
 """
 
 import datetime
 import sys
 
-from instantale_modloader import (choices, confinement, durations, frames, holdings, llm, loads, modfacility,
-                                  modnpc, prices, ui)
+from instantale_modloader import (choices, confinement, durations, frames, holdings, i18n, llm, loads, modfacility,
+                                  modnpc, prices, prompts, saving, stays, twin_windows, ui)
+# 関数の中で `items` を控えの辞書の名前に使っているので、別名で読む。
+from instantale_modloader import items as loader_items
 from instantale_modloader.state import (UNKNOWN_WORLD, WorldStore, playthrough_key,
                                         playthrough_key_of_dict)
+from instantale_modloader.state import ordered as ordered_keys
 
 from . import landlord, storage
+
+t = i18n.translator(__file__)
 
 
 LOG_BASENAME = "real_estate.log"
@@ -192,9 +192,6 @@ OFFICE_SCREEN = "office"
 #: 役場の `facility_type`（実セーブで確認。GAME.md §2.7）。
 OFFICE_FACILITY_TYPE = "administrative_office"
 
-#: 施設の選択肢であることの目印。移動のボタンがある画面だけに足す（`309_` と同じ）。
-MOVE_CLS = "MovePhaseManager"
-
 #: 宿泊の入口。実測の署名は `(app, months, quality)`（GAME.md §2.17）。
 STAY_CLS = "VacationStartManager"
 
@@ -204,9 +201,10 @@ END_CLS = "VacationEndManager"
 #: 滞在の活動。1つ終えたらその滞在は終わり（1泊＝活動1回。GAME.md §2.17）。
 #: 社交だけは2段（`VacationSocializeManager` → `...ResolveManager`）なので、
 #: 締めるのは後段だけにする。前段で締めると相手との場面が来ない。
-ACTIVITY_CLASSES = ("VacationRestManager", "VacationTrainManager",
-                    "VacationLaborManager", "VacationBeggingManager",
-                    "VacationSocializeResolveManager")
+#: クラス名 → ログに書く活動の名前。
+ACTIVITY_CLASSES = {"VacationRestManager": "rest", "VacationTrainManager": "train",
+                    "VacationLaborManager": "labor", "VacationBeggingManager": "begging",
+                    "VacationSocializeResolveManager": "socialize"}
 
 #: 社交の入口。
 SOCIALIZE_CLS = "VacationSocializeManager"
@@ -277,25 +275,31 @@ RENT_NAME = "借りている家"
 #: 買った物件の名前。
 OWNED_NAME = "自分の家"
 
+#: 物件の名前の既定（設定の既定値と同じ原文）。控えと建物の名前は原文のまま持ち、
+#: 画面に出す所で、既定のままのときだけ今の言語に引く（`shown_house`。TECH.md §5.17）。
+DEFAULT_RENT_NAME_TEXT = i18n.mark("借りている家")
+DEFAULT_OWNED_NAME_TEXT = i18n.mark("自分の家")
+
 # ---------------------------------------------------------------- 文言
 #: 役場に足す選択肢。
 #: 「物件を扱う」だと 331 の出資（店を建てて売上を得る）とも読めた
 #: ので、**自分が住む家の話だと分かる文言**にした。
-OFFICE_LABEL = "家を借りる・買う"
-RENT_LABEL = "借りる({}G・{}日)"
-BUY_LABEL = "建売を買い取る({}G)"
-STATUS_LABEL = "契約を確かめる"
-RELEASE_LABEL = "解約する"
-RECLAIM_LABEL = "預かり品を引き取る({}G)"
+OFFICE_LABEL = i18n.mark("家を借りる・買う")
+RENT_LABEL = i18n.mark("借りる({price}G・{days}日)")
+BUY_LABEL = i18n.mark("建売を買い取る({price}G)")
+STATUS_LABEL = i18n.mark("契約を確かめる")
+RELEASE_LABEL = i18n.mark("解約する")
+RECLAIM_LABEL = i18n.mark("預かり品を引き取る({price}G)")
+#: ゲームと同じ字のボタン。ゲームの表で引く（`i18n.game`）。
 CANCEL_LABEL = "やめる"
 
 #: 建物に足す選択肢。
-STAY_LABEL = "滞在する"
-STORAGE_LABEL = "保管庫をあける"
+STAY_LABEL = i18n.mark("滞在する")
+STORAGE_LABEL = i18n.mark("保管庫をあける")
 #: 建物の出口。ゲームの `出る` と別の文言にしてある。
 #: 同じ文言だと、印を失った残骸（セーブから戻ったボタン）を掃除で見分けられず、
 #: 押しても何も起きない `出る` が画面に残る。
-LEAVE_LABEL = "家から出る"
+LEAVE_LABEL = i18n.mark("家から出る")
 #: 滞在を締めるときに `process_choice` へ渡す文言（ゲームの `宿泊を終える` と同じ）。
 END_LABEL = "宿泊を終える"
 
@@ -307,24 +311,42 @@ OUR_LABEL_PREFIXES = (OFFICE_LABEL, "借りる", "建売を買い取る",
                       STATUS_LABEL, RELEASE_LABEL, "預かり品を引き取る",
                       STAY_LABEL, STORAGE_LABEL, LEAVE_LABEL)
 
+#: 掃除の前方一致に訳も足すための原文（`our_labels`）。埋め所の手前までを前方一致の鍵にする。
+LABEL_TEMPLATES = (OFFICE_LABEL, RENT_LABEL, BUY_LABEL, STATUS_LABEL, RELEASE_LABEL,
+                   RECLAIM_LABEL, STAY_LABEL, STORAGE_LABEL, LEAVE_LABEL)
+
 #: 世界で1つの保管庫にしたときの、窓の見出し。
-STORAGE_NAME = "保管庫"
+STORAGE_NAME = i18n.mark("保管庫")
+
+#: 2枚並びの窓の右の見出し（ゲームの字）。英語表示ではゲームの訳になる。
+INVENTORY_TEXT = "所持品"
+
+#: 「家と施設」のカードの品の数と、空のときの字。
+ITEM_COUNT_TEXT = i18n.mark("{count}品")
+EMPTY_TEXT = i18n.mark("空")
 
 #: 建物の説明（街の中でこの建物を選んだときの情景の素）。
 RENT_DESCRIPTION = "借り受けた小さな家。家財は少ないが、鍵は自分が持っている。"
 OWNED_DESCRIPTION = "買い取った家。狭くはあるが、ここは間違いなく自分の場所だ。"
+#: 建物の説明の言語ごとの形（言語コード → (賃貸, 建売)）。ゲームのプロンプトに載るので、層を積むときのプロンプトの言語の文。
+#: 表に無い言語は英語の文（`landlord.form_of`。前の版は日本語の文）。
+DESCRIPTIONS = {
+    "ja": (RENT_DESCRIPTION, OWNED_DESCRIPTION),
+    "en": ("A small rented house. There is little furniture, but you hold the key yourself.",
+           "A house you bought outright. It is cramped, but this is without a doubt your own place."),
+}
 
-SIGNED_TEXT = "{area}に{name}を構えた。"
+SIGNED_TEXT = i18n.mark("{area}に{name}を構えた。")
 #: 契約した直後に続けて出す一文（管理人が立てられたときだけ）。
-KEEPER_TEXT = "{keeper}が{role}として鍵を預かっている。"
-RENEWED_TEXT = "{name}の家賃 {price}G を納めた。"
-NOTICE_TEXT = "{name}の契約はあと{days}日で切れる。"
-LAPSED_TEXT = "家賃を払えず、{area}の{name}を引き払うことになった。"
+KEEPER_TEXT = i18n.mark("{keeper}が{role}として鍵を預かっている。")
+RENEWED_TEXT = i18n.mark("{name}の家賃 {price}G を納めた。")
+NOTICE_TEXT = i18n.mark("{name}の契約はあと{days}日で切れる。")
+LAPSED_TEXT = i18n.mark("家賃を払えず、{area}の{name}を引き払うことになった。")
 #: 閉じ込められている間（牢の中など。ローダの窓口 `confinement`）に借りている家があったとき。
-CONFINED_TEXT = "身動きが取れないうちに、{area}の{name}の契約は打ち切られた。"
-SEIZED_TEXT = "保管庫にあった{count}点は役場が預かっている。"
-RELEASED_TEXT = "{area}の{name}を引き払った。"
-RECLAIMED_TEXT = "役場から{count}点を引き取った。"
+CONFINED_TEXT = i18n.mark("身動きが取れないうちに、{area}の{name}の契約は打ち切られた。")
+SEIZED_TEXT = i18n.mark("保管庫にあった{count}点は役場が預かっている。")
+RELEASED_TEXT = i18n.mark("{area}の{name}を引き払った。")
+RECLAIMED_TEXT = i18n.mark("役場から{count}点を引き取った。")
 
 #: 滞在の描写をゲームが AI に頼むとき、**どこに泊まったかは渡らない**。
 #: 頼み文は「このエリアで数ヵ月の宿泊をし」で、あとはエリアの一覧が続くだけ
@@ -332,43 +354,32 @@ RECLAIMED_TEXT = "役場から{count}点を引き取った。"
 #: 街に自分の家が建つと、読み手はその一覧から自分の家を選び、
 #: 宿屋に泊まったのに自宅で過ごした話になる（VERIFICATION.md §3.62）。
 #: こちらが持ち込んだ取り違えなので、**自分の家がある街の滞在の頼み文にだけ**1文を足す。
-SCENE_HEAD = "※今回の"
-INN_SCENE_TEXT = (SCENE_HEAD
-                  + "宿泊先はこのエリアの「{place}」である。{name}の家「{home}」ではない。")
-HOME_SCENE_TEXT = SCENE_HEAD + "滞在先は{name}自身の家「{home}」である。宿屋ではない。"
+#: 足す文は頼み文の言語の文にする（`lang/<言語>.json`。表に無い言語は英語。TECH.md §5.17）。
+#: `SCENE_HEAD` は足し済みかの印で、2つの文の頭（英語の文も同じ頭で始める）。
+SCENE_HEAD = i18n.mark("※今回の")
+INN_SCENE_TEXT = i18n.mark("※今回の宿泊先はこのエリアの「{place}」である。{name}の家「{home}」ではない。")
+HOME_SCENE_TEXT = i18n.mark("※今回の滞在先は{name}自身の家「{home}」である。宿屋ではない。")
+#: 足す文の主人公の名前が引けないときの語。
+SCENE_PLAYER = i18n.mark("プレイヤー")
 
 #: 足す位置（ゲームがエリアの一覧を並べる前）と、滞在の頼み文だと見分ける語。
 #: 見分けが外れて別の頼み文に足すより、足しそこねるほうがまし。
+#: 位置の目印の今の言語の形はローダが地図から引き直す（`prompts.candidates`。TECH.md §5.18）。
+#: 見分ける語は言語ごとの照合の語（`t.pick` で引く。英語は英語のゲームの5つの頼みの文の語）。
 SCENE_MARK = "【エリアの構造】"
 SCENE_HERE = "このエリア"
 SCENE_WORDS = ("宿泊", "休暇")
+SCENE_HERES = {"ja": SCENE_HERE, "en": "this area"}
+SCENE_WORDS_BY_LANGUAGE = {"ja": SCENE_WORDS, "en": ("staying", "vacation")}
 
 #: 管理人を作らせる頼み文の名前（`output_data\<世界>\<PC>\<この名>\N.json` に残る）。
 KEEPER_MANAGER = "mod_real_estate_keeper"
 #: 待つ秒数。契約を結ぶ操作の中で1回だけ呼ぶ。返らなければ表の人で立てる。
 KEEPER_TIMEOUT = 90
 
-#: ゲームの1ヵ月（`elapse_days(months * 30)`。GAME.md §2.17 の実測）。
-DAYS_PER_MONTH = 30
 
-
-def game_stay(app):
-    """いまの宿屋の宿泊1回の長さ。ローダの窓口に聞く（`durations.inn_stay`）。
-
-    素のゲームは3ヵ月から年齢で伸びる式で、変える MOD
-    （`315_vacation_custom` など）が入っていればその答えになる。
-    **この MOD は式を持たないし、変える MOD の名前も知らない**（TECH.md §3.3.2）。
-    返るのは必ず辞書 `{"months", "days", "length", "source"}`。
-    """
-    return durations.inn_stay(app)
-
-
-def _fmt(template, **values):
-    """文言の穴を埋める。埋められない穴はそのまま残す（文言は設定から来うる）。"""
-    try:
-        return template.format(**values)
-    except (KeyError, IndexError, ValueError):
-        return template
+#: 文言の穴を埋める。埋められない穴はそのまま残す（文言は設定から来うる）。ローダの `frames.safe_format`。
+_fmt = frames.safe_format
 
 
 def _price_of(kind):
@@ -384,8 +395,66 @@ def _name_of(kind):
     return (RENT_NAME or "").strip() or "借りている家"
 
 
-def _description_of(kind):
-    return OWNED_DESCRIPTION if kind == "owned" else RENT_DESCRIPTION
+def house_in(name, lang):
+    """物件の名前の、言語 `lang` の形（`shown_house` と同じ判断。`lang` を省けば画面の言語）。
+
+    建物の名前と管理人の素データはゲームの画面とプロンプトに載るので、建てた時の言語の呼び名で渡す。
+    原文のまま渡していたころは、英語のゲームで街のボタンに `自分の家` が出て、
+    表から作った管理人の紹介にも `The caretaker of 自分の家` と入った（2026-12-08 の実機）。
+    言語を指定して表を引く（`t.lookup`）。`i18n.override` はプロセス全体に効き、ほかのスレッドの訳まで替わるので使わない。
+    """
+    if not lang or lang == i18n.locale():
+        return shown_house(name)
+    if name in (DEFAULT_RENT_NAME_TEXT, DEFAULT_OWNED_NAME_TEXT):
+        return t.lookup(name, lang)
+    return name
+
+
+def shown_house(name):
+    """物件の名前の画面の形。既定の呼び名（原文）のときだけ今の言語に引き、手で付けた名前は書いたまま。"""
+    if name in (DEFAULT_RENT_NAME_TEXT, DEFAULT_OWNED_NAME_TEXT):
+        return t(name)
+    return name
+
+
+def our_labels(app=None):
+    """残骸の掃除に使う前方一致（窓口 `choices` の `labels`）。
+
+    原文の並びに、今の言語と英語の訳の埋め所の手前までを足す（英語で焼かれたボタンも外す）。
+    """
+    found = list(OUR_LABEL_PREFIXES)
+    for lang in (None, "en"):
+        for template in LABEL_TEMPLATES:
+            head = t.lookup(template, lang).split("{", 1)[0]
+            if head and head not in found:
+                found.append(head)
+    return tuple(found)
+
+
+def scene_mark_in(text, lang="ja", manager=None):
+    """滞在の描写の頼み文 `text`（言語 `lang`）の、1文を足す位置の目印の形。滞在の頼み文でない・足し済みなら None。
+
+    日本語は前の版と同じ見分け方（目印・「このエリア」・宿泊か休暇の語があり、`SCENE_HEAD` が無い）。
+    ほかの言語は目印の形を `prompts.candidates` で引き、見分ける語を `t.pick` で引く（表に無い言語は英語の語）。
+    """
+    if not isinstance(text, str):
+        return None
+    if not lang or lang == "ja":
+        forms = [SCENE_MARK]
+    else:
+        forms = prompts.candidates(SCENE_MARK, lang, manager, exact=True)
+    mark = next((form for form in forms if form in text), None)
+    if mark is None or t.pick(SCENE_HERES, _lang=lang or "ja") not in text \
+            or t(SCENE_HEAD, _lang=lang or "ja") in text \
+            or not any(word in text for word in t.pick(SCENE_WORDS_BY_LANGUAGE, _lang=lang or "ja")):
+        return None
+    return mark
+
+
+def _description_of(kind, lang="ja"):
+    """建物の説明。`lang` はプロンプトの言語（省けば日本語。表に無い言語は英語）。"""
+    rent, owned = landlord.form_of(DESCRIPTIONS, lang)
+    return owned if kind == "owned" else rent
 
 
 def _is_lease(record):
@@ -394,13 +463,17 @@ def _is_lease(record):
     return record.get("kind") == "rent"
 
 
+#: 前に書いていて、いまは誰も読まない控えの項目。書くときに落とす（MOD が足したものは MOD が片付ける）。
+RETIRED_KEYS = ("stay_days", "stay_days_for")
+
+
 def ordered_bucket(bucket):
     """控えの項目の並び。読んだときに契約から目に入る順にする。"""
     if not isinstance(bucket, dict):
         return bucket
-    order = ("contracts", "seized", "shared", "stay_months")
-    ordered = {key: bucket[key] for key in order if key in bucket}
-    ordered.update({k: v for k, v in bucket.items() if k not in ordered})
+    ordered = ordered_keys(bucket, ("contracts", "seized", "shared", "stay_months"))
+    for key in RETIRED_KEYS:
+        ordered.pop(key, None)
     return ordered
 
 
@@ -430,8 +503,6 @@ def apply(ctx):
                 "inn_stay": False,
                 # 滞在のあいだ主を据える前の値（戻すために控える）。
                 "owner_was": None,
-                # 手が空くのを待っているボタンの足し直し（見張りは同時に1つ）。
-                "retry": False,
                 # 滞在を締める `VacationEndManager` を起こした（二度は起こさない）。
                 "ending": False,
                 # 活動の後の選択肢を待機表示で覆っている（締め終えたら解く）。
@@ -457,18 +528,11 @@ def apply(ctx):
     modnpc.install(ctx, write=write)
 
     # ------------------------------------------------------------ 補助
-    def warn_once(token, text):
-        """同じ理由の WARN は1度だけ書く。
-
-        当て直しは選択肢が組まれるたびに走るので、素直に書くと
-        「立てられない」理由が1手ごとに1行ずつ積もる（ログが読めなくなる）。
-        直った（＝建った）ら覚えを落とすので、次に同じことが起きればまた出る。
-        """
-        if token in state["warned"]:
-            return False
-        state["warned"].add(token)
-        write(text)
-        return True
+    # 同じ理由の WARN は1度だけ書く（`ctx.once`。覚えは注入をまたいで `state["warned"]` に置く）。
+    # 当て直しは選択肢が組まれるたびに走るので、素直に書くと
+    # 「立てられない」理由が1手ごとに1行ずつ積もる（ログが読めなくなる）。
+    # 直った（＝建った）ら `warn_once.forget` で覚えを落とすので、次に同じことが起きればまた出る。
+    warn_once = ctx.once(write, store=state["warned"])
 
     # ------------------------------------------------------------ 控え
     def current_key(app):
@@ -632,10 +696,8 @@ def apply(ctx):
     def game_stay_here(app):
         """いまの宿泊の長さ。**これが答え**。誰が決めたかを1度だけログに残す。
 
-        版39 まではここを「まだ宿屋を見ていない世界の落ちどころ」にして、
-        宿屋の部屋の選択肢から観測した値のほうを答えにしていた。
-        観測は設定を変えても更新されない（書き直すのは部屋の一覧を出したときだけ）ので、
-        `3ヵ月` に戻した後も1ヵ月のまま滞在していた（実機。§3.62 #11）。
+        宿屋の部屋の選択肢から観測した値は答えにしない。
+        観測は設定を変えても更新されない（書き直すのは部屋の一覧を出したときだけ。§3.62 #11）。
         月数と日数の両方を持っているのも窓口だけ
         （`1ヵ月` と `1週間` はどちらも月数が 1 で、月数では見分けられない）。
         """
@@ -665,51 +727,15 @@ def apply(ctx):
                           seen, months))
         return months
 
-    def remember_stay_days(app, days, months=None, why="the inn"):
-        """滞在1回で**実際に進んだ日数**を控える。
-
-        月数×30 とは限らない。`315_vacation_custom` の週単位は
-        ゲームに渡す月数を1にしたまま、日数だけを設定の値へ縮める
-        （宿は `宿泊する(1週間)` で7日だった。VERIFICATION.md §3.62）。
-        賃貸の1期はこの日数を数えるので、月数ではなくこちらで数える。
-
-        **どの月数で測ったか**を一緒に控える。
-        月数が変わったら（宿屋の部屋を見て覚え直した・設定を変えた）、
-        前に測った日数はもうその答えではない。
-        """
-        try:
-            value = int(days)
-        except (TypeError, ValueError):
-            return False
-        if value < 1:
-            return False
-        try:
-            tag = int(str(months))
-        except (TypeError, ValueError):
-            tag = None
-        key = current_key(app)
-        bucket = bucket_of(key)
-        if bucket.get("stay_days") == value and bucket.get("stay_days_for") == tag:
-            return True
-        bucket["stay_days"] = value
-        bucket["stay_days_for"] = tag
-        worlds.save(key)
-        write("stay length: {} moved the calendar {} day(s) (months={})".format(
-            why, value, tag))
-        return True
-
     def stay_days(app):
         """滞在1回で進む日数。ローダの窓口の答え（`days` が無ければ月数×30）。
 
-        版39 までは実際に進んだ日数の控えを先に見ていた。
-        `315_vacation_custom` の週単位も `1ヵ月` もゲームに渡る月数は 1 なので、
-        「測ったときの月数が今と違えば使わない」（`stay_days_for`）では
-        この2つを見分けられず、`1週間` に変えた後も30日で数えていた
-        （実機。§3.62 #11）。
+        月数×30 とは限らない。`315_vacation_custom` の週単位は月数を 1 にしたまま
+        日数だけを縮めるので、月数からは数えられない（§3.62 #11）。
         窓口は月数と日数の両方を持っている。
         """
         plan = game_stay_here(app)
-        return plan["days"] if plan.get("days") else plan["months"] * DAYS_PER_MONTH
+        return plan["days"] if plan.get("days") else plan["months"] * durations.DAYS_PER_MONTH
 
     def lease_days(app):
         """賃貸の1期の長さ（日）。**滞在 `RENT_STAYS` 回ぶん**。
@@ -762,7 +788,7 @@ def apply(ctx):
         stored = keeper.get("name")
         if stored:
             return str(stored)
-        return landlord.keeper_choice(keeper.get("id"))[0]
+        return landlord.keeper_choice(keeper.get("id"), lang=llm.prompt_language())[0]
 
     def keeper_names(app, skip=None):
         """新しい管理人が避ける名前。**その世界で使われている名前を全部**。
@@ -786,12 +812,15 @@ def apply(ctx):
                 found.append(name)
         return found
 
-    def generate_keeper(app, record, keeper_id, taken):
+    def generate_keeper(app, record, keeper_id, taken, lang="ja"):
         """管理人の素データをゲームと同じ生成 AI に作らせる。作れなければ None。
 
         呼ぶのは**契約を結ぶときの1回だけ**。答えは控えに持つので、
         建て直しでもロードでも二度と聞かない（同じ人が戻る）。
         呼べない版・読めない答えのときは None を返し、呼ぶ側が表から選ぶ。
+        プロンプトは日本語のまま。出力の言語の指示は LLM に書かせる言語（`llm.output_language()`）で足す
+        （`llm.add_language_rule`。TECH.md §5.3）。素データの表と字数の上限は世界の言語（`lang`）で引く。
+        前は出力の言語の指示にも `lang`（プロンプトの言語）を渡していた。
         """
         if str(KEEPER_SOURCE).lower() != "llm":
             return None
@@ -803,17 +832,19 @@ def apply(ctx):
         if structure is None:
             write("keeper: cannot build the structure; using the table")
             return None
+        house = house_in(record.get("name"), lang)
         system, user = landlord.keeper_prompt(
-            record.get("kind"), record.get("area_name"), record.get("name"),
+            record.get("kind"), record.get("area_name"), house,
             ui.world_overview(app), player_name(app), taken)
         answer = llm.ask(ctx, KEEPER_MANAGER,
-                         [{"role": "system", "content": system},
-                          {"role": "user", "content": user}],
+                         llm.add_language_rule([{"role": "system", "content": system},
+                                                {"role": "user", "content": user}],
+                                               llm.output_language()),
                          timeout=KEEPER_TIMEOUT, structure=structure,
                          label="real estate", write=write)
         fields = landlord.keeper_fields_from(
-            answer, record.get("kind"), record.get("area_name"), record.get("name"),
-            keeper_id, player=player_name(app), taken=taken)
+            answer, record.get("kind"), record.get("area_name"), house,
+            keeper_id, player=player_name(app), taken=taken, lang=lang)
         if fields is None:
             write("keeper: the answer was not usable; using the table")
             return None
@@ -828,13 +859,15 @@ def apply(ctx):
         """
         keeper_id = keeper_id_for(record.get("area"))
         taken = keeper_names(app, skip=record)
-        fields = generate_keeper(app, record, keeper_id, taken)
+        # 素データはゲームのプロンプトに載るので、契約を結んだときの世界の言語で作る
+        lang = llm.prompt_language()
+        fields = generate_keeper(app, record, keeper_id, taken, lang)
         source = "llm"
         if fields is None:
             source = "table"
             fields = landlord.keeper_fields(
-                record.get("kind"), record.get("area_name"), record.get("name"),
-                keeper_id, player=player_name(app), taken=taken)
+                record.get("kind"), record.get("area_name"), house_in(record.get("name"), lang),
+                keeper_id, player=player_name(app), taken=taken, lang=lang)
         keeper = {"id": keeper_id,
                   "name": fields.get("name"),
                   "role": landlord.role_of(record.get("kind")),
@@ -852,9 +885,10 @@ def apply(ctx):
         made = keeper.get("fields")
         if isinstance(made, dict) and made.get("name"):
             return dict(made)
+        lang = llm.prompt_language()
         return landlord.keeper_fields(record.get("kind"), record.get("area_name"),
-                                      record.get("name"), keeper.get("id"),
-                                      name=keeper.get("name"))
+                                      house_in(record.get("name"), lang), keeper.get("id"),
+                                      name=keeper.get("name"), lang=lang)
 
     def register_keeper(app, record):
         """管理人の層を積む。id を返す（控えに居なければ空）。
@@ -890,7 +924,7 @@ def apply(ctx):
         taken = keeper_names(app, skip=record)
         if not name or name not in taken:
             return name
-        fresh = str(landlord.keeper_choice(keeper.get("id"), taken)[0])
+        fresh = str(landlord.keeper_choice(keeper.get("id"), taken, llm.prompt_language())[0])
         if fresh in taken:
             write("WARN keeper: {!r} is already used in this world and the table has "
                   "no free name; leaving it as it is".format(name))
@@ -961,7 +995,7 @@ def apply(ctx):
         modnpc.place(app, keeper_id, str(record.get("area")),
                      str(record.get("facility")),
                      owner=True, listed=False, world=world, write=write)
-        state["warned"].discard(("keeper", keeper_id))
+        warn_once.forget(("keeper", keeper_id))
         return keeper_id
 
     def drop_keeper(app, record):
@@ -975,7 +1009,7 @@ def apply(ctx):
         keeper_id = str(keeper.get("id"))
         modnpc.unregister(OWNER, keeper_id, app=app, write=write)
         keepers_registered.discard(keeper_id)
-        state["warned"].discard(("keeper", keeper_id))
+        warn_once.forget(("keeper", keeper_id))
         record.pop("keeper", None)
         write("keeper: {!r} is no longer the keeper of {!r}".format(
             keeper.get("name"), record.get("name")))
@@ -1003,9 +1037,9 @@ def apply(ctx):
         record = record_of(app, facility_id)
         if record is None or record.get("lapsed"):
             return []
-        return [{"key": "stay", "label": STAY_LABEL,
+        return [{"key": "stay", "label": t(STAY_LABEL),
                  "on": lambda info: start_stay(info["app"])},
-                {"key": "storage", "label": STORAGE_LABEL,
+                {"key": "storage", "label": t(STORAGE_LABEL),
                  "on": lambda info: open_storage(info["app"])}]
 
     def register_home(record):
@@ -1019,26 +1053,18 @@ def apply(ctx):
         if not facility_id:
             return ""
 
-        def choices(info):
-            found = home_choices(info["app"], info["facility_id"])
-            return [] if found is None else found
-
-        def no_exit(info):
-            # 滞在の最中は出口も出さない（活動の選択肢に混ぜない）。
-            return [] if home_choices(info["app"], info["facility_id"]) is None \
-                else info["args"]["choices"]
-
         modfacility.register(
             OWNER, facility_id=facility_id,
-            fields={"name": record.get("name") or "",
-                    "description": _description_of(record.get("kind"))},
-            choices=choices, exit_label=LEAVE_LABEL,
+            fields={"name": house_in(record.get("name") or "", None),
+                    "description": _description_of(record.get("kind"), llm.prompt_language())},
+            choices=lambda info: home_choices(info["app"], info["facility_id"]),
+            # 層は選択肢が組まれるたびに積み直すので、言語を変えても次の組み直しで揃う。
+            exit_label=lambda: t(LEAVE_LABEL),
             keep_inside=lambda info: keeps_inside(info["app"], info["facility_id"]),
             # 家では `会話する` を出さない（`modfacility` の `hide`。TECH.md §5.8）。
             hide=HIDDEN_HOME_CLASSES,
             # 絵は描かない。ゲームが名前で引いて生成する（`modfacility は絵に触らない`。TECH.md §5.8）。
-            on={"choices": no_exit,
-                "leave": lambda info: end_stay(info["app"], "left the building")},
+            on={"leave": lambda info: end_stay(info["app"], "left the building")},
             write=write)
         return facility_id
 
@@ -1087,8 +1113,7 @@ def apply(ctx):
                           "WARN {}: {!r} is not standing in area {!r}".format(
                               why, record.get("name"), area_id))
                 continue
-            state["warned"].discard(("hub", key, area_id))
-            state["warned"].discard(("area", key, area_id))
+            warn_once.forget(("hub", key, area_id), ("area", key, area_id))
             if not standing:
                 built += 1
         if built:
@@ -1113,7 +1138,7 @@ def apply(ctx):
             return False
         if gold < price:
             screen.say(app, ui.rewrite_coins(
-                "手持ちが足りない（{}G 必要だ）。".format(ui.money(price))))
+                t("手持ちが足りない（{price}G 必要だ）。", price=ui.money(price))))
             return False
         day = ui.game_day(app)
         term = 0 if kind == "owned" else lease_days(app)
@@ -1141,18 +1166,19 @@ def apply(ctx):
         if facility is None:
             modfacility.unregister(OWNER, facility_id, app=app, write=write)
             write("WARN sign: cannot build in area {!r}".format(area_id))
-            screen.say(app, "この土地には建てられる場所が無いようだ。")
+            screen.say(app, t("この土地には建てられる場所が無いようだ。"))
             return False
         # 管理人を決める（生成 AI に聞くのはここ1回だけ）。控えに書くだけで、
         # ここでは控えに書くだけ。名簿へ載せて主に据えるのは `seat_keeper`。
         keeper = make_keeper(app, record)
         # 代金を先に引き、引けたときだけ契約を控えに載せる。控えは即座にファイルになるので、
         # 逆の順では引けなかった回にも家が残る。
-        if ui.add_gold(app, -price, on_error=lambda msg: write("WARN sign: " + msg)) is None:
+        if ui.add_gold(app, -price, refresh=True,
+                       on_error=lambda msg: write("WARN sign: " + msg)) is None:
             modfacility.unregister(OWNER, facility_id, app=app, write=write)
             write("WARN sign: cannot charge {}; the contract in area {!r} was not made".format(
                 price, area_id))
-            screen.say(app, "手続きが済まなかった。")
+            screen.say(app, t("手続きが済まなかった。"))
             return False
         bucket_of(current_key(app))["contracts"].append(record)
         save(app)
@@ -1160,10 +1186,10 @@ def apply(ctx):
         write("signed: {} {!r} id={} area={!r} price={} due={} keeper={}".format(
             kind, name, facility_id, area_id, price, record["due"],
             keeper.get("id") if keeper else None))
-        lines = [_fmt(SIGNED_TEXT, area=record["area_name"], name=name)]
+        lines = [t(SIGNED_TEXT, area=record["area_name"], name=shown_house(name))]
         if keeper:
-            lines.append(_fmt(KEEPER_TEXT, keeper=keeper_name(app, record),
-                              role=landlord.role_of(kind)))
+            lines.append(t(KEEPER_TEXT, keeper=keeper_name(app, record),
+                           role=t(landlord.role_of(kind))))
         screen.say(app, ui.rewrite_coins(" ".join(lines)))
         return True
 
@@ -1233,10 +1259,10 @@ def apply(ctx):
         record["lapsed"] = True
         count = seize(app, record)
         standing = take_down(app, record, "lapse")
-        lines = [_fmt(text, area=record.get("area_name") or "その土地",
-                      name=record.get("name") or "家")]
+        lines = [t(text, area=record.get("area_name") or t("その土地"),
+                   name=shown_house(record.get("name") or t("家")))]
         if count:
-            lines.append(_fmt(SEIZED_TEXT, count=count))
+            lines.append(t(SEIZED_TEXT, count=count))
         if standing:
             drop_contract(app, record)
         else:
@@ -1254,10 +1280,10 @@ def apply(ctx):
         else:
             record["lapsed"] = True
             save(app)
-        lines = [_fmt(RELEASED_TEXT, area=record.get("area_name") or "その土地",
-                      name=record.get("name") or "家")]
+        lines = [t(RELEASED_TEXT, area=record.get("area_name") or t("その土地"),
+                   name=shown_house(record.get("name") or t("家")))]
         if count:
-            lines.append(_fmt(SEIZED_TEXT, count=count))
+            lines.append(t(SEIZED_TEXT, count=count))
         write("released: {!r} in area {!r}".format(record.get("name"),
                                                    record.get("area")))
         screen.say(app, " ".join(lines))
@@ -1297,7 +1323,7 @@ def apply(ctx):
         confined, by = confinement.why(app)
         if confined:
             # 牢の中などで閉じ込められている間は家賃を引き続けず、借りている家の契約をその場で打ち切る
-            # （2026-10-21。服役の年ごとに家賃が引かれていた）。建売は残す。
+            # （VERIFICATION.md §3.62 #15）。建売は残す。
             for record in list(contracts_of(current_key(app))):
                 if _is_lease(record) and not record.get("lapsed"):
                     write("rent: ended {!r} while confined ({}; {})".format(record.get("name"), confined, by))
@@ -1332,7 +1358,7 @@ def apply(ctx):
                     due = None
                     break
                 # 引けたときだけ期限を進める（逆の順では、引けなかった回にも期限だけ延びる）。
-                if ui.add_gold(app, -rent,
+                if ui.add_gold(app, -rent, refresh=True,
                                on_error=lambda msg: write("WARN rent: " + msg)) is None:
                     write("WARN rent: cannot charge {} for {!r}; the due day stays {}".format(
                         rent, record.get("name"), due))
@@ -1354,16 +1380,16 @@ def apply(ctx):
                                      proceed_on_timeout=True, tag="rent save")
                 else:
                     save_soon(app, "rent")
-                announce(app, _fmt(RENEWED_TEXT, name=record.get("name") or "家",
-                                   price=ui.money(paid)), idle=idle)
+                announce(app, t(RENEWED_TEXT, name=shown_house(record.get("name") or t("家")),
+                                price=ui.money(paid)), idle=idle)
                 continue
             left = due - day
             if NOTICE_DAYS and left <= int(NOTICE_DAYS) and record.get("notified") != due:
                 record["notified"] = due
                 save(app)
                 holdings.notify(playthrough=current_key(app))   # 「家と施設」の行に赤い点
-                announce(app, _fmt(NOTICE_TEXT, name=record.get("name") or "家",
-                                   days=left), idle=idle)
+                announce(app, t(NOTICE_TEXT, name=shown_house(record.get("name") or t("家")),
+                                days=left), idle=idle)
 
     # ------------------------------------------------------------ 画面
     def show_office(app):
@@ -1374,9 +1400,8 @@ def apply(ctx):
         """
         if contract_here(app) is None:
             area = ui.current_area(app)
-            area_name = frames.short(getattr(area, "name", ""), 40) or "この土地"
-            screen.say(app, "{}で借りられる家と、買い取れる家。".format(
-                area_name))
+            area_name = frames.short(getattr(area, "name", ""), 40) or t("この土地")
+            screen.say(app, t("{area}で借りられる家と、買い取れる家。", area=area_name))
         choices.open_screen(app, state["owner"], OFFICE_SCREEN)
 
     def office_screen(app, view, _data):
@@ -1386,41 +1411,43 @@ def apply(ctx):
         out = []
         record = contract_here(app)
         if record is None:
-            texts = (("rent", RENT_LABEL.format(ui.money(_price_of("rent")),
-                                                lease_days(app))),
-                     ("owned", BUY_LABEL.format(ui.money(_price_of("owned")))))
+            texts = (("rent", t(RENT_LABEL, price=ui.money(_price_of("rent")),
+                                days=lease_days(app))),
+                     ("owned", t(BUY_LABEL, price=ui.money(_price_of("owned")))))
             for kind, label in texts:
                 text = ui.rewrite_coins(label)
                 out.append(choices.Choice(text, on_press=_press("sign", kind, text)))
         else:
-            out.append(choices.Choice(STATUS_LABEL, on_press=_press("status", None, STATUS_LABEL)))
-            out.append(choices.Choice(RELEASE_LABEL, on_press=_press("release", None, RELEASE_LABEL)))
+            for action, label in (("status", t(STATUS_LABEL)), ("release", t(RELEASE_LABEL))):
+                out.append(choices.Choice(label, on_press=_press(action, None, label)))
         if seized_of(app):
-            text = ui.rewrite_coins(RECLAIM_LABEL.format(ui.money(int(RECLAIM_FEE))))
+            text = ui.rewrite_coins(t(RECLAIM_LABEL, price=ui.money(int(RECLAIM_FEE))))
             out.append(choices.Choice(text, on_press=_press("reclaim", None, text)))
-        out.append(choices.Choice(CANCEL_LABEL, on_press=_press("cancel", None, CANCEL_LABEL)))
+        cancel = i18n.game(CANCEL_LABEL)
+        out.append(choices.Choice(cancel, on_press=_press("cancel", None, cancel)))
         return out
 
     def show_status(app):
         """契約の中身を1行で出して、元の画面へ戻す。"""
         record = contract_here(app)
         if record is None:
-            screen.say(app, "この土地に契約は無い。")
+            screen.say(app, t("この土地に契約は無い。"))
         else:
             day = ui.game_day(app)
             due = record.get("due")
+            name = shown_house(record.get("name"))
             if record.get("kind") == "owned":
-                line = "{}は買い取った物件で、期限は無い。".format(record.get("name"))
+                line = t("{name}は買い取った物件で、期限は無い。", name=name)
             elif isinstance(due, int) and isinstance(day, int):
-                line = "{}の契約はあと{}日、家賃は{}日ごとに{}G。".format(
-                    record.get("name"), due - day, record.get("term"),
-                    ui.money(record.get("rent")))
+                line = t("{name}の契約はあと{days}日、家賃は{term}日ごとに{price}G。",
+                         name=name, days=due - day, term=record.get("term"),
+                         price=ui.money(record.get("rent")))
             else:
-                line = "{}の契約は続いている。".format(record.get("name"))
+                line = t("{name}の契約は続いている。", name=name)
             items = storage_of(app, record)
             if items:
-                line += " {}には{}点。".format(
-                    STORAGE_NAME if STORAGE_SHARED else "保管庫", len(items))
+                # 共有でも建物ごとでも、呼び名は同じ「保管庫」。
+                line += " " + t("{storage}には{count}点。", storage=t(STORAGE_NAME), count=len(items))
             screen.say(app, ui.rewrite_coins(line))
         back(app, "status")
 
@@ -1437,25 +1464,25 @@ def apply(ctx):
         """役場の預かり品を引き取る。"""
         seized = seized_of(app)
         if not seized:
-            screen.say(app, "預かっている品は無い。")
+            screen.say(app, t("預かっている品は無い。"))
             back(app, "nothing seized")
             return
         fee = int(RECLAIM_FEE)
         gold = ui.gold_of(app)
         if gold is None or gold < fee:
             screen.say(app, ui.rewrite_coins(
-                "引き取り料の{}G が足りない。".format(ui.money(fee))))
+                t("引き取り料の{price}G が足りない。", price=ui.money(fee))))
             back(app, "cannot pay the fee")
             return
         player = getattr(app, "player", None)
-        inv = storage.inventory_dict(player)
+        inv = loader_items.inventory_of(player)
         if inv is None:
             write("WARN reclaim: cannot read the player's inventory")
             back(app, "no inventory")
             return
         # 持ち物に戻った品だけを数え、戻らなかった品は預かりに残す
         # （`storage.fill` と同じ確かめ方）。控えから消した品は世界から消える。
-        moved, left = 0, {}
+        moved, left, landed = 0, {}, []
         for key, data in sorted(seized.items()):
             target = storage.free_key(inv, key)
             try:
@@ -1468,6 +1495,7 @@ def apply(ctx):
                 inv[str(target)] = item
             if str(target) in inv:
                 moved += 1
+                landed.append(str(target))
             else:
                 write("WARN reclaim: {} {} did not land in the inventory".format(
                     key, storage.describe(data)))
@@ -1475,15 +1503,23 @@ def apply(ctx):
         if not moved:
             # 1点も戻せなかった回は料金を取らない（預かりはそのまま）。
             write("WARN reclaim: nothing came back; the fee was not charged")
-            screen.say(app, "預かり品を受け取れなかった。")
+            screen.say(app, t("預かり品を受け取れなかった。"))
             back(app, "nothing reclaimed")
             return
-        ui.add_gold(app, -fee, on_error=lambda msg: write("WARN reclaim: " + msg))
+        if ui.add_gold(app, -fee, refresh=True,
+                       on_error=lambda msg: write("WARN reclaim: " + msg)) is None:
+            # 料金を引けなかった。戻した品を引き上げ、預かりはそのまま残す（品だけ戻さない）。
+            for target in landed:
+                inv.pop(target, None)
+            write("WARN reclaim: the fee could not be charged; {} item(s) stay seized".format(moved))
+            screen.say(app, t("預かり品を受け取れなかった。"))
+            back(app, "fee not charged")
+            return
         bucket_of(current_key(app))["seized"] = left
         save(app)
         write("reclaimed: {} item(s) for {}{}".format(
             moved, fee, " ({} left)".format(len(left)) if left else ""))
-        screen.say(app, ui.rewrite_coins(_fmt(RECLAIMED_TEXT, count=moved)))
+        screen.say(app, ui.rewrite_coins(t(RECLAIMED_TEXT, count=moved)))
         save_soon(app, "reclaim")
         back(app, "reclaimed")
 
@@ -1568,7 +1604,7 @@ def apply(ctx):
         state["free_stay"]["borrowed"] = borrowed
         write("stay: starting {} months={} quality={!r} at {!r}".format(
             STAY_CLS, stay_months(app), STAY_QUALITY, record.get("name")))
-        screen.start_phase(app, phase, STAY_LABEL)
+        screen.start_phase(app, phase, t(STAY_LABEL))
 
     def inside_home(app, record):
         """いま**自分の家**の中に立っているか（切れた契約の建物は自分の家ではない）。
@@ -1654,7 +1690,7 @@ def apply(ctx):
             write("storage: no contract here")
             return
         player = getattr(app, "player", None)
-        if storage.inventory_dict(player) is None:
+        if loader_items.inventory_of(player) is None:
             write("WARN storage: cannot read the player's inventory")
             return
         gather_into_shared(app)
@@ -1669,6 +1705,8 @@ def apply(ctx):
         seat_keeper(app, record, modfacility.facility_of(app, record.get("facility")))
         holder = keeper_character(app, record)
         name = STORAGE_NAME if STORAGE_SHARED else (record.get("name") or "保管庫")
+        # 画面の見出しの形（`name` は持ち主の名前とログに原文のまま使う）。
+        header = t(STORAGE_NAME) if STORAGE_SHARED else shown_house(record.get("name") or t("保管庫"))
         if holder is None:
             write("WARN storage: {!r} has no keeper; the window borrows a holder"
                   .format(record.get("name")))
@@ -1683,14 +1721,19 @@ def apply(ctx):
         # 管理人の持ち物は**窓を開いている間だけ**の姿。前の窓の残りが在れば先に払う
         # （控えが正で、実体はそこから毎回作り直す）。
         empty_holder(holder)
+        # 作り直せない控えは飛ばして窓を開き、閉じるときに控えへ戻す（`write_down`）。
+        # 1件で止めると、並びが毎回同じなので同じ1件で毎回止まり、他の品も取り出せなくなる。
+        unbuilt = {}
         try:
-            storage.fill(app, holder, items, write=write)
+            storage.fill(app, holder, items, write=write, skipped=unbuilt)
         except Exception:
             ctx.log_exc("real estate: cannot rebuild the stored items")
             return
+        # `opening` は窓が組み上がるまでの印。その間に別の窓の `turnoff_window_visibility` が来ても
+        # 「閉じた」と取り違えない（`close_if_hidden`）。
         state["storage"] = {"holder": holder, "area": str(record.get("area")),
-                            "name": name}
-        player_name = frames.short(frames.text_of(player, "name"), 40) or "所持品"
+                            "name": name, "unbuilt": unbuilt, "opening": True}
+        player_name = frames.short(frames.text_of(player, "name"), 40) or i18n.game(INVENTORY_TEXT)
 
         def show():
             # **窓を開くのはメインスレッドから**。
@@ -1706,9 +1749,11 @@ def apply(ctx):
                 ctx.log_exc("real estate: toggle_twin_inventory_window failed")
                 state["storage"] = None
                 return
+            if isinstance(state.get("storage"), dict):
+                state["storage"]["opening"] = False
             # 借りているのは店の売買の窓なので、右の見出しは「所持品」で固定されている。
             # 窓が組み上がる次のフレームで、この保管庫の名前に描き替える（`402_` と同じ）。
-            screen.schedule(lambda: rename_right_header(app, name), 0)
+            screen.schedule(lambda: rename_right_header(app, header), 0)
             write("storage: opened {!r} with {} item(s) ({})".format(
                 name, len(items), "shared" if STORAGE_SHARED else "this building"))
 
@@ -1718,13 +1763,15 @@ def apply(ctx):
         """2枚並びの窓の右側の見出しを保管庫の名前にする。
 
         文言「所持品」のウィジェットを HUD から探して、最初の1つだけ書き換える。
+        英語表示ではゲームの訳（`i18n.game`）で出ているので、原文と訳の両方を見る。
         """
         hud = ui.find_hud(app)
         if hud is None:
             return
+        wanted = (INVENTORY_TEXT, i18n.game(INVENTORY_TEXT))
         for widget in ui.walk_widgets(hud, oldest_first=True):
             text = frames.text_of(widget, "text")
-            if isinstance(text, str) and text.strip() == "所持品":
+            if isinstance(text, str) and text.strip() in wanted:
                 try:
                     widget.text = name
                     write("storage: the right header is {!r}".format(name))
@@ -1745,7 +1792,7 @@ def apply(ctx):
         同じ品が写り（保存のたびに持ち物まで控える。TECH.md §5.7）、
         次に開いたときに控えと写しで二重になる。
         """
-        inv = storage.inventory_dict(holder) if holder is not None else None
+        inv = loader_items.inventory_of(holder) if holder is not None else None
         if not isinstance(inv, dict) or not inv:
             return 0
         count = len(inv)
@@ -1768,6 +1815,11 @@ def apply(ctx):
         if items is None:
             write("WARN {}: cannot read the holder's inventory".format(why))
             return 0
+        # 開くときに作り直せなかった控えは、窓に出ていなくても控えから消さない。
+        open_window = state.get("storage")
+        unbuilt = open_window.get("unbuilt") if isinstance(open_window, dict) else None
+        for key, data in sorted((unbuilt or {}).items()):
+            items[key if key not in items else storage.free_key(items, key)] = data
         set_storage(app, record, items)
         write("{}: the storage now holds {} item(s){}".format(
             why, len(items), " (lost {})".format(lost) if lost else ""))
@@ -1783,8 +1835,8 @@ def apply(ctx):
         if item is None:
             write("WARN storage sync: the widget has no item_instance")
             return
-        old_inv = storage.inventory_dict(old_owner)
-        new_inv = storage.inventory_dict(new_owner)
+        old_inv = loader_items.inventory_of(old_owner)
+        new_inv = loader_items.inventory_of(new_owner)
         if not isinstance(old_inv, dict) or not isinstance(new_inv, dict):
             write("WARN storage sync: unreadable inventory")
             return
@@ -1837,11 +1889,43 @@ def apply(ctx):
                 return True
         return False
 
+    def return_unwritable(app, holder):
+        """控えに書き出せない品を主人公の持ち物へ戻す。戻した点数を返す。
+
+        預けた品は控えが正で、閉じるときに管理人の手元を空にする。
+        控えに入らない品（属性が JSON にならないもの。ローダの `items.to_dict`）を
+        そのまま空にすると世界から消えるので、手元を空にする前に持ち主へ返す。
+        """
+        player = getattr(app, "player", None)
+        src = loader_items.inventory_of(holder) if holder is not None else None
+        dst = loader_items.inventory_of(player) if player is not None else None
+        if not isinstance(src, dict) or not isinstance(dst, dict):
+            return 0
+        moved = 0
+        for key, item in list(src.items()):
+            if loader_items.to_dict(item) is not None:
+                continue
+            src.pop(key, None)
+            new_key = storage.free_key(dst, key)
+            dst[new_key] = item
+            for attr, value in (("id", str(new_key)), ("obtainer", player)):
+                try:
+                    setattr(item, attr, value)
+                except Exception:
+                    pass
+            moved += 1
+            write("WARN storage: {!r} cannot be kept in the storage; returned to the player "
+                  "(key {} -> {})".format(frames.short(getattr(item, "name", "?"), 40),
+                                          key, new_key))
+        return moved
+
     def close_storage(app, why):
         """窓が閉じたときの後始末。"""
         if state.get("storage") is None:
             return
         write_down(app, why)
+        if return_unwritable(app, storage_holder()):
+            save_soon(app, why)
         # 控えへ写したら持ち主の手元は空にする（管理人に品を住まわせない）。
         empty_holder(storage_holder())
         state["storage"] = None
@@ -1872,7 +1956,7 @@ def apply(ctx):
         ゲームは活動の後に `まだ宿泊する` と `宿泊を終える` を並べ、
         `327_inn_quality` は残りの回数があれば活動を先頭に足し直す。
         こちらは1泊＝活動1回なので手が空いたら締めるが、手が空くまで
-        （`when_idle` の待ち）その選択肢が見えていた（実機 2026-09-25）。
+        （`when_idle` の待ち）その選択肢が見える（VERIFICATION.md §3.62 #12）。
 
         選択肢そのもの（`app.buttons`）には触らない。覆うのは表示だけで
         （`screen.busy_on`。GAME.md §2.4）、締められなかったときは覆いを解けば
@@ -1902,7 +1986,7 @@ def apply(ctx):
         write("stay menu: covered {} until the stay ends (one activity per stay)".format(
             [entry.get("text") for entry in buttons if isinstance(entry, dict)]))
         # その場で覆う（ワーカースレッドのまま）。ゲームは組んだ次のフレームで塗るので、
-        # Clock へ回すと1フレームだけ選択肢が見える（実機 2026-09-25）。
+        # Clock へ回すと1フレームだけ選択肢が見える（§3.62 #12）。
         # `busy_on` が直に触るのは旗と一覧だけで、画面に触る手は向こうが Clock へ回す。
         screen.busy_on(app)
         return True
@@ -1915,43 +1999,21 @@ def apply(ctx):
         write("stay menu: uncovered ({})".format(why))
         screen.schedule(lambda: screen.busy_off(app))
 
-    def is_facility_screen(buttons):
-        """施設の選択肢の画面か（移動のボタンが1つでもある）。"""
-        if not isinstance(buttons, list):
-            return False
-        return any(ui.spec_cls_name(entry) == MOVE_CLS for entry in buttons)
-
     def offer(app, view):
         """役場の窓口のボタン（窓口 `choices` の `offer`。組み直しのたびに呼ばれる）。
 
         建物の中の選択肢・出口・建物への道は**ローダが出す**（TECH.md §5.8）。
         ここに残るのは、ゲームの施設（役場）に足す1つだけ。
         """
-        if state.get("free_stay") is not None or not is_facility_screen(view.buttons):
+        if state.get("free_stay") is not None or not ui.is_facility_screen(view.buttons):
             return None
         if not landlord.at_facility_type(app, OFFICE_FACILITY_TYPE):
             return None
-        return [choices.Choice(OFFICE_LABEL, place=choices.at(max(len(view.buttons) - 1, 0)),
-                               on_press=_press("office", None, OFFICE_LABEL))]
+        label = t(OFFICE_LABEL)
+        return [choices.Choice(label, place=choices.at(max(len(view.buttons) - 1, 0)),
+                               on_press=_press("office", None, label))]
 
-    # ------------------------------------------------------------ 自前のフェーズ
-    class EstatePhase(object):
-        """自前のフェーズ。**`PhaseSpec` には決して載せない**（セーブに焼かれる）。"""
-
-        def __init__(self, app, action, kind):
-            self.app = app
-            self.action = action
-            self.kind = kind
-
-        def execute(self, choice_text):
-            state["acting"] = True
-            try:
-                run_action(self.app, self.action, self.kind)
-            except Exception:
-                ctx.log_exc("real estate: phase {!r} failed".format(self.action))
-            finally:
-                state["acting"] = False
-
+    # ------------------------------------------------------------ 押下の処理
     def run_action(app, action, kind):
         if action == "office":
             show_office(app)
@@ -2049,15 +2111,17 @@ def apply(ctx):
                 write("ignored {!r}: the previous press is still running".format(text))
                 return None
             write("pressed {!r} ({} kind={})".format(text, action, kind))
-            screen.start_phase(app, EstatePhase(app, action, kind), text,
-                               fallback=lambda: run_action(app, action, kind))
+            # 使い捨てのフェーズはローダが作る（`PhaseSpec` に載せない注意もそちら）。
+            # 処理の間は `state["acting"]` を立て、連打の2発目を上で捨てる
+            screen.run_phase(app, text, run_action, action, kind, label=action,
+                             acting=(state, "acting"))
             return None
         return on_press
 
     # 選択肢と押下はローダの窓口 `choices`（TECH.md §3.3.14 の宣言型の口）に預ける。
     # 役場の窓口のボタンは `offer`、窓口の画面は MOD だけの画面（`office_screen`）
     state["owner"] = choices.provide(ctx, screen, refresh=refresh_choices, after=after_refresh, offer=offer,
-                                     screens={OFFICE_SCREEN: office_screen}, labels=OUR_LABEL_PREFIXES)
+                                     screens={OFFICE_SCREEN: office_screen}, labels=our_labels)
 
     def world_loaded(call):
         """セーブを読み込んだ直後、契約中の建物をこの世界へ建て直す。"""
@@ -2071,7 +2135,7 @@ def apply(ctx):
                 state["covered"] = False
                 state["storage"] = None
                 state["pending_demolish"] = []
-                state["warned"] = set()
+                warn_once.forget()          # 覚えの集合は `state["warned"]` のまま空にする
                 state["key_override"] = key
                 # 管理人の層はロードのたびに積み直す。周回（世界×主人公）が変わると
                 # 同じ id（`keeper-<土地>`）に別の人が立つ。
@@ -2119,7 +2183,7 @@ def apply(ctx):
         中身は先に控えへ写し、保存の間だけ手元から外す。
         """
         holder = storage_holder()
-        inv = storage.inventory_dict(holder) if holder is not None else None
+        inv = loader_items.inventory_of(holder) if holder is not None else None
         if not isinstance(inv, dict) or not inv:
             return None
         write_down(app, "save")
@@ -2129,33 +2193,40 @@ def apply(ctx):
             len(kept)))
         return inv, kept
 
-    @ctx.wrap("__main__:InstantaleApp.save_game", required=False)
-    def save_game(orig, self, *args, **kwargs):
-        """保管庫を開いたまま保存するときの後始末（売買中の旗と、管理人の手元）。
+    def save_before(call):
+        """保管庫を開いたまま保存するときの後始末（売買中の旗と、管理人の手元）。ローダの窓口 `saving`。
 
         立ち位置（建て直されない建物の中に居るとき入口へ移す）と、
         建物を指す選択肢の掃除はローダの関所が持つ（TECH.md §5.8）。
         生きている契約の建物は `keeps_inside` で「中のままでよい」と名乗ってある。
         """
-        shopping, stored = None, None
+        # 1つずつ読む。後ろが投げても、先に下ろした売買中の旗は `save_after` で戻す。
+        shopping = stored = None
         try:
-            shopping = quiet_shopping_flag(self)
-            stored = quiet_storage_items(self)
+            shopping = quiet_shopping_flag(call.app)
         except Exception:
-            ctx.log_exc("real estate: cannot check the place before the save")
+            ctx.log_exc("real estate: cannot lower in_shopping before the save")
         try:
-            return orig(self, *args, **kwargs)
-        finally:
-            if stored is not None:
-                try:
-                    stored[0].update(stored[1])
-                except Exception:
-                    ctx.log_exc("real estate: cannot put the stored items back")
-            if shopping is not None:
-                try:
-                    self.in_shopping = shopping
-                except Exception:
-                    ctx.log_exc("real estate: cannot restore in_shopping")
+            stored = quiet_storage_items(call.app)
+        except Exception:
+            ctx.log_exc("real estate: cannot empty the keeper's hands before the save")
+        return shopping, stored
+
+    def save_after(call):
+        """保存が済んだら（投げた回も）、伏せた旗と管理人の手元を戻す。"""
+        shopping, stored = call.memo or (None, None)
+        if stored is not None:
+            try:
+                stored[0].update(stored[1])
+            except Exception:
+                ctx.log_exc("real estate: cannot put the stored items back")
+        if shopping is not None:
+            try:
+                call.app.in_shopping = shopping
+            except Exception:
+                ctx.log_exc("real estate: cannot restore in_shopping")
+
+    saving.on(OWNER, ctx, before=save_before, after=save_after, always=True, write=write)
 
     def after_days(call):
         """日付が進んだら家賃を精算する。日付を動かすのは `elapse_days` の1箇所（GAME.md §2.16）。
@@ -2173,8 +2244,7 @@ def apply(ctx):
 
     # ------------------------------------------------------ 滞在の描写
     def player_name(app):
-        name = getattr(getattr(app, "player", None), "name", "")
-        return name.strip() if isinstance(name, str) and name.strip() else "プレイヤー"
+        return ui.player_name(app, "プレイヤー")
 
     def stay_place(app):
         """描写に添える `(いま居る場所, この街の自分の家, 自分の家か)`。
@@ -2193,37 +2263,42 @@ def apply(ctx):
         place = ui.facility_name(app, facility)
         return (place, home, False) if place else None
 
-    def name_the_place(app, text):
-        """滞在の描写の頼み文に、いま居る場所の1文を足す。触らないなら None。"""
-        if not isinstance(text, str) or SCENE_MARK not in text \
-                or SCENE_HERE not in text or SCENE_HEAD in text \
-                or not any(word in text for word in SCENE_WORDS):
+    def name_the_place(app, text, lang="ja", manager=None):
+        """滞在の描写の頼み文（言語 `lang`）に、いま居る場所の1文を足す。触らないなら None。
+
+        足す文は頼み文の言語で引く。物件の名前は既定の呼び名ならその言語の呼び名にする（`house_in`）。
+        """
+        mark = scene_mark_in(text, lang, manager)
+        if mark is None:
             return None
         found = stay_place(app)
         if found is None:
             return None
         place, home, at_home = found
-        line = (_fmt(HOME_SCENE_TEXT, name=player_name(app), home=home) if at_home
-                else _fmt(INN_SCENE_TEXT, place=place, name=player_name(app),
-                          home=home))
-        write("stay scene: telling the writer the stay is at {!r} (home {!r})".format(
-            place, home))
-        return text.replace(SCENE_MARK, line + "\n" + SCENE_MARK, 1)
+        if lang and lang != "ja":
+            home = house_in(home, lang)
+            if at_home:
+                place = home
+        name = ui.player_name(app, t(SCENE_PLAYER, _lang=lang or "ja"))
+        line = (_fmt(t(HOME_SCENE_TEXT, _lang=lang or "ja"), name=name, home=home) if at_home
+                else _fmt(t(INN_SCENE_TEXT, _lang=lang or "ja"), place=place, name=name, home=home))
+        write("stay scene: telling the writer the stay is at {!r} (home {!r}; {})".format(
+            place, home, lang or "ja"))
+        return text.replace(mark, line + "\n" + mark, 1)
 
-    def tell_where_the_stay_is(texts, site):
-        """ローダから呼ばれる（`llm.wrap_outgoing`）。触らないときは None。"""
+    # 滞在の描写の頼みに足すのはローダの窓口の後の段（`prompts.window(late=True)`。TECH.md §5.18）。
+    # 前の版は送り口（`llm.wrap_outgoing`）で日本語の目印だけを見ていて、英語の頼みには足さなかった。
+    # 後の段は窓口の書き換えの後に登録の新しい順で呼ばれるので、同じ頼みに書き足すほかの MOD との前後は前と同じ。
+    # 頼みの名前は絞らない（場面と締めは同じ名前で送られるなど、名前と関数が1対1でない。GAME.md §2.17）。
+    # 前と同じく全部の頼みの本文を見て、目印と見分ける語で滞在の頼み文だけに足す
+    stay_scene = prompts.window(OWNER + ":stay", ctx, None, write=write, late=True)
+
+    @stay_scene.edit
+    def tell_where_the_stay_is(p):
         app = ui.find_app()
         if app is None:
-            return None
-        changed = [name_the_place(app, text) for text in texts]
-        if not any(text is not None for text in changed):
-            return None
-        return [new if new is not None else old for old, new in zip(texts, changed)]
-
-    # LLM へ出ていく文章を捕まえる口はローダが持っている
-    # （ローカルの3点・クラウドの別名・後から生える別名の掛け直しまで向こうの担当。
-    # GAME.md §2.12）。
-    llm.wrap_outgoing(ctx, tell_where_the_stay_is, label="real estate")
+            return
+        p.each(lambda text: name_the_place(app, text, p.lang, p.manager))
 
     @ctx.wrap("__main__:VacationStartManager.execute", required=False)
     def vacation_start(orig, self, *args, **kwargs):
@@ -2243,8 +2318,6 @@ def apply(ctx):
         home = staying_home(app) if app is not None else None
         if home is None:
             # 宿屋（か、よその MOD の宿）の宿泊。
-            # **実際に何日進んだか**をここで測る（月数×30 とは限らない）。
-            day_before = ui.game_day(app) if app is not None else None
             # 宿代は暦が進んだ後に引かれる（GAME.md §2.17）。
             # 家賃はその引き落としが済むまで見送り、抜けてから払う（`check_leases`）。
             state["inn_stay"] = True
@@ -2257,18 +2330,9 @@ def apply(ctx):
                         check_leases(app, "after the inn stay", idle=True)
                     except Exception:
                         ctx.log_exc("real estate: cannot settle the rent after the inn stay")
-            try:
-                day_after = ui.game_day(app) if app is not None else None
-                if isinstance(day_before, int) and isinstance(day_after, int) \
-                        and not inside_mod_building(app):
-                    remember_stay_days(app, day_after - day_before,
-                                       getattr(self, "months", None))
-            except Exception:
-                ctx.log_exc("real estate: cannot measure the stay")
             return result
         quality = getattr(self, "quality", None) or STAY_QUALITY
         before = ui.gold_of(app)
-        day_before = ui.game_day(app)
         prepaid = prepay_room(app, quality, before)
         try:
             result = orig(self, *args, **kwargs)
@@ -2285,16 +2349,6 @@ def apply(ctx):
             recover(app, "stay failed")
             return None
         settle_room(app, before, prepaid, "stay")
-        try:
-            # 自分の家の滞在でも日数は測れる。
-            # **渡した月数はゲームの宿屋と同じ**なので、他 MOD の日数の細工も
-            # そのまま乗る（宿屋へ行かなくても、1期の長さがここで決まる）。
-            day_after = ui.game_day(app)
-            if isinstance(day_before, int) and isinstance(day_after, int):
-                remember_stay_days(app, day_after - day_before,
-                                   getattr(self, "months", None), why="the home stay")
-        except Exception:
-            ctx.log_exc("real estate: cannot measure the home stay")
         return result
 
     def describe_building(app, home):
@@ -2368,7 +2422,7 @@ def apply(ctx):
             return 0
         if prepaid > 0:
             off = max(off, -prepaid)
-        ui.add_gold(app, off, on_error=lambda msg: write("WARN {}: {}".format(why, msg)))
+        ui.add_gold(app, off, refresh=True, on_error=lambda msg: write("WARN {}: {}".format(why, msg)))
         write("WARN {}: the room cost {} but we prepaid {}; corrected {}".format(
             why, prepaid + off, prepaid, off))
         return off
@@ -2405,104 +2459,94 @@ def apply(ctx):
                 ctx.log_exc("real estate: cannot clear the waiting display")
 
         screen.schedule(give_back, 0)
-        screen.say(app, "落ち着かない。今日は出直したほうがよさそうだ。")
+        screen.say(app, t("落ち着かない。今日は出直したほうがよさそうだ。"))
         write("{}: gave the controls back".format(why))
 
-    @ctx.wrap("__main__:VacationRestManager.execute", required=False)
-    def vacation_rest(orig, self, *args, **kwargs):
-        """休養。自分の家ではこれで滞在を締める。"""
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
-        if app is not None:
-            close_stay_after_activity(app, "rest")
-        return result
+    def install_closer(cls_name, why):
+        """活動の `execute` の後で、自分の家の滞在を締める（社交は後段だけ。`ACTIVITY_CLASSES`）。"""
+        @ctx.wrap("__main__:{}.execute".format(cls_name), required=False)
+        def close_after_activity(orig, self, *args, **kwargs):
+            result = orig(self, *args, **kwargs)
+            app = getattr(self, "app", None) or ui.find_app()
+            if app is not None:
+                close_stay_after_activity(app, why)
+            return result
 
-    @ctx.wrap("__main__:VacationTrainManager.execute", required=False)
-    def vacation_train(orig, self, *args, **kwargs):
-        """訓練。同上。"""
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
-        if app is not None:
-            close_stay_after_activity(app, "train")
-        return result
+    for cls_name, why in ACTIVITY_CLASSES.items():
+        install_closer(cls_name, why)
 
-    @ctx.wrap("__main__:VacationLaborManager.execute", required=False)
-    def vacation_labor(orig, self, *args, **kwargs):
-        """労働。同上。"""
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
-        if app is not None:
-            close_stay_after_activity(app, "labor")
-        return result
-
-    @ctx.wrap("__main__:VacationBeggingManager.execute", required=False)
-    def vacation_begging(orig, self, *args, **kwargs):
-        """物乞い。同上。"""
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
-        if app is not None:
-            close_stay_after_activity(app, "begging")
-        return result
-
-    @ctx.wrap("__main__:VacationSocializeResolveManager.execute", required=False)
-    def vacation_socialize(orig, self, *args, **kwargs):
-        """社交の後段。前段（相手を選ぶ側）では締めない。"""
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
-        if app is not None:
-            close_stay_after_activity(app, "socialize")
-        return result
-
-    @ctx.wrap("__main__:VacationEndManager.execute", required=False)
-    def vacation_end(orig, self, *args, **kwargs):
-        """滞在が終わったら、据えた主を戻して滞在の印を落とす。"""
-        app = getattr(self, "app", None) or ui.find_app()
+    # 宿泊の終わりと2列の画面（保管庫）を包むのはローダの窓口（`stays` と `twin_windows`）。
+    # こちらは前後の処理だけを預ける（TECH.md §3.3.21）。
+    def end_before(call):
+        """滞在が終わる前（`VacationEndManager.execute` の `orig` の前）。据えた主を戻して滞在の印を落とす。"""
         state["ending"] = False
         try:
-            if app is not None:
-                end_stay(app, "the game ended the stay")
+            if call.app is not None:
+                end_stay(call.app, "the game ended the stay")
         except Exception:
             ctx.log_exc("real estate: cannot finish the stay")
             state["free_stay"] = None
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            # 建物の選択肢が組み直された後で解く（先に解くと活動の後の選択肢が見える）。
-            if app is not None:
-                uncover(app, "the stay ended")
 
-    @ctx.wrap("scripts.hud.new_hud:InventoryItem.change_inventory", required=False)
-    def change_inventory(orig, self, *args, **kwargs):
-        """保管庫の窓の中の移動だけを見る。店の売買と受け渡しは素通し。"""
-        holder = storage_holder()
-        if holder is None:
-            return orig(self, *args, **kwargs)
-        old_owner = _owner_of_grid(getattr(self, "inventory", None))
-        result = orig(self, *args, **kwargs)
-        try:
-            new_owner = _owner_of_grid(frames.arg(args, kwargs, "new_inventory", 0))
-            app = ui.find_app()
-            pair = (old_owner, new_owner)
-            if app is not None and old_owner is not new_owner \
-                    and holder in pair and getattr(app, "player", None) in pair:
-                sync_storage(app, self, old_owner, new_owner)
-        except Exception:
-            ctx.log_exc("real estate: cannot sync the storage")
-        return result
+    def end_after(call):
+        """滞在が終わった後（`always=True` で、`orig` が投げても来る）。
+        建物の選択肢が組み直された後で解く（先に解くと活動の後の選択肢が見える）。
+        """
+        if call.app is not None:
+            uncover(call.app, "the stay ended")
+
+    stays.on(OWNER, ctx, (stays.END,), before=end_before, after=end_after, always=True, write=write)
 
     def _owner_of_grid(grid):
         """`InventoryGrid` の持ち主。読めなければ None。"""
         return getattr(grid, "obtainer", None) if grid is not None else None
 
-    @ctx.wrap("__main__:InstantaleApp.close_shopping_window_process", required=False,
-              safe=True)
-    def close_shopping_window(orig, self, *args, **kwargs):
-        """窓が閉じたら控えを書いて持ち主を捨てる。"""
+    def move_before(call):
+        """保管庫の窓の中の移動だけを見る（店の売買と受け渡しは素通し）。移動の前の持ち主を控える。"""
+        holder = storage_holder()
+        if holder is None:
+            return None
+        return holder, _owner_of_grid(call.old_inventory)
+
+    def move_after(call):
+        """品が動いた後。保管庫とプレイヤーの間の移動なら控えを揃える。"""
+        if call.memo is None:
+            return
+        holder, old_owner = call.memo
         try:
-            close_storage(self, "window closed")
+            new_owner = _owner_of_grid(call.new_inventory)
+            app = call.app
+            pair = (old_owner, new_owner)
+            if app is not None and old_owner is not new_owner \
+                    and holder in pair and getattr(app, "player", None) in pair:
+                sync_storage(app, call.widget, old_owner, new_owner)
+        except Exception:
+            ctx.log_exc("real estate: cannot sync the storage")
+
+    def close_before(call):
+        """窓が閉じる前（ボタンで閉じた）。控えを書いて持ち主を捨てる。"""
+        try:
+            close_storage(call.obj, "window closed")
         except Exception:
             ctx.log_exc("real estate: cannot close the storage")
-        return orig(self, *args, **kwargs)
+
+    def close_if_hidden(call):
+        """外側を押して窓が消えた後（窓口の `HIDDEN`。次のフレームで2列の画面が消えていれば来る）。
+
+        外側を押して閉じる経路は `close_shopping_window_process` を通らない（GAME.md §2.13.1.3）。
+        閉じる処理を `CLOSE` だけに置くと、保管庫を閉じても `close_storage` が一度も走らない。
+        開いている途中（押してから窓が出るまで）は「閉じた」と取り違えないので何もしない。
+        """
+        open_window = state.get("storage")
+        if not isinstance(open_window, dict) or open_window.get("opening") or call.app is None:
+            return
+        try:
+            close_storage(call.app, "window turned off")
+        except Exception:
+            ctx.log_exc("real estate: cannot close the storage")
+
+    twin_windows.on(OWNER, ctx, (twin_windows.MOVE,), before=move_before, after=move_after, write=write)
+    twin_windows.on(OWNER, ctx, (twin_windows.CLOSE,), before=close_before, write=write)
+    twin_windows.on(OWNER, ctx, (twin_windows.HIDDEN,), after=close_if_hidden, write=write)
 
     # ------------------------------------------------------ 家と施設の窓
     def holdings_side(app):
@@ -2528,9 +2572,9 @@ def apply(ctx):
             items = record.get("storage") if isinstance(record.get("storage"), dict) else {}
             shared_count += len(items)            # 世界で1つに移す前の分（次に保管庫を開くと移る）
             lease = _is_lease(record)
-            name = record.get("name") or (RENT_NAME if lease else OWNED_NAME)
-            card = {"name": name, "where": record.get("area_name") or "", "caption": "契約",
-                    "badge": ("賃貸", "warn") if lease else ("持ち家", "good"), "meter": None,
+            name = shown_house(record.get("name") or (RENT_NAME if lease else OWNED_NAME))
+            card = {"name": name, "where": record.get("area_name") or "", "caption": t("契約"),
+                    "badge": (t("賃貸"), "warn") if lease else (t("持ち家"), "good"), "meter": None,
                     "rows": [], "notes": [], "cautions": []}
             left = left_of(record)
             term = int(record.get("term") or 0)
@@ -2538,31 +2582,34 @@ def apply(ctx):
                 near = bool(NOTICE_DAYS) and left <= int(NOTICE_DAYS)
                 ratio = 1.0 - max(0, left) / float(term)
                 card["meter"] = {"ratio": ratio, "tone": "bad" if near else ("warn" if ratio >= 0.75 else "fair"),
-                                 "left": "契約の始め", "right": "次の支払い（あと{}日）".format(max(0, left))}
+                                 "left": t("契約の始め"),
+                                 "right": t("次の支払い（あと{days}日）", days=max(0, left))}
                 if near:
                     card["cautions"].append((
-                        "契約はあと{}日で切れる。支払いの日に所持金が足りなければ、建物は消え、"
-                        "保管庫の品は役場の預かりになる。".format(max(0, left)), "bad"))
+                        t("契約はあと{days}日で切れる。支払いの日に所持金が足りなければ、建物は消え、"
+                          "保管庫の品は役場の預かりになる。", days=max(0, left)), "bad"))
             # 大家・管理人はゲームの中に出てこない（話す相手にならない）ので、名前も出さない
             if lease:
-                card["rows"].append(("家賃", "{}G／1期 {}日".format(ui.money(record.get("rent") or 0), term)))
+                card["rows"].append((t("家賃"), t("{price}G／1期 {term}日",
+                                                 price=ui.money(record.get("rent") or 0), term=term)))
             else:
-                card["rows"].append(("家賃", "なし（買い取り済み）"))
+                card["rows"].append((t("家賃"), t("なし（買い取り済み）")))
             if not STORAGE_SHARED:
-                card["rows"].append(("保管庫", "{}品".format(len(items)) if items else "空"))
+                card["rows"].append((t(STORAGE_NAME), t(ITEM_COUNT_TEXT, count=len(items)) if items else t(EMPTY_TEXT)))
             cards.append(card)
             if here and str(record.get("area")) == here:
                 here_names.append(name)
         if STORAGE_SHARED and records:
             shared = bucket.get("shared") if isinstance(bucket.get("shared"), dict) else {}
             count = shared_count + len(shared)
-            cards.append({"name": STORAGE_NAME, "where": "どの家からも同じ中身", "badge": None,
-                          "rows": [("中身", "{}品".format(count) if count else "空")]})
+            cards.append({"name": t(STORAGE_NAME), "where": t("どの家からも同じ中身"), "badge": None,
+                          "rows": [(t("中身"), t(ITEM_COUNT_TEXT, count=count) if count else t(EMPTY_TEXT))]})
         seized = bucket.get("seized") if isinstance(bucket.get("seized"), dict) else {}
         if seized:
-            cards.append({"name": "役場の預かり", "title_tone": "warn", "frame": "warn",
-                          "rows": [("預けてある品", "{}品".format(len(seized)))],
-                          "notes": ["どこの役場でも、引き取り料 {}G で戻る。".format(ui.money(int(RECLAIM_FEE)))]})
+            cards.append({"name": t("役場の預かり"), "title_tone": "warn", "frame": "warn",
+                          "rows": [(t("預けてある品"), t(ITEM_COUNT_TEXT, count=len(seized)))],
+                          "notes": [t("どこの役場でも、引き取り料 {price}G で戻る。",
+                                      price=ui.money(int(RECLAIM_FEE)))]})
         return {"cards": cards, "count": len(records), "income": None, "here": here_names}
 
     holdings.provide(ctx, holdings.HOUSES, holdings_side, write=write)

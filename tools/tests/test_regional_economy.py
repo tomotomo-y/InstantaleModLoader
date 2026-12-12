@@ -79,10 +79,10 @@ def world(name, areas):
 
 #: 実セーブを復号して確かめた形（3世界とも街9件、残りは全部 dungeon）。
 AREAS = {
-    "0": {"name": "エテルナ", "size": "city", "connections": ["1", "4"]},
-    "1": {"name": "リヴェール", "size": "town", "connections": ["0"]},
-    "4": {"name": "ソラリス", "size": "village", "connections": ["0"]},
-    "9": {"name": "下層区の迷路路地", "size": "dungeon", "connections": []},
+    "0": {"name": "土地F0", "size": "city", "connections": ["1", "4"]},
+    "1": {"name": "土地F1", "size": "town", "connections": ["0"]},
+    "4": {"name": "土地F4", "size": "village", "connections": ["0"]},
+    "9": {"name": "土地F9", "size": "dungeon", "connections": []},
 }
 
 
@@ -159,6 +159,14 @@ def main():
     mod.SCORE_MARK_3 = False
     check("動いた品には常に表示が付く",
           all(mod.configured_score_mark(s) for s in (1, 2, 4, 5)))
+    specialty = {"classification": "major_product", "score": 5}
+    check("特産品の score は価格の印にしない",
+          mod._classification_price_score(specialty) == 3
+          and mod.configured_score_mark(mod._classification_price_score(specialty)) == "")
+    with open(mod.__file__, encoding="utf-8") as handle:
+        source = handle.read()
+    check("説明欄の印も値段と同じ score を使う",
+          "= _classification_display_score(" not in source)
     check("2 は -17%", mod._score_percent(2) == "（価格-17%）",
           mod._score_percent(2))
     check("1（供給過多）は -33%", mod._score_percent(1) == "（価格-33%）",
@@ -174,6 +182,18 @@ def main():
     check("何の%かが表示に書いてある",
           all("価格" in mod._score_percent(s) for s in (1, 2, 4, 5)),
           mod._score_percent(5))
+    # 英語の画面では割合と特産品の印も英語。色の見分け（符号と %）はそのまま効く（lang/en.json。TECH.md §5.17）。
+    from instantale_modloader import i18n
+    with i18n.override("en"):
+        check("英語: 割合の印", mod._score_percent(5) == "(Price +50%)"
+              and mod._score_percent(1) == "(Price -33%)", mod._score_percent(5))
+        check("英語: 割合の印でも値上がりと値下がりを見分ける",
+              mod.GAIN_MARK_COLOR in mod.colored_mark(mod._score_percent(5))
+              and mod.LOSS_MARK_COLOR in mod.colored_mark(mod._score_percent(1)))
+        check("英語: 既定の特産品の印",
+              mod.t(mod.DEFAULT_SPECIALTY_MARK_TEXT) == "(Specialty)")
+    check("特産品の印の原文は設定の既定と同じ",
+          mod.DEFAULT_SPECIALTY_MARK_TEXT == mod.SPECIALTY_MARK == mod.SPECIALTY_MARK_CHOICES[0])
 
     print("[割合と矢印を切り替える]")
     check("既定は割合", mod.MARK_STYLE == mod.MARK_STYLE_PERCENT, mod.MARK_STYLE)
@@ -236,7 +256,7 @@ def main():
 
     print("[検品のプロンプトと突き合わせ]")
     # 固定の指示だけを system に置く。街や棚が変わっても前半が変わらない形。
-    snap = {"world_key": "W", "area_id": "5", "area_name": "オーラム",
+    snap = {"world_key": "W", "area_id": "5", "area_name": "土地F5",
             "world_overview": "概要", "area_overview": "説明"}
     econ = {"regional_economy_summary": "鉱山の町。",
             "major_industries": ["採掘"], "major_products": ["魔導鋼"],
@@ -249,9 +269,9 @@ def main():
     head = next(x["content"] for x in msgs if x["role"] == "system")
     body = next(x["content"] for x in msgs if x["role"] == "user")
     check("system は街や棚の中身を含まない",
-          all(word not in head for word in ("オーラム", "鉄鉱石", "鉱山の町")), head[-80:])
+          all(word not in head for word in ("土地F5", "鉄鉱石", "鉱山の町")), head[-80:])
     check("街も棚も user にある",
-          all(word in body for word in ("オーラム", "鉄鉱石", "鉱山の町")))
+          all(word in body for word in ("土地F5", "鉄鉱石", "鉱山の町")))
     other = mod._build_classification_messages(
         {"world_key": "W2", "area_id": "9", "area_name": "別の街",
          "world_overview": "", "area_overview": ""}, econ, goods)
@@ -260,6 +280,57 @@ def main():
     check("内部の鍵は渡さない", "item_key" not in body and "item_id" not in body,
           body[:120])
     check("商品には連番が振られる", '"n": 1' in body and '"n": 3' in body)
+
+    print("[英語の世界のプロンプト]")
+    # 指示は日本語のまま、書かせる言語だけ世界の言語にする（TECH.md §5.3）。日本語の世界は1字も変えない。
+    from instantale_modloader import llm
+    rule_en = llm.language_rule("en")
+    ja_profile = mod._build_messages(snap)[0]["content"]
+    ja_specialty = mod._specialty_messages(snap, econ, "魔導鋼", 10)[0]["content"]
+    check("日本語: プロフィールは日本語で 200 字程度・物品名も日本語",
+          "概要として日本語で200文字程度記述" in ja_profile
+          and "物品名は必ず日本語で書く" in ja_profile and '"要約"' in ja_profile
+          and '"特産品1"' in ja_profile and rule_en not in ja_profile, ja_profile[:200])
+    check("日本語: 検品の理由は日本語・言語の指示なし",
+          "reason:判断理由を日本語で短く記載" in head and rule_en not in head)
+    check("日本語: 特産品は一字一句同じ日本語", "一字一句同じ日本語にする" in ja_specialty
+          and rule_en not in ja_specialty)
+    long_summary = "あ" * 600
+    profile_data = {"regional_economy_summary": long_summary,
+                    "major_industries": ["採掘", "精錬"], "major_products": ["魔導鋼", "銅鍋"],
+                    "surplus_goods": ["鉄鉱石", "石炭"], "shortage_goods": ["小麦", "塩"]}
+    saved_count = mod.REGIONAL_ECONOMY_ITEM_COUNT
+    mod.REGIONAL_ECONOMY_ITEM_COUNT = 2
+    try:
+        ja_cut = mod._normalize_profile(profile_data)["regional_economy_summary"]
+        check("日本語: 要約は設定の 200 字で切る",
+              ja_cut == mod.frames.short(long_summary, mod.REGIONAL_ECONOMY_SUMMARY_CHARS), len(ja_cut))
+        with i18n.override("en"):
+            en_profile = mod._build_messages(snap)
+            en_classify = mod._build_classification_messages(snap, econ, goods)
+            en_specialty = mod._specialty_messages(snap, econ, "starsteel", 10)
+            en_text = en_profile[0]["content"]
+            check("英語: プロフィールは英語で 500 字程度（設定 200 × 2.5）",
+                  "概要として英語で500文字程度記述" in en_text and "物品名は必ず英語で書く" in en_text, en_text[:300])
+            check("英語: 見本の仮の値も英語", '"summary"' in en_text and '"product 1"' in en_text
+                  and "特産品1" not in en_text, en_text[-300:])
+            check("英語: プロフィールの頼みの末尾に出力の言語の指示", en_text.endswith(rule_en), en_text[-80:])
+            check("英語: 検品の理由は英語・末尾に言語の指示",
+                  "reason:判断理由を英語で短く記載" in en_classify[0]["content"]
+                  and en_classify[0]["content"].endswith(rule_en))
+            check("英語: 特産品は一字一句同じ英語・末尾に言語の指示",
+                  "一字一句同じ英語にする" in en_specialty[0]["content"]
+                  and en_specialty[0]["content"].endswith(rule_en))
+            en_cut = mod._normalize_profile(profile_data)["regional_economy_summary"]
+            check("英語: 要約は 500 字まで残す", en_cut == mod.frames.short(long_summary, 500), len(en_cut))
+        check("英語の後も日本語の頼みは元のまま", mod._build_messages(snap)[0]["content"] == ja_profile)
+        # 表に無い言語は英語の倍率（TECH.md §5.17。前の版は日本語の字数のままだった）
+        check("表に無い言語の要約の字数は英語の長さ",
+              mod._summary_chars("zh-Hant") == mod._summary_chars("en")
+              and mod._summary_chars("ja") == mod.REGIONAL_ECONOMY_SUMMARY_CHARS,
+              (mod._summary_chars("zh-Hant"), mod._summary_chars("en")))
+    finally:
+        mod.REGIONAL_ECONOMY_ITEM_COUNT = saved_count
 
     print("[応答の突き合わせ]")
 
@@ -363,6 +434,8 @@ def main():
         generation = 1
         _mod = "405_regional_economy"
         mod_dir = MOD_DIR
+        # 本物の ctx.mod_name と同じく MOD のフォルダ名（窓口に名乗る持ち主名）
+        mod_name = os.path.basename(MOD_DIR)
 
         def __init__(self):
             self.hooks = {}
@@ -430,6 +503,36 @@ def main():
         check("並べる処理の戻り値はそのまま（店が引けなくても）", got == "laid", got)
         check("引けない場面でも例外を出さない", not ctx.errors, ctx.errors)
 
+    # 売買を押したとき（窓口 shopping の ENTER）。元の処理の間だけ在庫生成の印を立て、投げても戻す。
+    enter = "__main__:ShoppingStartManagerRemake.execute"
+    check("売買を押したときの入口を包む", enter in ctx.hooks, sorted(ctx.hooks))
+    if enter in ctx.hooks:
+        seen_batch = []
+        manager = object()
+        mod._store()["stock_batch"] = None
+
+        def failing_enter(self, *a, **k):
+            seen_batch.append(mod._store().get("stock_batch"))
+            raise RuntimeError("enter failed")
+
+        try:
+            ctx.hooks[enter](failing_enter, manager, "売買する")
+        except RuntimeError:
+            pass
+        check("元の処理の間は印が立ち、投げても前の印へ戻る",
+              len(seen_batch) == 1 and isinstance(seen_batch[0], dict)
+              and seen_batch[0].get("manager") == id(manager)
+              and mod._store().get("stock_batch") is None, (seen_batch, mod._store().get("stock_batch")))
+    check("売買画面を閉じる入口（窓口 twin_windows の CLOSE）を包む",
+          "__main__:InstantaleApp.close_shopping_window_process" in ctx.hooks, sorted(ctx.hooks))
+    check("説明欄の入口（窓口 items の DETAIL）を包む",
+          "scripts.hud.new_hud:ItemDetailBox.update_content" in ctx.hooks, sorted(ctx.hooks))
+    detail = ctx.hooks.get("scripts.hud.new_hud:ItemDetailBox.update_content")
+    if detail is not None:
+        got = detail(lambda self, *a, **k: "drawn", object(), object())
+        check("説明欄の戻り値はそのまま（地点が引けなくても）", got == "drawn", got)
+    check("窓口に載せても例外を出さない", not ctx.errors, ctx.errors)
+
     check("得と損で別の色", mod.GAIN_MARK_COLOR != mod.LOSS_MARK_COLOR)
     check("色は6桁のHTML色",
           all(len(c) == 7 and c.startswith("#")
@@ -484,7 +587,7 @@ def main():
         def superseded(self):
             return self.gone
 
-    area = _types.SimpleNamespace(id="0", name="エテルナ")
+    area = _types.SimpleNamespace(id="0", name="土地F0")
     app = App(world("ワーカーの世界", AREAS))
     app.player = _types.SimpleNamespace(current_area=area)
     move = "__main__:MovePhaseManager.move_phase"
@@ -590,8 +693,9 @@ def main():
             delattr(sys, mod.STATE_STORE_ATTR)
 
     print("[繰り返し]")
-    # 版4: apply のたびに同じ中身で出ていた `installed:` と関所の `adjusts item prices` は、
-    # 前に書いた中身と同じなら書かない。中身が変わったときと、ログが世代送りされた後は書く。
+    # apply のたびに同じ中身で出る `installed:` と関所の `adjusts item prices` は、
+    # 注入の間に1回だけ書く（`ctx.logger(span="injection", unrepeated=True)`）。中身が変わったときと、
+    # 注入し直した後（ログが世代送りされた後）は書く。
     log_path = os.path.join(OUT_DIR, "regional_economy.log")
     start = [os.path.getsize(log_path) if os.path.isfile(log_path) else 0]
 
@@ -607,7 +711,15 @@ def main():
     # ローダの `prices.adjust` も、同じ持ち主・同じ種類の行は注入1回に1度しか書かない。
     # 本物では注入し直すとローダごと読み直されて空に戻るので、ここでは手で空にする。
     from instantale_modloader import prices as loader_prices
-    loader_prices._adjust_written.clear()
+    import instantale_modloader as loader
+
+    def reinjected():
+        """注入し直しでローダが読み直された形（関所の書いた控えと、注入の間のログの覚えが空に戻る）。"""
+        loader_prices._adjust_written.clear()
+        for key in [k for k in loader._LOGGER_SPANS if k[0] == Ctx._mod]:
+            del loader._LOGGER_SPANS[key]
+
+    reinjected()
     try:
         if hasattr(sys, mod.STATE_STORE_ATTR):
             delattr(sys, mod.STATE_STORE_ATTR)
@@ -624,7 +736,7 @@ def main():
         # 注入のときにログが世代送りされた形。新しいログに書き直す。
         os.replace(log_path, log_path + ".1")
         start[0] = 0
-        loader_prices._adjust_written.clear()    # 注入し直しでローダが読み直された形
+        reinjected()
         for _ in range(2):
             ctxs.append(GenCtx())
             mod.apply(ctxs[-1])

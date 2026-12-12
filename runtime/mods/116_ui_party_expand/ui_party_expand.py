@@ -239,10 +239,14 @@ MOD 側の変数に持つと、注入し直したときに「広げた後の寸�
 
 import weakref
 
-from instantale_modloader import frames, ui
+from instantale_modloader import frames, i18n, ui
+# `hud` は MOD の中で HUD の部品を指す名前に使っているので、窓口は hud_window の名で引く。
+from instantale_modloader import hud as hud_window
 
 from . import button as toggle_button
 from . import panel as party_panel
+
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "party_expand.log"
 
@@ -287,6 +291,9 @@ BUTTON_SIZE = 32
 # 押すと入れ替わる。
 LABEL_EXPAND = "仲間"
 LABEL_RESTORE = "戻す"
+# 上の2つの既定の原文。設定が既定のままのときだけ今の言語の訳で出す（手で書いた文字は書いたまま）。
+DEFAULT_LABEL_EXPAND_TEXT = i18n.mark("仲間")
+DEFAULT_LABEL_RESTORE_TEXT = i18n.mark("戻す")
 
 # 仲間が枠に収まっているときもボタンを出すか。
 # 既定は出さない（押しても何も起きないボタンを常設しない）。
@@ -333,8 +340,6 @@ OFFSTAGE = -100000.0
 # `InstantaleApp.update_party_member` が 0.1 秒ごとに入れ直している。
 # その周期をまたぐだけの間を置く。
 REFRESH_DELAY = 0.2
-
-# 塗り直しは何度も来るので、書くのは節目だけ。
 
 # ウィジェット自身に持たせる控え。
 # 注入し直しても残るので、
@@ -479,13 +484,6 @@ def apply(ctx):
         return min(total, row_limit(design)), total
 
     # -- 枠を足す -------------------------------------------------------------
-    def running_app():
-        try:
-            from kivy.app import App
-            return App.get_running_app()
-        except Exception:
-            return None
-
     def press_member(hud, cell):
         """複製した枠が押されたとき。ゲーム自身の経路に流す。
 
@@ -494,7 +492,7 @@ def apply(ctx):
         複製をその並びに追記してあるので、添字を渡すだけで、
         相手の決め方も効果音も会話の入り方もゲームのままになる。
         """
-        app = running_app()
+        app = ui.find_app()
         roster = party_panel.roster_of(hud)
         if app is not None and isinstance(roster, list) and cell in roster:
             press = frames.attr(app, "on_member_label_press")
@@ -863,6 +861,17 @@ def apply(ctx):
             party_panel.sync_geometry(top, cell, PORTRAIT_FIT == FIT_FILL,
                                       ctx.log_exc)
 
+    def layout_key(box, design, extras):
+        """`align` と `cover_gap` が読む寸法をまとめた値（見本と足した枠の中身・帯・板）。"""
+        top = design["cells"][design["order"][0]]["widget"]
+        blocker = frames.attr(box, BLOCKER_ATTR, None)
+        parent = frames.attr(blocker, "parent", None) if blocker is not None else None
+        return (party_panel.geometry_key(top),
+                tuple(party_panel.geometry_key(cell) for cell in extras),
+                party_panel.rect_of(box), tuple(design["size"] or ()),
+                id(blocker), id(parent),
+                party_panel.rect_of(blocker) if blocker is not None else None)
+
     def expand(hud, box, cells, design):
         base = design["rows"]
         rows, total = plan_for(hud, design)
@@ -891,8 +900,16 @@ def apply(ctx):
             # 人数が同じままでも顔ぶれは入れ替わる（1人抜けて1人入る）し、
             # ゲームが枠を塗り替えると絵の大きさが変わる。
             fill_extras(hud, cells, extras)
-            align(design, extras)
-            cover_gap(hud, box, design)   # 板の寸法も毎回合わせ直す
+            # 見え方と板の寸法は、見本・足した枠・帯・板のどれかが動いたときだけ合わせ直す
+            # （塗り直しは本文の1文字ごとに来る。動いていなければ合わせ直しても同じ形になる）。
+            if layout_key(box, design, extras) != state.get("geometry"):
+                align(design, extras)
+                cover_gap(hud, box, design)
+                state["geometry"] = layout_key(box, design, extras)
+            if state.get("rehide"):
+                # `heal` が隠していたものを戻した（広げたまま注入し直した）。帯に重なるものを隠し直す
+                state["rehide"] = False
+                hide_covered(hud, box, design, cells, extras)
             return False
         for shot in design["family"]:
             party_panel.grow(shot, delta)
@@ -916,7 +933,7 @@ def apply(ctx):
             setattr(box, LAYOUT_ATTR, layout)
         except Exception:
             pass
-        schedule(lambda: guarded(lambda: clamp_all(design)))
+        schedule(lambda: clamp_all(design))
         note("expanded to {} row(s) showing #{}-#{} of {} (page {}/{}), "
              "height {:.0f} (design {:.0f}, pitch {:.0f})"
              .format(visible, start + 1, start + count, total, page + 1, pages,
@@ -1033,6 +1050,8 @@ def apply(ctx):
             ctx.log_exc("party expand: could not sweep for stranded widgets")
         if restored:
             note("restored {} widget(s) that were left hidden".format(restored))
+            # 広げたまま注入し直した帯は、次の `expand` が近道に入って隠し直さない。印を立てて隠し直させる
+            state["rehide"] = True
 
     def adopt(box):
         """注入し直したときに、画面の今の姿を意思として引き継ぐ。
@@ -1104,7 +1123,7 @@ def apply(ctx):
             state["stale"] = False
             upkeep(hud)
 
-        schedule(lambda: guarded(resettled))
+        schedule(resettled)
 
     def on_window_resize(*_args):
         reference = state.get("hud")
@@ -1115,8 +1134,8 @@ def apply(ctx):
         # ここを止めておかないと、
         # 途中の（古い窓のままの）寸法を新しい設計値として控えてしまう。
         state["stale"] = True
-        schedule(lambda: guarded(lambda: rebuild(hud)))
-        schedule(lambda: guarded(lambda: upkeep(hud)), RESETTLE_DELAY)
+        schedule(lambda: rebuild(hud))
+        schedule(lambda: upkeep(hud), RESETTLE_DELAY)
 
     #: 窓の大きさが変わったら塗り直す。結ぶのは1本だけ（ローダの語彙）。
     watch_window = ui.window_watcher(ctx, on_window_resize, WINDOW_ATTR, "party expand")
@@ -1125,7 +1144,9 @@ def apply(ctx):
     def button_text():
         if ICON != toggle_button.AS_TEXT:
             return ""         # アイコンで示すので文字は出さない
-        return LABEL_RESTORE if state["expanded"] else LABEL_EXPAND
+        if state["expanded"]:
+            return t(DEFAULT_LABEL_RESTORE_TEXT) if LABEL_RESTORE == DEFAULT_LABEL_RESTORE_TEXT else LABEL_RESTORE
+        return t(DEFAULT_LABEL_EXPAND_TEXT) if LABEL_EXPAND == DEFAULT_LABEL_EXPAND_TEXT else LABEL_EXPAND
 
     def toggle(hud):
         state["expanded"] = not state["expanded"]
@@ -1196,6 +1217,20 @@ def apply(ctx):
         name = frames.text_of(frames.attr(hud, "text_display", None), "font_name")
         return name or None
 
+    def mark_bound(callback, hud):
+        """押下先に「この注入がこの HUD 用に結んだ」印を付けて返す（`bound_here` が見る）。"""
+        callback.expand_state = state
+        callback.expand_hud = hud
+        return callback
+
+    def bound_here(previous, hud):
+        """前に結んだ押下先が、この注入（`state`）がこの HUD 用に結んだものか。
+
+        `114_` の `still_held` と同じ考え方。前の注入の手や別の HUD の手なら偽（結び直す）。
+        """
+        return (getattr(previous, "expand_state", None) is state
+                and getattr(previous, "expand_hud", None) is hud)
+
     def ensure_button(hud):
         """ボタンを1枚だけ足す。既にあれば押下先だけ今の注入へ付け替える。"""
         widget = frames.attr(hud, BUTTON_ATTR)
@@ -1228,22 +1263,24 @@ def apply(ctx):
 
         # 押下先の付け替え。
         # 注入し直したとき、古い注入の切り替えを呼び続けないため。
+        # 塗り直しは本文の1文字ごとに来るので、この注入がこの HUD 用に結んだ手なら結び直さない（`bound_here`）。
         previous = frames.attr(widget, CALLBACK_ATTR)
-        if previous not in (None, frames.MISSING):
+        if not bound_here(previous, hud):
+            if previous not in (None, frames.MISSING):
+                try:
+                    widget.unbind(on_release=previous)
+                except Exception:
+                    pass
+
+            def callback(_instance=None, _hud=hud):
+                return guarded(lambda: toggle(_hud))
+
             try:
-                widget.unbind(on_release=previous)
+                widget.bind(on_release=mark_bound(callback, hud))
+                setattr(widget, CALLBACK_ATTR, callback)
             except Exception:
-                pass
-
-        def callback(_instance=None, _hud=hud):
-            return guarded(lambda: toggle(_hud))
-
-        try:
-            widget.bind(on_release=callback)
-            setattr(widget, CALLBACK_ATTR, callback)
-        except Exception:
-            ctx.log_exc("party expand: could not bind the toggle button")
-            return
+                ctx.log_exc("party expand: could not bind the toggle button")
+                return
         try:
             widget.text = button_text()
         except Exception:
@@ -1317,6 +1354,8 @@ def apply(ctx):
         for widget in pagers:
             # 押下先の付け替え（注入し直したとき、古い注入の送りを呼び続けないため）。
             previous = frames.attr(widget, CALLBACK_ATTR)
+            if bound_here(previous, hud):
+                continue
             if previous not in (None, frames.MISSING):
                 try:
                     widget.unbind(on_release=previous)
@@ -1327,7 +1366,7 @@ def apply(ctx):
                 return guarded(lambda: turn_page(_hud, _step))
 
             try:
-                widget.bind(on_release=callback)
+                widget.bind(on_release=mark_bound(callback, hud))
                 setattr(widget, CALLBACK_ATTR, callback)
             except Exception:
                 ctx.log_exc("party expand: could not bind a page button")
@@ -1389,17 +1428,10 @@ def apply(ctx):
         upkeep(self)
         return result
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_display_text", safe=True)
-    def update_display_text(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
-
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_button_texts", safe=True)
-    def update_button_texts(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
+    # 本文と選択肢の塗り直しは、ローダの窓口 `hud` の1枚が包む（TECH.md §3.3.21）。
+    # 後始末が投げても窓口が握り、ゲームの結果はそのまま返る。
+    hud_window.on(ctx.mod_name or "116_ui_party_expand", ctx, (hud_window.TEXT, hud_window.BUTTONS),
+                  after=lambda call: upkeep(call.obj), write=note)
 
     # 仲間が増えた・減ったその場で当て直す。
     # 塗り直しを待たない。
@@ -1418,8 +1450,8 @@ def apply(ctx):
         if hud is None:
             return
         note("party {}: refreshing the panel".format(what))
-        schedule(lambda: guarded(lambda: upkeep(hud)))
-        schedule(lambda: guarded(lambda: upkeep(hud)), REFRESH_DELAY)
+        schedule(lambda: upkeep(hud))
+        schedule(lambda: upkeep(hud), REFRESH_DELAY)
 
     @ctx.wrap("__main__:InstantaleApp.add_party_member", safe=True, required=False)
     def add_party_member(orig, self, character_id, *args, **kwargs):

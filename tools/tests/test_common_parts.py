@@ -26,9 +26,11 @@
 | 寸法・見分け・テンプレート・クエスト・世界観の小さな部品 | 2〜3本ずつ写されていた（HANDOFF の §2） |
 | `state.SysWorldStore` が上書き鍵を優先する | `modnpc` / `modfacility` の建て直しの間の鍵 |
 | `ui.set_gold` / `add_gold` が所持金の型を保つ | `314_` / `315_` / `332_` の写しが避けていた int への変換を、`add_gold` が行っていた |
+| `ui.refresh_status` がメインスレッドで塗り、ほかのスレッドからは次のフレームへ回す | 6本が写して持ち、回すものと回さないものが混ざっていた。塗らない MOD も多く、家賃の後の所持金が古いまま出た |
 | `ui.scheduler` / `window_watcher` が Clock の中の例外を握る | MOD は素の関数を渡している。漏れるとゲームごと落ちる |
 | `Screen.busy_on` を重ねても戻す値と interval が増えない | 取り直すと自分の `False` を覚えて、選択肢が押せないまま残る |
 | `llm.watch_aliases` が注入し直しで降りるときも1行残す | 黙って降りると、当たらなかった理由を追えない |
+| `ui.paint_choices` が HUD の `button_texts` に入れて塗る | 直に塗るだけだと、所持品やクラフトの画面を閉じたときのゲームの塗り直しで前の文字に戻った（`350_` で実機） |
 
 ゲームは要らない（偽の `ctx` を渡す）。
 """
@@ -192,6 +194,18 @@ def test_foreign_store(root):
 
 # -------------------------------------------------------------------- Worker
 
+def picked_up(worker, seconds=5.0):
+    """背景のスレッドが待ち行列の仕事を取り出すまで待つ。
+
+    スレッドは積んだときに起きるが、走り出す時刻は決まらない（CI のランナーでは遅れうる）。
+    取り出す前に次を積むと、上限で捨てる1件や処理中の鍵の扱いが変わる。
+    """
+    deadline = time.monotonic() + seconds
+    while worker.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return worker.pending() == 0
+
+
 def test_worker(root):
     print("jobs.Worker")
     ctx = FakeCtx(root)
@@ -206,6 +220,7 @@ def test_worker(root):
     check("積む前はスレッドが居ない", not worker.alive())
 
     worker.enqueue({"n": 1})     # これは走り出して gate で止まる
+    check("1件目が走り出す", picked_up(worker))
     worker.enqueue({"n": 2})
     worker.enqueue({"n": 3})
     worker.enqueue({"n": 4})     # 上限2を超えたので {"n": 2} が落ちる
@@ -226,7 +241,7 @@ def test_worker(root):
     keyed = jobs.Worker(ctx, run2, name="test_keyed", idle=1.0,
                         key=lambda job: job["area"])
     keyed.enqueue({"area": "a"})          # 走り出して hold で止まる
-    check("走り出した1件は待ち行列から出ている", keyed.pending() == 0)
+    check("走り出した1件は待ち行列から出ている", picked_up(keyed))
     # 処理中の鍵も積まない。積む側は `run` が書く結果を見て積むかを決めるので、
     # 受けると同じ入力で LLM を二度呼ぶ（jobs.Worker.enqueue の注記）。
     check("処理中の鍵は積まない", not keyed.enqueue({"area": "a"}))
@@ -256,6 +271,19 @@ def test_worker(root):
     check("失敗した次の仕事もこなす", ran == ["bad", "good"], ran)
     check("失敗は記録に残る", any("hardy" in e for e in ctx.errors), ctx.errors)
 
+    # run が仕事の中身を書き換え、鍵の関数が読めなくなっても、スレッドは死なず鍵も残らない。
+    after_done = []
+
+    def strip(job):
+        job.pop("area")
+
+    reshaped = jobs.Worker(ctx, strip, name="test_reshaped", idle=1.0,
+                           key=lambda job: job["area"], on_done=after_done.append)
+    reshaped.enqueue({"area": "x"})
+    check("中身が変わった仕事も捌け終わる", reshaped.drain(5.0))
+    check("  → on_done も呼ぶ", len(after_done) == 1, after_done)
+    check("  → 同じ鍵の仕事をまた積める", reshaped.enqueue({"area": "x"}) and reshaped.drain(5.0))
+
     # 仕事が無ければ畳み、次の仕事で起き直す。
     quick = jobs.Worker(ctx, lambda job: None, name="test_idle", idle=0.05)
     quick.enqueue(1)
@@ -266,6 +294,7 @@ def test_worker(root):
     check("仕事が無ければ自分で畳む", not quick.alive())
     quick.enqueue(2)
     check("次の仕事で起き直す", quick.alive() or quick.drain(5.0))
+    quick.drain(5.0)             # 2 を前の世代で済ませてから繋ぎ替える（残ると新しい世代が 2 もこなす）
 
     # 世代の繋ぎ替え。
     later = []
@@ -365,6 +394,32 @@ def test_game_day():
           ui.game_day(types.SimpleNamespace(world=types.SimpleNamespace(
               days_elapsed=True))) is None)
     check("読めなければ None", ui.game_day(object()) is None)
+
+
+def test_current_facility():
+    print("ui.current_facility")
+    shop = types.SimpleNamespace(id="12")
+    node = types.SimpleNamespace(facilities={"12": shop})
+    area = types.SimpleNamespace(nodes={"0": node})
+    real_current_area = ui.current_area
+    ui.current_area = lambda app: area
+    try:
+        def app_at(where):
+            return types.SimpleNamespace(player=types.SimpleNamespace(location=where))
+        check("施設そのものならそのまま", ui.current_facility(app_at(shop)) is shop)
+        check("id の文字列なら引き当てる", ui.current_facility(app_at("12")) is shop)
+        check("真偽値は施設ではない", ui.current_facility(app_at(True)) is None)
+        check("無ければ None", ui.current_facility(app_at(None)) is None)
+
+        class Broken(object):
+            @property
+            def id(self):
+                raise RuntimeError("broken id")
+
+        area.nodes = {"0": types.SimpleNamespace(facilities={"x": Broken()})}
+        check("引き当ての途中の例外は握って None", ui.current_facility(app_at("12")) is None)
+    finally:
+        ui.current_area = real_current_area
 
 
 def test_pressed_entry():
@@ -758,6 +813,56 @@ def with_fake_kivy(body):
                 sys.modules[name] = module
 
 
+def test_refresh_status():
+    print("ui.refresh_status / set_gold(refresh=True)")
+    import threading
+
+    class App(object):
+        def __init__(self, gold=100):
+            self.player = types.SimpleNamespace(gold=gold)
+            self.painted = []
+
+        def update_ui(self, *args):
+            self.painted.append(threading.current_thread() is threading.main_thread())
+
+    app = App()
+    check("update_ui の無い相手は何もしない", ui.refresh_status(types.SimpleNamespace()) is False)
+    check("Kivy の無いところではその場で塗る", ui.refresh_status(app) is True and app.painted == [True], app.painted)
+    app = App()
+    check("既定では塗らない（v1.22.0 までと同じ）", ui.add_gold(app, 5) == 105 and app.painted == [], app.painted)
+    check("refresh=True なら書いた後に塗る", ui.add_gold(app, 5, refresh=True) == 110 and app.painted == [True]
+          and ui.set_gold(app, 1, refresh=True) == 1 and len(app.painted) == 2, app.painted)
+    check("書けなければ塗らない", ui.set_gold(App(None), 5, refresh=True) is None)
+
+    def body(clock, _window):
+        app = App()
+        ui.refresh_status(app)
+        check("メインスレッドからはその場で塗る", app.painted == [True] and not clock.once, app.painted)
+        ui.refresh_status(app, later=True)
+        check("later なら次のフレームへ回す", len(clock.once) == 1 and app.painted == [True])
+        clock.once.pop()(0)
+        check("回した分はメインスレッドで塗る", app.painted == [True, True], app.painted)
+        worker = threading.Thread(target=lambda: ui.add_gold(app, 1, refresh=True))
+        worker.start()
+        worker.join()
+        check("ほかのスレッドからは塗らずに次のフレームへ回す", len(clock.once) == 1 and len(app.painted) == 2,
+              (clock.once, app.painted))
+        clock.once.pop()(0)
+        check("回した分を塗る", app.painted == [True, True, True], app.painted)
+
+        class Broken(App):
+            def update_ui(self, *args):
+                raise RuntimeError("ゲームの塗りの失敗")
+        raised = None
+        try:
+            ui.refresh_status(Broken())
+        except Exception as exc:
+            raised = exc
+        check("update_ui の失敗は呼ぶ側へ投げない", raised is None, raised)
+
+    with_fake_kivy(body)
+
+
 def test_clock_guard(root):
     print("ui.scheduler / window_watcher / Screen.busy_on（Clock の中の例外と重なり）")
     ctx = FakeCtx(root)
@@ -955,6 +1060,143 @@ def test_watch_aliases_superseded():
         llm.ALIAS_POLL_SECONDS = old_poll
 
 
+def test_rarity_colors():
+    print("ui.rarity_fill / rarity_text_color")
+    check("ゲーム抜きでは実機で読んだ値", ui.rarity_fill("epic") == (0.2, 0.08, 0.28, 1)
+          and ui.rarity_text_color("mythic") == (0.6, 0.1, 0.1, 1))
+    check("知らないレア度は common の色", ui.rarity_fill("unknown") == (0.25, 0.25, 0.25, 1)
+          and ui.rarity_text_color(None) == (1, 1, 1, 1))
+    hud = types.ModuleType("scripts.hud.new_hud")
+
+    class InventoryItem(object):
+        def define_image_color(self, rarity):
+            return (0.5, 0.5, 0.5)
+
+    hud.InventoryItem = InventoryItem
+    sys.modules["scripts.hud.new_hud"] = hud
+    try:
+        check("ゲームの関数があればそれを呼ぶ", ui.rarity_fill("rare") == (0.5, 0.5, 0.5, 1))
+    finally:
+        del sys.modules["scripts.hud.new_hud"]
+
+
+def test_tip_pos():
+    print("panels.tip_pos")
+    from instantale_modloader import panels
+    check("マウスの右下に出す", panels.tip_pos((100, 500), (200, 100), (1920, 1080), 16) == (116, 384))
+    check("右にはみ出すなら左へ回す", panels.tip_pos((1800, 500), (200, 100), (1920, 1080), 16) == (1584, 384))
+    check("下にはみ出すなら上へ回す", panels.tip_pos((100, 50), (200, 100), (1920, 1080), 16) == (116, 66))
+    check("画面より大きくても画面の中に置く", panels.tip_pos((10, 10), (2000, 1200), (1920, 1080), 16) == (0.0, 0.0))
+
+
+def test_drag_drop():
+    print("panels.drag_started / drop_choice（品を運んで置く）")
+    from instantale_modloader import panels
+    check("縦横の動きの和が閾値に届かなければ押しただけ", not panels.drag_started((100, 100), (103, 102), 6))
+    check("閾値に届けば運びはじめ", panels.drag_started((100, 100), (103, 103), 6))
+    check("置ける置き場の上なら置く", panels.drop_choice(["stage"], ["stage"], "grid", ("grid",)) == "stage")
+    check("重なった置き場は置けるほうに置く",
+          panels.drop_choice(["stage", "furnace"], ["furnace"], "grid", ("grid",)) == "furnace")
+    check("置けない置き場の上では何もしない", panels.drop_choice(["stage"], ["furnace"], "grid", ("grid",)) is False)
+    check("元の場所から運んで外で離したら何もしない", panels.drop_choice([], ["stage"], "grid", ("grid",)) is False)
+    check("置き場から運んで外で離したら外す", panels.drop_choice([], ["stage"], "stage", ("grid",)) is None)
+    check("置き場から別の置けない置き場へは何もしない",
+          panels.drop_choice(["furnace"], ["stage"], "stage", ("grid",)) is False)
+    check("元の場所を渡さなければ、外で離すといつも外す", panels.drop_choice([], ["stage"], "grid") is None)
+    # 置き場の左上 (100, 500)、4×4 マス、1マス 50px。品の真ん中が離した位置に来る置き方でいちばん近いマス
+    check("1マスの品は、離した位置のマス", panels.drop_cell((100, 500), (4, 4), 50, (175, 425), (1, 1)) == (1, 1))
+    check("マスの境目の近くは近いほうへ", panels.drop_cell((100, 500), (4, 4), 50, (149, 451), (1, 1)) == (0, 0))
+    check("2×2 の品は真ん中から左上のマスを出す",
+          panels.drop_cell((100, 500), (4, 4), 50, (200, 400), (2, 2)) == (1, 1))
+    check("右下へはみ出す分は寄せる", panels.drop_cell((100, 500), (4, 4), 50, (299, 301), (2, 2)) == (2, 2))
+    check("左上へはみ出す分も寄せる", panels.drop_cell((100, 500), (4, 4), 50, (90, 510), (1, 1)) == (0, 0))
+    check("置き場より大きい品は左上", panels.drop_cell((100, 500), (1, 2), 50, (125, 450), (2, 4)) == (0, 0))
+    check("列の境目ちょうどは、どの列でも右のマスへ（0列と1列の境目）",
+          panels.drop_cell((100, 500), (4, 4), 50, (150, 425), (1, 1)) == (1, 1))
+    check("列の境目ちょうどは、どの列でも右のマスへ（1列と2列の境目）",
+          panels.drop_cell((100, 500), (4, 4), 50, (200, 425), (1, 1)) == (2, 1))
+    check("段の境目ちょうどは、どの段でも下のマスへ",
+          panels.drop_cell((100, 500), (4, 4), 50, (125, 450), (1, 1)) == (0, 1)
+          and panels.drop_cell((100, 500), (4, 4), 50, (125, 400), (1, 1)) == (0, 2))
+
+
+def test_window_parts():
+    print("窓口の共通の手（window_put / window_entries / window_call）と llm の生死の判定")
+    live = types.SimpleNamespace(superseded=lambda: False)
+    dead = types.SimpleNamespace(superseded=lambda: True)
+
+    def broken():
+        raise RuntimeError("boom")
+    flaky = types.SimpleNamespace(superseded=broken)
+    table = {}
+    ml.window_put(table, "a", (live, 1))
+    ml.window_put(table, "b", (dead, 2))
+    ml.window_put(table, "c", (flaky, 3))
+    ml.window_put(table, "a", (live, 4))
+    check("差し替えた登録は後ろへ回る", list(table) == ["b", "c", "a"] and table["a"][1] == 4, list(table))
+    check("用済みの ctx は除き、superseded が投げた ctx は生きているとみなす",
+          [owner for owner, _entry in ml.window_entries(table)] == ["c", "a"],
+          ml.window_entries(table))
+    check("新しい順にも回せる",
+          [owner for owner, _entry in ml.window_entries(table, newest_first=True)] == ["a", "c"])
+    store = {"errors": []}
+    check("呼べたら (True, 戻り値)", ml.window_call(store, "x", lambda v: v * 2, 21) == (True, 42))
+    for index in range(25):
+        got = ml.window_call(store, "x{}".format(index), broken)
+    check("投げたら (False, None)", got == (False, None), got)
+    check("errors は末尾 20 件", len(store["errors"]) == ml.WINDOW_ERRORS_KEEP
+          and store["errors"][-1] == "x24: RuntimeError: boom" and store["errors"][0].startswith("x5:"),
+          store["errors"][:2])
+    check("llm の見張りも alive と同じ判定（superseded が投げたら生きている）",
+          llm._superseded(flaky) is False and llm._superseded(dead) is True
+          and llm._superseded(live) is False)
+
+
+def test_npc_fields():
+    print("npcs の項目を均す部品・ui.guild_of・ui.language（320_ / 336_ / 339_ と 5本の写しを寄せた先）")
+    check("clean_text は空白を畳んで切る", npcs.clean_text("  a  b\n c ", 4) == "a b ")
+    check("clean_text は文字列でなければ空", npcs.clean_text(None) == "")
+    check("clean_name はファイル名に使えない字を落とす", npcs.clean_name('鉄/拳:の"グ*ラ?ン<>|\\') == "鉄拳のグラン")
+    check("clean_name は上限で切る", npcs.clean_name("あ" * 40) == "あ" * npcs.NAME_MAX)
+    check("clean_name は上限を受ける", npcs.clean_name("abcdef", 3) == "abc")
+    check("clean_category は語彙に均す", npcs.clean_category("A Young Woman") == "young woman")
+    check("clean_category は当たらなければ先頭", npcs.clean_category("robot") == npcs.LOOK_CATEGORIES[0])
+    check("clean_category は候補を受ける", npcs.clean_category("x old y", ("new", "old")) == "old")
+    check("clean_look は種類を先頭に置き、同じ語を重ねない",
+          npcs.clean_look("young woman, red hair, , scar", "young woman") == ["young woman", "red hair", "scar"])
+    check("clean_look は語の数を切る", len(npcs.clean_look(",".join("t%d" % i for i in range(20)), "old man")) == 1 + npcs.LOOK_TOKENS_MAX)
+    area = types.SimpleNamespace(descriptions={"overview": " ", "area_description": "森の外れ"})
+    check("area_notes は空の overview を飛ばす", npcs.area_notes(area) == "森の外れ")
+    check("area_notes は文字列の説明をそのまま返す", npcs.area_notes(types.SimpleNamespace(descriptions="港町")) == "港町")
+    check("area_notes は無ければ空", npcs.area_notes(types.SimpleNamespace()) == "")
+    saved = sys.modules.get("scripts.functions")
+    try:
+        sys.modules["scripts.functions"] = types.SimpleNamespace(get_npc_exp_level=lambda d: d * 2)
+        check("exp_level はゲームの表で引いて 1〜100 に収める", npcs.exp_level(30) == 60 and npcs.exp_level(80) == 100)
+        sys.modules["scripts.functions"] = types.SimpleNamespace(get_npc_exp_level=lambda d: 1 / 0)
+        check("exp_level は表が投げたら近似", npcs.exp_level(48) == 53)
+        sys.modules.pop("scripts.functions")
+        check("exp_level は表が無ければ近似", npcs.exp_level(0) == 5 and npcs.exp_level(200) == 100)
+    finally:
+        if saved is not None:
+            sys.modules["scripts.functions"] = saved
+    guild = types.SimpleNamespace(facility_type="guild")
+    node = types.SimpleNamespace(facilities={"f1": types.SimpleNamespace(facility_type="inn"), "f2": guild})
+    check("guild_of はギルドの (id, 施設)", ui.guild_of(types.SimpleNamespace(nodes={"n": node})) == ("f2", guild))
+    check("guild_of は無ければ (None, None)", ui.guild_of(types.SimpleNamespace(nodes=[])) == (None, None))
+    saved = sys.modules.get("scripts.languages")
+    try:
+        sys.modules["scripts.languages"] = types.SimpleNamespace(language="en")
+        check("language は en", ui.language() == "en")
+        sys.modules["scripts.languages"] = types.SimpleNamespace(language="fr")
+        check("language は en 以外を ja", ui.language() == "ja")
+        sys.modules.pop("scripts.languages")
+        check("language は読めなければ ja", ui.language() == "ja")
+    finally:
+        if saved is not None:
+            sys.modules["scripts.languages"] = saved
+
+
 def test_rebuild_hook():
     print("llm.install_rebuild_hook（ゲームが送り口を作り直したら包み直す。作り直しの途中は当てさせない）")
     import instantale_modloader as ml
@@ -1082,6 +1324,97 @@ def test_rebuild_hook():
         llm._WATCHES[:] = []
 
 
+class WatchedHUD(object):
+    """Kivy の ListProperty `button_texts` を見張る HUD の代わり（同じ値を入れても見張りは呼ばれない）。"""
+
+    def __init__(self, observed=True):
+        self.calls = []
+        self.observed = observed
+        self.__dict__["_texts"] = []
+
+    # `property` メソッドより前に置く（後ろだと組み込みの property が隠れる）。
+    @property
+    def button_texts(self):
+        return self.__dict__["_texts"]
+
+    @button_texts.setter
+    def button_texts(self, value):
+        old, self.__dict__["_texts"] = self.__dict__["_texts"], list(value)
+        if self.observed and self.observed != "foreign" and old != list(value):
+            self.update_button_texts(self, list(value))
+
+    def property(self, name, quiet=False):
+        return object() if name == "button_texts" else None
+
+    def get_property_observers(self, name):
+        if not self.observed or name != "button_texts":
+            return []
+        return [self.foreign_watch] if self.observed == "foreign" else [self.update_button_texts]
+
+    def foreign_watch(self, instance, value):
+        """ゲームの塗る関数ではない見張り（ほかの MOD や kv の bind）。"""
+
+    def update_button_texts(self, instance, value):
+        self.calls.append(("hud" if instance is self else "other", list(value)))
+
+
+def test_paint_choices():
+    print("ui.paint_choices")
+    real_find_hud = ui.find_hud
+    hud = WatchedHUD()
+    app = types.SimpleNamespace(is_button_enabled=True, to_display_buttons=["新", "出る"])
+    ui.find_hud = lambda app: hud
+    try:
+        done = ui.paint_choices(app, ["新", "出る"])
+        check("button_texts に入れ、見張りが HUD から塗る",
+              hud.button_texts == ["新", "出る"] and hud.calls == [("hud", ["新", "出る"])], hud.calls)
+        check("効いた手段の名前は変えない", done == ["hud.update_button_texts"], done)
+        check("塗った後は choices_painted が揃う", ui.choices_painted(app))
+        ui.paint_choices(app, ["新", "出る"])
+        check("同じ値なら直に呼ぶ（見張りは呼ばれないため）",
+              hud.calls[-1] == ("other", ["新", "出る"]) and len(hud.calls) == 2, hud.calls)
+        hud = WatchedHUD(observed=False)
+        ui.paint_choices(app, ["a"])
+        check("見張りが無ければ直に呼ぶ", hud.calls == [("other", ["a"])], hud.calls)
+        hud = WatchedHUD(observed="foreign")
+        done = ui.paint_choices(app, ["b"])
+        check("別の見張りしか無ければ、入れた上で直にも呼ぶ",
+              hud.button_texts == ["b"] and hud.calls == [("other", ["b"])] and done == ["hud.update_button_texts"],
+              (hud.button_texts, hud.calls, done))
+        hud = FakeHUD()
+        ui.paint_choices(app, ["x", "y"])
+        check("プロパティの無い HUD は直に呼ぶ",
+              [w.text for w in hud.buttons] == ["x", "y"] and not hasattr(hud, "button_texts"))
+
+        # 英語表示のゲーム: ゲームは to_display_buttons の字を訳の表に通して塗る（ページ送りの枠は 次 / 戻る のまま入る）
+        languages = types.ModuleType("scripts.languages")
+        languages.language = "en"
+        words = {"次": "Next", "戻る": "Back", "申し込む": "Sign Up"}
+        languages.tr = lambda text: words.get(text, text)
+        saved = sys.modules.get("scripts.languages")
+        sys.modules["scripts.languages"] = languages
+        try:
+            hud = WatchedHUD()
+            app = types.SimpleNamespace(is_button_enabled=True, to_display_buttons=["Leave", "申し込む", "次"])
+            ui.paint_choices(app, list(app.to_display_buttons))
+            check("英語表示ではゲームと同じく訳した字を塗る",
+                  hud.button_texts == ["Leave", "Sign Up", "Next"] and hud.calls[-1] == ("hud", ["Leave", "Sign Up", "Next"]),
+                  (hud.button_texts, hud.calls))
+            check("訳した字で塗った後も choices_painted が揃う", ui.choices_painted(app))
+            hud.button_texts = ["Leave", "申し込む", "次"]
+            check("生の字のままでも揃ったと見る", ui.choices_painted(app))
+            hud.button_texts = ["Leave", "Sign Up"]
+            check("違う並びは揃わない", not ui.choices_painted(app))
+            check("painted_texts は文字列でない値をそのまま返す", ui.painted_texts(["次", None]) == ["Next", None])
+        finally:
+            if saved is None:
+                sys.modules.pop("scripts.languages", None)
+            else:
+                sys.modules["scripts.languages"] = saved
+    finally:
+        ui.find_hud = real_find_hud
+
+
 def main():
     root = tempfile.mkdtemp(prefix="instantale_common_")
     try:
@@ -1090,6 +1423,7 @@ def main():
         test_worker(root)
         test_llm_reading()
         test_game_day()
+        test_current_facility()
         test_pressed_entry()
         test_records(root)
         test_enroll()
@@ -1099,9 +1433,16 @@ def main():
         test_sys_world_store(root)
         test_gold()
         test_clock_guard(root)
+        test_refresh_status()
         test_when_idle_rechecks(root)
         test_watch_aliases_superseded()
+        test_rarity_colors()
+        test_tip_pos()
+        test_drag_drop()
+        test_window_parts()
         test_rebuild_hook()
+        test_npc_fields()
+        test_paint_choices()
     finally:
         shutil.rmtree(root, ignore_errors=True)
     if FAILURES:

@@ -631,6 +631,8 @@ class FakeCtx(object):
     # ここを自前で書くと、
     # 検査だけが別のログ処理を通ることになる（`write_json` と同じ理由）。
     _mod = None
+    # 本物の `ctx.mod_name` と同じく mod のフォルダ名（窓口に名乗る持ち主）
+    mod_name = "116_ui_party_expand"
 
     def logger(self, name, **kw):
         import instantale_modloader as _ml
@@ -663,6 +665,10 @@ def install(mod, ctx):
     (FakeHUD.update_party_display, FakeHUD.update_display_text,
      FakeHUD.update_button_texts) = PRISTINE
     FakeApp.add_party_member, FakeApp.remove_party_member = PRISTINE_APP
+    # 本文と選択肢の塗り直しはローダの窓口 `hud` の包み。包みは世代ごとに1枚なので、
+    # 素へ戻したメソッドにもう一度包みが渡るよう、窓口の登録と包みの印も忘れさせる
+    from instantale_modloader import gates
+    gates.reset_all()
     mod.apply(ctx)
 
 
@@ -822,6 +828,37 @@ def run():
     check("pressing an added row goes through on_member_label_press with its index",
           RUNNING["app"].pressed == [("index", BASE_ROWS, ROSTER[3][0])],
           RUNNING["app"].pressed)
+
+    # -- 広げたままの塗り直し（本文の1文字ごと）は、動いていなければ合わせ直さない --
+    aligned, binds = [], []
+    real_sync = mod.party_panel.sync_geometry
+    real_place = mod.party_panel.place_blocker
+    mod.party_panel.sync_geometry = lambda *a: (aligned.append("sync"), real_sync(*a))
+    mod.party_panel.place_blocker = lambda *a: (aligned.append("blocker"), real_place(*a))
+    real_bind = button.bind
+    button.bind = lambda **kw: (binds.append(kw), real_bind(**kw))
+    held = list(button.bound)
+    try:
+        hud.show()                      # 広げた後の最初の塗り直しで寸法を控える
+        del aligned[:]
+        for _ in range(5):
+            hud.show()
+            hud.update_button_texts(hud, ["会話する", "出る"])
+        check("repainting an expanded panel that did not move does not re-align it",
+              aligned == [], aligned)
+        check("repainting keeps the toggle's press handler instead of binding it again",
+              binds == [] and button.bound == held and len(held) == 1, (binds, button.bound))
+        top_image.width += 10.0         # ゲームが見本の枠の絵を塗り替えた
+        hud.show()
+        check("a moved template is aligned again",
+              "sync" in aligned and extras[0].image().width == top_image.width,
+              (aligned, extras[0].image().width, top_image.width))
+        top_image.width -= 10.0
+        hud.show()
+    finally:
+        mod.party_panel.sync_geometry = real_sync
+        mod.party_panel.place_blocker = real_place
+        del button.bind
 
     # -- 帯に重なるボタンは隠れて押せない ------------------------------------
     check("a button the grown panel covers is hidden",
@@ -1252,6 +1289,24 @@ def run():
     check("the text setting swaps the label on press",
           button.text == mod.LABEL_RESTORE, button.text)
 
+    # 既定の文字は英語の画面で訳が出る。手で書いた文字は書いたまま
+    from instantale_modloader import i18n
+    with i18n.override("en"):
+        install(mod, ctx)
+        hud = FakeHUD(members=4)
+        hud.show()
+        button = hud.toggle_button()
+        check("the default label is translated in English", button.text == "Party", button.text)
+        button.press()
+        check("the default restore label is translated in English", button.text == "Back", button.text)
+        mod.LABEL_EXPAND = "広げる"
+        install(mod, ctx)
+        hud = FakeHUD(members=4)
+        hud.show()
+        check("a hand-written label stays as written in English",
+              hud.toggle_button().text == "広げる", hud.toggle_button().text)
+        mod.LABEL_EXPAND = mod.DEFAULT_LABEL_EXPAND_TEXT
+
     for kind in ("山形", "矢印", "人", "枠"):
         mod.ICON = kind
         install(mod, ctx)
@@ -1354,6 +1409,20 @@ def run():
     check("a widget left hidden is restored on the next injection",
           stranded.opacity == 1.0 and stranded.disabled is False,
           (stranded.opacity, stranded.disabled))
+
+    # 広げたまま注入し直すと、戻したものを帯に重なっていれば隠し直す（近道でも）
+    install(mod, ctx)
+    hud = FakeHUD(members=4)
+    hud.show()
+    hud.toggle_button().press()
+    hidden_before = hud.stray.opacity == 0 and hud.stray.disabled is True
+    install(mod, ctx)                  # 広げたまま注入し直す
+    hud.show()
+    hud.tick_party()
+    CLOCK.tick()
+    check("re-injecting while expanded hides the covered button again",
+          hidden_before and hud.stray.opacity == 0 and hud.stray.disabled is True,
+          (hidden_before, hud.stray.opacity, hud.stray.disabled))
 
     # 置き去りの黒い板も同じ。
     # 残るとそこの触りを止め続ける。

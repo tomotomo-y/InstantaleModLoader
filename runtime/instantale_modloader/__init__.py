@@ -73,7 +73,7 @@ import time
 import traceback
 import uuid
 
-__version__ = "1.19.0"
+__version__ = "1.25.0"
 
 # mod との契約。`mod.json` の "api" がこれと突き合わされる。
 #
@@ -347,7 +347,24 @@ _state: dict = {
     "generations": [],
     # この boot で置き換えた「同じ注入の前の boot の層」の数（`note_replaced`）。
     "replaced_own": 0,
+    # MOD の適用まで済んだ最後の世代（`_end_grace`）。次の boot が引き継ぎの元にする。
+    "settled_generation": None,
+    # 当て直しの間だけ、登録を引き継ぐ前の世代（`graced`）。それ以外は None。
+    "grace": None,
 }
+
+# `ctx.logger(span="injection")` の覚え（(MOD, ファイル名, span_key) -> 打ち切りの数・書いた本文）。
+# `_state` と同じくモジュール変数にしてある。遅れて当て直す boot は同じモジュールの `boot()` を
+# 呼ぶので残り（`_deferred_loop`）、手で注入し直すとブートストラップがローダを sys.modules から
+# 落として読み直すので空に戻る（tools/injector.py の BOOTSTRAP_TEMPLATE）。
+# `_state` に入れないのは、`status()` の写しに MOD の本文の集合が混ざらないようにするため。
+_LOGGER_SPANS: dict = {}
+_LOGGER_SPANS_LOCK = threading.Lock()
+
+
+def _logger_span() -> dict:
+    """`ctx.logger` の1つの span の覚え。used は cap に数えた行、seen は unrepeated、last は dedup。"""
+    return {"lock": threading.Lock(), "used": 0, "noticed": False, "seen": set(), "last": None}
 
 # on_ready の「もう実行した」印を置く場所。
 # sys に生やしているのは、**注入し直すとこのモジュール自体が読み込み直される**ため。
@@ -359,11 +376,8 @@ _ONCE_ATTR = "__instantale_ready_once__"
 
 
 def _once_store() -> set:
-    store = getattr(sys, _ONCE_ATTR, None)
-    if not isinstance(store, set):
-        store = set()
-        setattr(sys, _ONCE_ATTR, store)
-    return store
+    from . import state as _state_mod
+    return _state_mod._process_value(_ONCE_ATTR, set)
 
 
 # 積んだがまだ走っていない on_ready（キー → 積んだ世代）。印と同じ理由で sys に置く。
@@ -374,11 +388,8 @@ _PENDING_ATTR = "__instantale_ready_pending__"
 
 
 def _pending_store() -> dict:
-    store = getattr(sys, _PENDING_ATTR, None)
-    if not isinstance(store, dict):
-        store = {}
-        setattr(sys, _PENDING_ATTR, store)
-    return store
+    from . import state as _state_mod
+    return _state_mod.process_store(_PENDING_ATTR, {})
 
 
 def reset_once(prefix: str | None = None) -> int:
@@ -420,6 +431,18 @@ def log(msg: str, *, level: str = "INFO") -> None:
             pass
     try:
         sys.stderr.write("[modloader] " + line + "\n")
+    except Exception:
+        pass
+
+
+def _log_line(text) -> None:
+    """窓口の既定の書き先（ローダの内部用）。`modloader.log` へ、頭が `WARN` なら WARN の段で書く。投げない。
+
+    窓口の記録は、どの MOD が先に包んだかで行き先を変えないため `modloader.log` に書く。
+    `defeat` / `equipment` / `guards` に同じ本体が写されていた。
+    """
+    try:
+        log(text, level="WARN" if text.startswith("WARN") else "INFO")
     except Exception:
         pass
 
@@ -494,6 +517,120 @@ def log_exc(msg: str) -> None:
     log(msg + "\n" + traceback.format_exc(), level="ERROR")
 
 
+def current(ctx) -> bool:
+    """登録した ctx が今の世代のものか（`ModContext.superseded` の裏返し）。当て直しの間の引き継ぎは見ない。
+
+    `superseded` を持たない ctx（検査の偽物）と、`superseded` が例外を出した ctx は今の世代とみなす。
+    """
+    superseded = getattr(ctx, "superseded", None)
+    if not callable(superseded):
+        return True
+    try:
+        return not superseded()
+    except Exception:
+        return True
+
+
+def graced(ctx) -> bool:
+    """当て直しの間だけ引き継いでいる、1つ前の世代の ctx か。
+
+    当て直しは全部の MOD の `apply()` を順に走らせ直すので、数秒かかる。その間、まだ登録し直していない MOD の
+    登録は前の世代のものしか無い。それを用済みとして呼ばないと、当て直しの最中に来た読み込みや組み直しが
+    その MOD を素通りする（TECH.md §3.6.1）。そこで MOD の適用が済むまでは、1つ前の世代の登録を呼び続ける。
+    同じ持ち主が登録し直せばその場で差し替わり、登録し直さなかった持ち主（切った MOD）は適用の終わりに外れる。
+
+    引き継ぐのは、MOD の適用まで済んだ1つ前の世代だけ（途中で止まった世代と、その前の世代は引き継がない）。
+    手で注入し直してローダごと読み直したときは、世代の控えが別なので引き継がない。
+    """
+    grace = _state.get("grace")
+    return grace is not None and getattr(ctx, "generation", None) == grace
+
+
+def alive(ctx) -> bool:
+    """登録した ctx をまだ呼んでよいか。今の世代のもの（`current`）か、当て直しの間に引き継いでいるもの（`graced`）。
+
+    窓口は MOD の登録を `ctx` と組で持ち、呼ぶ前にこれで確かめる。
+    注入し直した後、前の世代の登録が効き続けないようにするため。
+    並びで答えが決まる窓口は、引き継いでいる登録を、適用順でまだ番の来ていない側に並べる
+    （`window_entries`・`graced_last`・`gates.Gate.entries`）。
+    見張りや包みを立てるかの判断には使わない（`current` か `ctx.superseded()` で見る）。
+    """
+    return current(ctx) or graced(ctx)
+
+
+def graced_last(rows: list) -> list:
+    """`(持ち主, 登録)` の並び（登録の古い順。登録は `"ctx"` を持つ辞書）で、引き継いでいる登録を後ろへ回す。
+
+    引き継いでいる前の世代の登録は、適用順でまだ番の来ていない MOD のもの。登録し直せば一番新しくなるので、
+    先に後ろへ置いておけば、当て直しの途中でも並びが適用順のままになる。当て直しの間でなければそのまま返す。
+    """
+    if _state.get("grace") is None:
+        return rows
+    return sorted(rows, key=lambda row: graced(row[1].get("ctx")))
+
+
+def _begin_grace(previous) -> None:
+    """当て直しの始まり。1つ前の世代が MOD の適用まで済んでいれば、その登録を引き継ぐ。"""
+    _state["grace"] = previous if previous is not None and _state.get("settled_generation") == previous else None
+
+
+def _end_grace(generation=None) -> None:
+    """引き継ぎを終える。`generation` を渡すのは MOD の適用が済んだとき（次の boot が引き継ぎの元にする）。"""
+    _state["grace"] = None
+    if generation is not None:
+        _state["settled_generation"] = generation
+
+
+# 小さな窓口（quest_bands / quest_claims / quest_clients / sheet_text / shop_lineup / talk_affinity / town_events /
+# value_limits / wanted）は「sys の属性に {持ち主: (ctx, fn, ...)} → alive で絞る → fn →
+# 例外は errors の末尾 20 件」を同じ形で持つ。写すと刈り方や差し替えの並びがずれていったので、
+# その3つの手だけをここに置く。何を返すか・どう束ねるかは各窓口が決める。
+
+#: 窓口の `errors` に残す件数（古いものから捨てる）。
+WINDOW_ERRORS_KEEP = 20
+
+
+def window_put(table: dict, owner, entry) -> None:
+    """窓口の登録簿 `table` に `owner` の登録を置く。同じ持ち主の登録は差し替えて後ろへ回す。
+
+    後ろへ回すのは、注入し直した後の並びを今の世代の登録の順にするため
+    （前の世代の位置に居座ると、並びで決まる窓口の答えが世代をまたいで変わらない）。
+    """
+    owner = str(owner)
+    table.pop(owner, None)
+    table[owner] = entry
+
+
+def window_entries(table: dict, *, newest_first: bool = False) -> list:
+    """登録簿 `table` のうち ctx（登録の先頭）がまだ生きているものを `(持ち主, 登録)` の並びで返す。
+
+    写しを返すので、呼んだ関数が登録し直しても回している途中で壊れない。
+    """
+    items = list(table.items())
+    if newest_first:
+        items.reverse()
+    rows = [(owner, entry) for owner, entry in items if alive(entry[0])]
+    if _state.get("grace") is not None:
+        # 引き継いでいる前の世代の登録は、適用順でまだ番の来ていない MOD のもの。登録し直せば末尾へ回るので、
+        # 今の世代の登録より新しい側に並べておく（当て直しの途中でも、並びが適用順のままになる）。
+        rows.sort(key=lambda row: graced(row[1][0]) != newest_first)
+    return rows
+
+
+def window_call(store: dict, label, fn, *args):
+    """登録の関数を1つ呼ぶ。`(True, 戻り値)`。投げたら `store["errors"]` に残して `(False, None)`。
+
+    `label` は記録の頭（ふつうは持ち主）。登録した MOD の失敗で窓口を呼んだ側を止めない。
+    """
+    try:
+        return True, fn(*args)
+    except Exception as exc:
+        errors = store.setdefault("errors", [])
+        errors.append("{}: {}: {}".format(label, type(exc).__name__, exc))
+        del errors[:-WINDOW_ERRORS_KEEP]
+        return False, None
+
+
 # --------------------------------------------------------------------------
 # 各 mod に渡されるコンテキスト
 # --------------------------------------------------------------------------
@@ -551,12 +688,16 @@ class ModContext:
     # -- patch モジュールへの入口 -------------------------------------------
     # ここで遅延 import しているのは循環 import を避けるため。
     # patch.py はこのモジュールから log / log_exc を import している。
+    # どちらも、この ctx を作った boot の世代を渡す。用済みの apply() が import の見張りや
+    # 別スレッドから遅れて包んでも、今の世代の層として重ならない（`patch._stale_caller`）。
     def patch(self, target: str, **kw):
         from . import patch as _patch
+        kw.setdefault("generation", self.generation)
         return _patch.patch(target, **kw)
 
     def wrap(self, target: str, **kw):
         from . import patch as _patch
+        kw.setdefault("generation", self.generation)
         return _patch.wrap(target, **kw)
 
     def resolve(self, target: str):
@@ -649,6 +790,10 @@ class ModContext:
         store.add(name)
         pending[name] = generation
         _state["ready"].append((name, fn, delay))
+        if "ready_dispatched" in _state and _state["ready_dispatched"] == generation:
+            # この世代の分はもう流し終えた（apply の外・流した後の on_ready の中・フックから呼ばれた）。
+            # 積むだけだと、この世代では二度と流れないまま印だけが立つので、その場で流す
+            _dispatch_ready()
         return True
 
     # -- 自分より新しい注入が来たか ------------------------------------------
@@ -693,6 +838,24 @@ class ModContext:
         """
         return _superseded(self.generation)
 
+    def wait_booted(self, timeout: float = 60.0) -> bool:
+        """当て直し（boot）が走っていれば、終わるまで待つ。走っていない・待てたら True、時間切れなら False。
+
+        ゲームの裏のスレッドで、ほかの MOD の宣言や登録を数える前に呼ぶ（TECH.md §3.1.3）。
+        当て直しの最中は、適用順で後ろの MOD がまだ apply し直しておらず、宣言が一時的に無く見える。
+        boot の錠を取ってすぐ放すだけで、錠を持ったまま戻らない。
+        メインスレッドからは待たない（画面が止まる）。そのときは走っていなければ True、走っていれば False。
+        boot の中（apply の中）から呼べば、同じスレッドが錠を持っているので待たずに True。
+        """
+        lock = _boot_lock()
+        if threading.current_thread() is threading.main_thread():
+            got = lock.acquire(blocking=False)
+        else:
+            got = lock.acquire(timeout=max(0.0, float(timeout)))
+        if got:
+            lock.release()
+        return bool(got)
+
     def refresh_status(self) -> str | None:
         """`out/status.json` を今の台帳で書き直す。書けたらそのパス。
 
@@ -721,7 +884,9 @@ class ModContext:
         return path
 
     def logger(self, name: str, *, tag: str = None, stamp: bool = True,
-               label: str = None, cap: int = None, dedup: bool = False):
+               label: str = None, cap: int = None, dedup: bool = False,
+               span: str = "apply", unrepeated: bool = False, cap_notice: str = None,
+               span_key=None):
         """この MOD 専用のログ関数を作る。`out/<name>` に1行ずつ追記する。
 
             write = ctx.logger("quest_offer.log")
@@ -739,6 +904,31 @@ class ModContext:
         | `label` | 書けなかったときに `modloader.log` へ出す名前。既定は MOD のフォルダ名 |
         | `cap` | この関数からの書き込みをこの行数で打ち切る。毎フレーム呼ばれる場所からの記録用（`note = ctx.logger(名前, cap=N)` の形で、無制限の `write` と併用する）。既定は無制限 |
         | `dedup` | **直前と同じ本文なら書かない。** 結末が変わったときだけ1行出る。会話の LLM は1ターンに何度も回るので、注入の結末をそのまま書くとログが会話で埋まる。`cap` が「N 行で打ち切る」なのに対し、こちらは「変わるまで黙る」 |
+        | `span` | 下の3つ（`cap` の数・`unrepeated` の覚え・`dedup` の直前の本文）を持つ期間。既定 `"apply"` はこの関数ごと（apply のたびに作り直す）。`"injection"` は注入の間ずっと |
+        | `unrepeated` | **この span の中で既に書いた本文と同じ行は書かない。** `dedup` と違い、直前だけでなく前に書いたどの行とも比べる。設定の要約のような定型の行用 |
+        | `cap_notice` | `cap` を超えた最初の1行の代わりに1回だけ書く行（`tag` と時刻は付く）。既定は何も書かない |
+        | `span_key` | `span="injection"` で、同じ MOD・同じ `name` の記録を別々に数えたいときの呼び分けの鍵。既定 None |
+
+        `span="injection"` は、遅れて当て直す boot（1回の注入で何度か走る）をまたいで覚えを残す。
+        apply のたびに作り直す既定の span だと、当て直しのたびに `cap` が満タンに戻り、
+        設定の要約が同じ文面で並び直す。覚えはローダのモジュール変数 `_LOGGER_SPANS` に
+        (MOD, `name`, `span_key`) の鍵で置く。手で注入し直すとローダごと読み直されるので空に戻る。
+        注入はふつうログの世代送りの境目なので（tools/injector.py の `rotate_logs`）、
+        新しいログの頭にもう一度書かれる。世代送りを切っているときと、`--unload` と、
+        watcher が起動時に既に動いていたゲームへ注入し直すときはログが続くので、
+        同じ行が同じファイルにもう一度出る（`log_unrepeated` と同じ寿命）。
+
+        そろえた写しは2通り。`cap` と `cap_notice` は 129・134・409・410・411 の note
+        （LOG_LIMIT 行の後に「以降は件数だけ数える」を1回）。写しは数を sys に置いていたので、
+        手で注入し直した後の新しいログには1行も出なかった。こちらは注入ごとに数え直す。
+        `unrepeated` は 104・111・129・142・405 の「前に書いた設定の行と同じなら書かない」。
+        写しは sys に置いてログの身元（st_dev, st_ino）で入れ替わりを見ていた（142 は見ない）。
+        こちらは身元を見ずに注入で区切る。ローダは注入ごとに読み直され、boot ごとには読み直されない。
+
+        判定の順は `dedup` → `unrepeated` → `cap`。書かなかった行は枠を食わない。
+        `unrepeated` と `dedup` が比べるのは時刻と印を付ける前の本文。
+        `unrepeated` の覚えは件数で打ち切らないので、毎回違う本文が来る記録には使わない
+        （鍵ごとに1回だけ書くなら `ctx.once`。覚えの件数に上限を置ける）。
 
         `tag` を逐語にしてあるのは、**既にあるログの見た目を変えないため**。
         角括弧の形（`[BGMFIX]`）と区切りの形（`quest-end:`）が両方使われていて、
@@ -762,39 +952,119 @@ class ModContext:
         """
         path = self.out_path(name)
         whose = label or (self._mod or "mod")
-        lock = threading.Lock()
-        left = [cap]                     # None なら無制限
-        last = [None]                    # dedup 用。直前に書いた本文
+        if span not in ("apply", "injection"):
+            log("{}: unknown logger span {!r}; using 'apply'".format(whose, span), level="WARN")
+            span = "apply"
+        if span == "injection":
+            with _LOGGER_SPANS_LOCK:
+                memo = _LOGGER_SPANS.setdefault(
+                    (self._mod or label or "<loader>", name, span_key), _logger_span())
+        else:
+            memo = _logger_span()
+        lock = memo["lock"]
 
         def write(text):
             try:
                 line = str(text).rstrip("\n")
-                # dedup は cap より**先**に見る。
-                # 逆にすると、書かなかった行が枠を食って
-                # `cap=10, dedup=True` が「1行書いて終わり」になる。
-                if dedup:
-                    # 時刻と印を付ける**前**の本文で見る。
-                    # 付けた後だと時刻が毎回違うので、同じ結末でも別物になる。
-                    if line == last[0]:
-                        return
-                    last[0] = line
-                if left[0] is not None:
-                    if left[0] <= 0:
-                        return
-                    left[0] -= 1
-                if tag:
-                    line = "{} {}".format(tag, line)
-                if stamp:
-                    line = "[{}] {}".format(
-                        datetime.datetime.now().isoformat(timespec="milliseconds"),
-                        line)
                 with lock:
+                    # dedup と unrepeated は cap より**先**に見る。
+                    # 逆にすると、書かなかった行が枠を食って
+                    # `cap=10, dedup=True` が「1行書いて終わり」になる。
+                    if dedup:
+                        # 時刻と印を付ける**前**の本文で見る。
+                        # 付けた後だと時刻が毎回違うので、同じ結末でも別物になる。
+                        if line == memo["last"]:
+                            return
+                        memo["last"] = line
+                    if unrepeated and line in memo["seen"]:
+                        return
+                    if cap is not None and memo["used"] >= cap:
+                        # 打ち切りの知らせは本文の代わりに1回だけ。覚え（seen）には足さない。
+                        if cap_notice is None or memo["noticed"]:
+                            return
+                        memo["noticed"] = True
+                        line = str(cap_notice).rstrip("\n")
+                    else:
+                        if cap is not None:
+                            memo["used"] += 1
+                        if unrepeated:
+                            memo["seen"].add(line)
+                    if tag:
+                        line = "{} {}".format(tag, line)
+                    if stamp:
+                        line = "[{}] {}".format(
+                            datetime.datetime.now().isoformat(timespec="milliseconds"),
+                            line)
                     with open(path, "a", encoding="utf-8") as fh:
                         fh.write(line + "\n")
             except Exception:
                 self.log_exc("{}: write failed".format(whose))
 
         return write
+
+    def once(self, write, prefix: str = "", limit: int = None, *, store=None):
+        """同じ鍵の行を1回だけ書く関数を作る。`fn(key, text=None) -> bool`（書いたか）。
+
+            warn_once = ctx.once(write, prefix="WARN ")
+            warn_once(("area", key, area_id), "cannot place the house in {}".format(area_id))
+            note_once = ctx.once(write, limit=200)
+            note_once(line)                     # 鍵を省くと本文そのものが鍵
+
+        毎フレーム・1手ごとに来る所からの「見つからない」「当てられない」の記録用。
+        `ctx.warner` と違い、行き先は渡した `write`（ふつうは `ctx.logger` の戻り値）で、
+        `ctx.logger(dedup=True)` と違い、直前だけでなく前に書いたどの鍵とも比べる
+        （2種類の行が交互に来ても溢れない）。
+
+        | 引数 | |
+        |---|---|
+        | `write` | 書く関数。1引数で呼ぶ |
+        | `prefix` | 本文の前に**そのまま**付ける文字列（区切りの空白も込みで渡す。`"WARN "` など） |
+        | `limit` | 覚える鍵の数の上限。超えたら覚えを全部捨ててから覚え直す。既定は無制限 |
+        | `store` | 覚えを置く集合。既定は新しい集合（この関数が生きている間だけ覚える）。注入をまたいで覚えたいときは、MOD が sys に置いた集合を渡す |
+
+        戻り値の関数の `forget(*keys)` は鍵の覚えを落とす（直ったら次にまた出す）。
+        鍵を渡さなければ全部落とす（ロードで周回が替わったときなど）。`seen` は覚えの集合。
+
+        鍵は本文と別に渡せる（理由ごとに1回。本文に毎回変わる数を含めても溢れない）。
+        覚えは書く前に付ける。`write` が投げたら記録して False を返し、覚えは残す
+        （書けない行を毎回書きに行かない）。
+
+        7本の MOD に写されていた note_once / warn_once を寄せた先（TECH.md §3.2.3）。
+        写しの違いはこうそろえた。鍵は 130・317・321・330・331・921 の「本文と別」を既定にし、
+        346 の「本文そのもの」は `text` を省く形で受ける。`prefix` は 921 の `"WARN "`、`limit` は 346 の
+        上限（超えたら全部捨てる）、`forget` は 330・331 の鍵の discard と 330 のロード時の作り直し、
+        戻り値は 330・331。覚えの置き場は既定で関数ごと（130・921 の apply ごと）、
+        317・321・330・346 の sys の器は `store` で渡す。
+        """
+        seen = store if store is not None else set()
+        lock = threading.Lock()
+
+        def note(key, text=None):
+            if text is None:
+                text = key
+            with lock:
+                if key in seen:
+                    return False
+                if limit is not None and len(seen) >= limit:
+                    seen.clear()
+                seen.add(key)
+            try:
+                write("{}{}".format(prefix or "", text))
+            except Exception:
+                self.log_exc("{}: once write failed".format(getattr(self, "_mod", None) or "mod"))
+                return False
+            return True
+
+        def forget(*keys):
+            with lock:
+                if not keys:
+                    seen.clear()
+                for key in keys:
+                    seen.discard(key)
+
+        note.forget = forget
+        note.seen = seen
+        return note
 
     def jsonl(self, name: str, *, label: str = None):
         """1行1件の JSON（JSONL）を書き足す関数を作る。`out/<name>` へ追記する。
@@ -907,6 +1177,17 @@ class ModContext:
         """
         return write_text(path, text, report=self.log_exc)
 
+    def run_on_main_thread(self, fn, *, timeout: float = 5.0, give_up: float | None = None):
+        """`fn()` をメインスレッド（Kivy の Clock）で走らせ、終わるまで待つ。`(走ったか, 戻り値)` を返す。
+
+        自前のスレッドから、ゲームがメインスレッドで呼ぶ関数（部品を組む・送信関数を作り直すなど）を
+        呼ぶときに使う。既にメインスレッドに居るとき・ゲームの外では、この場で走らせる。
+        メインループが回っている間は取られるまで待つ。止まっていたか、`give_up` 秒（既定 `timeout` の 30 倍）
+        待っても取られなければ、走らせずに諦めて `(False, None)`。
+        `fn` の例外はローダのログに残して `(True, None)`（理由を返したいなら `fn` の中で受ける）。
+        """
+        return _run_on_main_thread(fn, timeout, give_up)
+
     def _adopt_from_out(self, parts: tuple, path: str) -> None:
         """`out/<同じ名前>` が在れば `state/` へ移す（移設の跡はログに残す）。
 
@@ -953,6 +1234,16 @@ class ModContext:
         # `runtime/mods` を決め打つと、`local/` の mod だけ同梱データが見つからない。
         root = self._mod_root or os.path.join(self.runtime_dir, "mods")
         return os.path.join(root, self._mod)
+
+    @property
+    def mod_name(self) -> str | None:
+        """いま apply() が走っている mod のフォルダ名（`307_area_move_dungeon` の形）。
+
+        窓口（`loads.on` / `durations.declare` / `choices.provide` など）に名乗る持ち主の名前に使う。
+        以前は `os.path.basename(getattr(ctx, "mod_dir", "") or "") or "<名前>"` が30本余りに写されていた。
+        `mod_dir` と同じく apply() の外では None なので、フックから使うなら apply() の中で控える。
+        """
+        return self._mod
 
     # -- 実行環境の情報 -----------------------------------------------------
     @property
@@ -1046,16 +1337,245 @@ RENAMED_MODS = {
     "406_gemini_user_role_fix": "406_user_role_fix",        # v1.16.0（Claude でも効くようにした）
 }
 
+#: ローダに取り込んだ MOD（フォルダ名 → 取り込んだローダのモジュール）。
+#: 残る理由は `RENAMED_MODS` と同じで、残ると取り込んだ機能と二重に当たる。
+#: 取り込んだ機能は設定を持たないので、`settings/mod_settings.json` の値も外す。
+ABSORBED_MODS = {
+    "126_ui_title_version": "title_version",                # v1.21.1（切ると注入の確かめ方が成り立たない）
+}
+
+
+#: 別の MOD に取り込んだ MOD（古いフォルダ名 → (取り込んだ MOD, 入切の設定名, {古い設定名: 新しい設定名})）。
+#: 新しい設定名が None の項目は、取り込むときに外した設定で、値は移さずに捨てる。
+#: 古いフォルダは `"superseded"` で伏せて残す（`RENAMED_MODS` と違って消さない。105 と同じ扱い）。
+#: 選んだ設定の値は取り込んだ MOD の新しい名前へ移し、順序ファイルで切っていたら取り込んだ機能の入切を切る。
+#: 入切の設定名が None の行は、取り込んだ機能に入切が無い（古い MOD を切っていても何も切らない）。
+#: 移すのは1回だけ（`settings/loader.json` の `MERGED_FLAG` に済んだ名前を残す）。
+#: 何度も移すと、デバッグモードで古い MOD を切ったときに、取り込んだ機能まで切ってしまう。
+MERGED_MODS = {
+    "309_office_pardon": ("336_crime_overhaul", "PARDON_ENABLED", {
+        "PRICE_PER_POINT": "PARDON_PRICE_PER_POINT",
+        "WANTED_THRESHOLD": None,                           # 外した（境目は窓口 `wanted` の値）。値は移さない
+        "RESTORE_TO": "PARDON_RESTORE_TO",
+        "ANNOUNCE_ON_ARRIVAL": "PARDON_ANNOUNCE_ON_ARRIVAL",
+    }),                                                     # v1.22.0
+    "316_bounty_hunter": ("336_crime_overhaul", "HUNTER_ENABLED", {
+        "START_WANTED": "HUNTER_START_WANTED",
+        "START_TOTAL": "HUNTER_START_TOTAL",
+        "CHANCE_PERCENT": "HUNTER_CHANCE_PCT",
+        "COOLDOWN_DAYS": "HUNTER_COOLDOWN_DAYS",
+        "DIFFICULTY_BASE": "HUNTER_DIFFICULTY_BASE",
+        "DIFFICULTY_PER_WANTED": "HUNTER_DIFFICULTY_PER_WANTED",
+        "DIFFICULTY_MAX": "HUNTER_DIFFICULTY_MAX",
+        "ON_AREA_ARRIVAL": "HUNTER_ON_AREA_ARRIVAL",
+        "ON_FACILITY_ARRIVAL": "HUNTER_ON_FACILITY_ARRIVAL",
+        "ON_DAYS": "HUNTER_ON_DAYS",
+        "ON_FREE_ACTION": "HUNTER_ON_FREE_ACTION",
+        "HUNTER_NAME": "HUNTER_NAME",
+        "KEEP_WANTED": "HUNTER_KEEP_WANTED",
+        "BOUNTY_ENABLED": "BOUNTY_ENABLED",
+        "BOUNTY_PURSE_PCT": "BOUNTY_PURSE_PCT",
+        "YIELD_TO_GUARDS": "HUNTER_YIELD_TO_GUARDS",
+        "ANNOUNCE": "HUNTER_ANNOUNCE",
+    }),                                                     # v1.22.0
+    # 3本を1本へ。同じ新しい名前へ2本が移すものは先に移した値が残るので、並びは 304 → 303 → 302。
+    # 「近くに残す」は 303 を切っていれば切、そうでなければ 302 の「雇った場所に戻す」の値になる。
+    "304_quest_end_keep_party": ("348_party_departure", "KEEP_PARTY", {
+        "KEEP_TEXT": "KEEP_TEXT",
+        "ALSO_ON_QUEST_RETIRE": "ALSO_ON_QUEST_RETIRE",
+    }),                                                     # v1.22.0
+    "303_quest_end_party_to_guild": ("348_party_departure", "STAY_NEARBY", {
+        "ANNOUNCE_DESTINATION": "ANNOUNCE_DESTINATION",
+        "ALSO_ON_QUEST_RETIRE": "ALSO_ON_QUEST_RETIRE",
+    }),                                                     # v1.22.0
+    "302_leave_party_in_conversation": ("348_party_departure", "FAREWELL_ENABLED", {
+        "RETURN_TO_INITIAL_LOCATION": "STAY_NEARBY",
+    }),                                                     # v1.22.0
+    # v1.23.0（406 は設定を持たない）。v1.24.0 で 136 の `USER_ROLE_FIX` を外し、補いはいつも効く
+    "406_user_role_fix": ("136_cloud_model_override", None, {}),
+    # v1.25.0（3本とも設定を持たず、遊び方を変えない修正なので、切っていても引き継がない）
+    "140_fix_busy_dots_speed": ("152_fix_small_bugs", None, {}),
+    "148_fix_enemy_panel_crash": ("152_fix_small_bugs", None, {}),
+    "149_fix_injury_after_load": ("152_fix_small_bugs", None, {}),
+}
+
+#: `settings/loader.json` の、設定を移し終えた古いフォルダ名の一覧のキー。
+MERGED_FLAG = "merged_mods"
+
+#: MOD から外した設定（フォルダ名 → 外した設定名のタプル）。
+#: `settings/mod_settings.json` に値が残ると、起動のたびに「宣言されていない」の WARN が出るので、`drop_renamed` が値を外す。
+#: その MOD の `mod.json` がまだ宣言していれば外さない（古い版の zip で戻したとき）。
+DROPPED_SETTINGS = {
+    "136_cloud_model_override": ("USER_ROLE_FIX",),         # v1.24.0（補いはいつも効く。406 の引き継ぎで切れていた）
+}
+
+
+def merge_settings(mods_dir: str) -> list[str]:
+    """別の MOD に取り込んだ MOD の設定の値と入切を、取り込んだ MOD へ移す。移した古いフォルダ名を返す。
+
+    取り込んだ MOD（`mod.json`）が無いときと、古いフォルダが取り込む前の版（`"superseded"` が違う）のときは何もしない
+    （古い版の zip で戻したときは、古い MOD がまだ単独で動く）。
+    取り込んだ MOD の側で既に選んでいる値は上書きしない。移した古い名前の値は `mod_settings.json` から外す。
+    `drop_renamed` と同じ所（GUI の起動・更新の展開・watcher の起動）で呼ぶ。
+    """
+    from . import config as _config
+    runtime_dir = os.path.dirname(os.path.abspath(mods_dir))
+    moved = []
+    for old, (into, switch, renames) in MERGED_MODS.items():
+        if not os.path.isfile(os.path.join(mods_dir, into, MANIFEST_NAME)):
+            continue
+        old_manifest = read_json(os.path.join(mods_dir, old, MANIFEST_NAME))
+        if isinstance(old_manifest, dict) and old_manifest.get("superseded") != into:
+            continue
+        try:
+            # 読めない loader.json を `{}` として書き戻すと、デバッグモードなど他の項と移した記録が消える。
+            flags = _config.load_flags_for_write(runtime_dir)
+        except ValueError:
+            log_exc("cannot read the record of merged mods before moving {}".format(old))
+            continue
+        done = flags.get(MERGED_FLAG)
+        done = [name for name in done if isinstance(name, str)] if isinstance(done, list) else []
+        if old in done:
+            continue
+        try:
+            store = _config.load_store_for_write(runtime_dir)
+        except ValueError:
+            log_exc("cannot move the settings of the merged mod {}".format(old))
+            continue
+        before = store.get(into) if isinstance(store.get(into), dict) else {}
+        target = dict(before)
+        values = store.get(old) if isinstance(store.get(old), dict) else {}
+        carried = []
+        for name, value in values.items():
+            new = renames.get(name)
+            if new and new not in target:
+                target[new] = value
+                carried.append(new)
+        order = read_json(order_path(mods_dir))
+        disabled = order.get("disabled") if isinstance(order, dict) else None
+        if switch and isinstance(disabled, list) and old in disabled and switch not in target:
+            target[switch] = False
+            carried.append(switch)
+        if target != before or old in store:
+            store.pop(old, None)
+            if target:
+                store[into] = target
+            try:
+                _config.save_store(runtime_dir, store)
+            except Exception:
+                log_exc("cannot move the settings of the merged mod {}".format(old))
+                continue
+        try:
+            _config.save_flags(runtime_dir, dict(flags, **{MERGED_FLAG: done + [old]}))
+        except Exception:
+            log_exc("cannot record that the settings of {} were moved".format(old))
+        log("merged mod {}: settings moved into {} ({})".format(
+            old, into, ", ".join(carried) if carried else "nothing to move"))
+        moved.append(old)
+    return moved
+
+
+def _drop_retired_settings(mods_dir: str) -> list[str]:
+    """MOD から外した設定（`DROPPED_SETTINGS`）の値を `settings/mod_settings.json` から外す。外した `MOD.設定名` を返す。
+
+    その MOD の `mod.json` が無いとき・まだその設定を宣言しているときは外さない。
+    """
+    from . import config as _config
+    runtime_dir = os.path.dirname(os.path.abspath(mods_dir))
+    try:
+        store = _config.load_store_for_write(runtime_dir)
+    except ValueError:
+        log_exc("cannot drop the retired settings")
+        return []
+    dropped = []
+    for mod_name, names in DROPPED_SETTINGS.items():
+        values = store.get(mod_name)
+        if not isinstance(values, dict):
+            continue
+        manifest = read_json(os.path.join(mods_dir, mod_name, MANIFEST_NAME))
+        if not isinstance(manifest, dict):
+            continue
+        declared = manifest.get("settings") if isinstance(manifest.get("settings"), dict) else {}
+        gone = [name for name in names if name in values and name not in declared]
+        if not gone:
+            continue
+        kept = {name: value for name, value in values.items() if name not in gone}
+        if kept:
+            store[mod_name] = kept
+        else:
+            store.pop(mod_name)
+        dropped.extend("{}.{}".format(mod_name, name) for name in gone)
+    if dropped:
+        try:
+            _config.save_store(runtime_dir, store)
+        except Exception:
+            log_exc("cannot drop the retired settings")
+            return []
+        log("retired settings dropped: {}".format(", ".join(dropped)))
+    return dropped
+
+
+def _drop_absorbed(mods_dir: str) -> list[str]:
+    """ローダに取り込んだ MOD の古いフォルダ・順序ファイルの行・設定値を外す。消したフォルダ名を返す。
+
+    取り込んだモジュールがこのローダに無ければ何もしない（`RENAMED_MODS` の「新しいフォルダが在るか」と同じ守り）。
+    """
+    from . import config as _config
+    dropped = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    runtime_dir = os.path.dirname(os.path.abspath(mods_dir))
+    for old, module in ABSORBED_MODS.items():
+        if not os.path.isfile(os.path.join(here, module + ".py")):
+            continue
+        source = os.path.join(mods_dir, old)
+        if os.path.isdir(source):
+            try:
+                shutil.rmtree(source)
+            except OSError:
+                log_exc("cannot remove the absorbed mod {}".format(source))
+                continue
+            dropped.append(old)
+        path = order_path(mods_dir)
+        data = read_json(path)
+        if isinstance(data, dict):
+            order = [name for name in data.get("order") or [] if name != old]
+            disabled = [name for name in data.get("disabled") or [] if name != old]
+            if order != (data.get("order") or []) or disabled != (data.get("disabled") or []):
+                write_json(path, dict(data, order=order, disabled=disabled), indent=2)
+        try:
+            store = _config.load_store_for_write(runtime_dir)
+        except ValueError:
+            log_exc("cannot drop the settings of the absorbed mod {}".format(old))
+            continue
+        if old in store:
+            store.pop(old)
+            try:
+                _config.save_store(runtime_dir, store)
+            except Exception:
+                log_exc("cannot drop the settings of the absorbed mod {}".format(old))
+    return dropped
+
 
 def drop_renamed(mods_dir: str) -> list[str]:
     """改名した MOD の古いフォルダを消し、順序ファイルの入切を新しい名前へ移す。消した古い名前を返す。
 
     新しい名前のフォルダ（`mod.json`）が無ければ何もしない（古い版の zip で戻したときなど）。
     古い名前を切っていたら新しい名前も切り、順序ファイルから古い名前を外す。
+    ローダに取り込んだ MOD（`ABSORBED_MODS`）の古いフォルダも同じ所で消し、名前を戻りに含める。
+    別の MOD に取り込んだ MOD（`MERGED_MODS`）の設定もここで移す（フォルダは消さないので、戻りには含めない）。
+    MOD から外した設定（`DROPPED_SETTINGS`）の値もここで外す（戻りには含めない）。
     GUI の起動・更新の展開・watcher の起動で呼ぶ。v1.15.0 の GUI の更新はこれを持たないので、
     更新の後に開き直した GUI が片付ける。
     """
-    dropped = []
+    try:
+        merge_settings(mods_dir)
+    except Exception:
+        log_exc("cannot move the settings of the merged mods")
+    try:
+        _drop_retired_settings(mods_dir)
+    except Exception:
+        log_exc("cannot drop the retired settings")
+    dropped = _drop_absorbed(mods_dir)
     for old, new in RENAMED_MODS.items():
         if not os.path.isfile(os.path.join(mods_dir, new, MANIFEST_NAME)):
             continue
@@ -1483,13 +2003,13 @@ def _manifest(mods_dir: str, name: str) -> dict:
         api = int(api)
     except (TypeError, ValueError):
         if api is not None:
-            log("{}: \"api\" が整数ではない（{!r}）。{} として扱う".format(
+            log("{}: \"api\" is not an integer ({!r}); treating it as {}".format(
                 name, api, DEFAULT_API), level="WARN")
         api = DEFAULT_API
 
     kind = text(data.get("kind")).lower()
     if kind and kind not in KINDS:
-        log("{}: \"kind\" が語彙に無い（{!r}）。無指定として扱う".format(
+        log("{}: \"kind\" is not a known value ({!r}); treating it as unset".format(
             name, data.get("kind")), level="WARN")
         kind = ""
 
@@ -1541,7 +2061,45 @@ def _manifest(mods_dir: str, name: str) -> dict:
         # 置き場所はコードの定数で決まり、フォルダ名とも一致しない（"adventurer_recruit"）ので、
         # GUI が推し量らずに済むよう MOD に言わせる。
         "state": _state_decl(name, data.get("state")),
+        # 記録の寿命（{"npc_profiles": "save"}）。"save" はセーブと同じ寿命で、新しい主人公を始めたときに
+        # その世界の世界名だけの控えも退避する（`state.retire_world`。TECH.md §3.11）。書かなければ "world"。
+        "state_lifetime": _state_lifetime_decl(name, data.get("state_lifetime")),
     }
+
+
+#: `"state_lifetime"` の値の語彙。
+STATE_LIFETIMES = ("save", "world")
+
+
+def _state_lifetime_decl(name: str, raw) -> dict:
+    """`"state_lifetime"` の宣言を均す。`{相対パス: "save" | "world"}`。読めない項目は捨てる。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        log("{}: \"state_lifetime\" is not an object; ignored".format(name), level="WARN")
+        return {}
+    found = {}
+    for rel, value in raw.items():
+        paths = _state_decl(name, [rel]) if isinstance(rel, str) else []
+        if not paths:
+            continue
+        if value not in STATE_LIFETIMES:
+            log("{}: \"state_lifetime\" value {!r} for {!r} is not one of ({}); ignored".format(
+                name, value, rel, " / ".join(STATE_LIFETIMES)), level="WARN")
+            continue
+        found[paths[0]] = value
+    return found
+
+
+def _declare_save_dirs(manifests: dict) -> list:
+    """全 MOD の `"state_lifetime"` で "save" のフォルダを `state` の台帳へ据える。切った MOD の分も入れる。
+
+    切った MOD の控えも、前の周回のセーブを失った点は同じなので、新しい主人公を始めたときに退避する。
+    """
+    from . import state as _state_mod
+    dirs = [rel for manifest in manifests.values()
+            for rel, value in ((manifest or {}).get("state_lifetime") or {}).items() if value == "save"]
+    return _state_mod.declare_save_dirs(dirs)
 
 
 def _state_decl(name: str, raw) -> list[str]:
@@ -1550,7 +2108,7 @@ def _state_decl(name: str, raw) -> list[str]:
         raw = [raw]
     if not isinstance(raw, list):
         if raw is not None:
-            log("{}: \"state\" が並びではない。無視する".format(name), level="WARN")
+            log("{}: \"state\" is not a list; ignored".format(name), level="WARN")
         return []
     found = []
     for item in raw:
@@ -1558,7 +2116,7 @@ def _state_decl(name: str, raw) -> list[str]:
         # 先頭の区切りは直に見る（Windows の 3.13 から `os.path.isabs("/x")` は False）。
         if (not parts or str(item)[:1] in ("/", "\\") or ":" in str(item)
                 or any(p in (".", "..") for p in parts)):
-            log("{}: \"state\" の {!r} は state/ の中の相対パスではない。無視する".format(name, item),
+            log("{}: \"state\" entry {!r} is not a relative path inside state/; ignored".format(name, item),
                 level="WARN")
             continue
         joined = "/".join(parts)
@@ -1571,11 +2129,11 @@ def _tool_decl(name: str, raw) -> dict | None:
     """`"tool"` の宣言を均す。壊れていれば None（GUI にボタンを出さない）。"""
     if not isinstance(raw, dict):
         if raw is not None:
-            log("{}: \"tool\" がオブジェクトではない。無視する".format(name), level="WARN")
+            log("{}: \"tool\" is not an object; ignored".format(name), level="WARN")
         return None
     entry = raw.get("entry")
     if not isinstance(entry, str) or not entry.strip():
-        log("{}: \"tool\" に \"entry\" が無い。無視する".format(name), level="WARN")
+        log("{}: \"tool\" has no \"entry\"; ignored".format(name), level="WARN")
         return None
 
     def localized(key, fallback):
@@ -1740,6 +2298,7 @@ def _dispatch_ready() -> None:
     """
     entries = _state["ready"]
     _state["ready"] = []
+    _state["ready_dispatched"] = _state.get("generation")
     if not entries:
         return
 
@@ -2003,7 +2562,31 @@ def _boot_lock():
 def boot(out_dir: str) -> dict:
     """注入されたブートストラップから呼ばれる入口。"""
     with _boot_lock():
-        return _boot(out_dir)
+        try:
+            return _boot(out_dir)
+        finally:
+            # 途中で抜けても、前の世代の登録を引き継いだままにしない
+            _end_grace()
+
+
+def _window_owners() -> set:
+    """期間・値段・戦闘・装備・能力値・戦闘効果・品の見せる絵の窓口に登録している持ち主の和。
+
+    `_forget_unapplied` と `_unload` が同じ集め方をするので1か所にまとめた（窓口を足したらここだけ直す）。
+    import は呼んだ時の世代のモジュールを読む（`on_forget` の片付けをこの世代の durations に繋ぐため）。
+    """
+    from . import durations as _durations
+    from . import prices as _prices
+    from . import combat as _combat
+    from . import equipment as _equipment
+    from . import abilities as _abilities
+    from . import battle_effects as _battle_effects
+    from . import items as _items
+    base, layers = _prices.item_price_sources()
+    _inn_answer, inn_layers = _prices.inn_price_sources()
+    return (set(_durations.owners()) | {base} | set(layers) | set(inn_layers)
+            | set(_combat.owners()) | set(_equipment.owners()) | set(_abilities.owners())
+            | set(_battle_effects.owners()) | set(_items.shown_image_owners()))
 
 
 def _forget_unapplied(results: dict, manifests: dict) -> list[str]:
@@ -2016,18 +2599,11 @@ def _forget_unapplied(results: dict, manifests: dict) -> list[str]:
     登録簿に居るが今は無い名前（消した・改名した MOD）も外す。
     """
     from . import durations as _durations
-    # `on_forget` の片付けを、この世代の durations に登録させる。
+    # `on_forget` の片付けを、この世代の durations に登録させる（`_window_owners` が各窓口を import する）。
     # durations は注入のたびに読み直されるので、prices がまだ読まれていない世代では
     # 値段の片付けが繋がっていない。combat と equipment も同じ。
-    from . import prices as _prices
-    from . import combat as _combat
-    from . import equipment as _equipment
-    from . import abilities as _abilities
     ok = {name for name, verdict in results.items() if verdict == "ok"}
-    base, layers = _prices.item_price_sources()
-    _inn_answer, inn_layers = _prices.inn_price_sources()
-    owners = (set(manifests) | set(_durations.owners()) | {base} | set(layers) | set(inn_layers)
-              | set(_combat.owners()) | set(_equipment.owners()) | set(_abilities.owners()))
+    owners = set(manifests) | _window_owners()
     gone = []
     for owner in sorted(owners - ok - {""}):
         if _durations.forget(owner, write=log):
@@ -2048,6 +2624,50 @@ def _rebind_cloud_resources() -> None:
             log("rebound {} cloud SDK call(s) to the current hooks".format(count))
     except BaseException:
         log_exc("cannot rebind the cloud SDK resources")
+
+
+def _install_outer_windows(ctx) -> list[str]:
+    """外側に立てる窓口（`quest_generation` / `quest_ends`（終わりと放棄） / `text_filters` / `saving` / `shopping` /
+    `items` / `arrivals` の第一声 / `llm.on_request` / `choices` の一覧の種類）の包みを立てる。立てた窓口を返す。
+
+    `boot()` が全 MOD の適用と保存の関所の立て直しの後に呼ぶ。MOD の適用の間は包まない（`gates.defer_outermost`）。
+    最初に登録した MOD の位置に立てると、その後に適用した MOD の直の包み（`306_` の本文・`125_` の依頼の終わり・probe）と、
+    MOD が立てるローダの関所（最初の注入の `modnpc` の保存の関所は 336 の適用の時）より内側になり、
+    保存の間だけ素の値へ戻す処理が `modnpc` の写しの後に走る。外側に立てれば、注入の何回目でも並びが同じになる。
+    登録する MOD が無くても立てる（素通しする）。
+    """
+    from . import arrivals as _arrivals
+    from . import choices as _choices
+    from . import gates as _gates_mod
+    from . import items as _items
+    from . import llm as _llm
+    from . import patch_registry as _registry
+    from . import quest_ends as _quest_ends
+    from . import quest_generation as _quest_generation
+    from . import saving as _saving
+    from . import shopping as _shopping
+    from . import text_filters as _text_filters
+    _gates_mod.defer_outermost(False)
+    done = []
+    # 送り口の窓口（`llm.on_request`）は全 MOD の層より外側。`watch_aliases` の包み直しは登録の順なので、
+    # ここで立てれば作り直しの後も外側に残る。一覧の種類の印（`choices.install_listing`）は前後の処理が無いので
+    # 層の位置は答えに効かないが、boot の1か所にまとめるためここで立てる。
+    for name, install in (("quest_generation", _quest_generation.install), ("quest_ends", _quest_ends.install),
+                          ("quest_ends.retire", _quest_ends.install_retire),
+                          ("text_filters", _text_filters.install), ("saving", _saving.install),
+                          ("shopping", _shopping.install), ("items", _items.install),
+                          ("arrivals.opening", _arrivals.install_opening),
+                          ("llm.on_request", _llm.install_requests),
+                          ("choices.listing", _choices.install_listing)):
+        _registry.begin_mod("(loader)")
+        try:
+            install(ctx, log)
+            done.append(name)
+        except BaseException:
+            log_exc("cannot install the {} window".format(name))
+        finally:
+            _registry.end_mod()
+    return done
 
 
 def _keep_save_gates(ctx) -> list[str]:
@@ -2112,6 +2732,8 @@ def _boot(out_dir: str) -> dict:
     # ID を見て「前回の注入が残したラッパ」と「今回自分が付けたラッパ」を区別する。
     # これが無いと、注入のたびにラッパが入れ子で積み上がってしまう。
     generation = uuid.uuid4().hex[:12]
+    # MOD が登録し直すまで、1つ前の世代の登録を引き継ぐ（`graced`）。世代を切り替える前に決める。
+    _begin_grace(_state.get("generation"))
     _state["generation"] = generation
     _state.setdefault("generations", []).append(generation)
     from . import patch as _patch
@@ -2149,6 +2771,7 @@ def _boot(out_dir: str) -> dict:
     results: dict[str, str] = {}
     settings: dict[str, dict] = {}
     _state["ready"] = []      # 前回の boot で流し残した分は持ち越さない
+    _state.pop("ready_dispatched", None)     # この boot の分はまだ流していない（`on_ready`）
     # `ctx.config` はここを読む。
     # apply() が始まる前に**この boot のもの**に差し替えておくこと（同じ辞書を持たせるので、以降は
     # settings に足すだけで見える）。
@@ -2168,6 +2791,7 @@ def _boot(out_dir: str) -> dict:
     dirs = found.get("dirs") or {}
     manifests = found["manifests"]
     names = found["order"]
+    from . import gates as _gates
     _state["manifests"] = manifests
     _state["problems"] = found["problems"]
 
@@ -2198,6 +2822,21 @@ def _boot(out_dir: str) -> dict:
             _keep_save_gates(ctx)
         except BaseException:
             log_exc("cannot keep the save gates")
+        # 新しい主人公を始めたときに前の周回の控えを退避する関所（loads.NEW_GAME）。登録する MOD が無くても立てる。
+        try:
+            _declare_save_dirs(manifests)
+            from . import loads as _loads
+            _registry.begin_mod("(loader)")
+            try:
+                _loads.install(ctx, _loads.NEW_GAME, log)
+                _loads.install_new_player(ctx, log)
+            finally:
+                _registry.end_mod()
+        except BaseException:
+            log_exc("cannot install the new game gate")
+        # 外側に立てる窓口（並びは _install_outer_windows）は、適用の間は包まない。
+        # 全 MOD の適用の後に、下の `_install_outer_windows` がローダの ctx で外側に立てる（gates.defer_outermost）。
+        _gates.defer_outermost(True)
         for fname in names:
             manifest = manifests[fname]
 
@@ -2278,6 +2917,7 @@ def _boot(out_dir: str) -> dict:
                 log_unrepeated("applied: {}".format(fname))
             results[fname] = "ok"
 
+    _gates.defer_outermost(False)
     _state["mods"] = results
     _state["settings"] = settings
     _state["booted"] = True
@@ -2290,6 +2930,19 @@ def _boot(out_dir: str) -> dict:
         _keep_save_gates(ctx)
     except BaseException:
         log_exc("cannot keep the save gates")
+    # 窓口の4つを、全 MOD の層とローダの保存の関所より外側に1枚ずつ立てる（TECH.md §3.3.21）。
+    _install_outer_windows(ctx)
+    # タイトル画面の右上の版の1行（title_version.py。v1.21.0 までは `126_ui_title_version`）。
+    # 飾りは `on_ready` で流れるので、MOD の前後どちらで積んでも並びは `order` で決まる。
+    try:
+        from . import title_version as _title_version
+        _registry.begin_mod("(loader)")
+        try:
+            _title_version.install(ctx)
+        finally:
+            _registry.end_mod()
+    except BaseException:
+        log_exc("cannot install the title version")
     # 作業スレッドが死んだときに待機のまま止めない（stalls.py）。MOD の層より後に当てる。
     try:
         from . import stalls as _stalls
@@ -2300,6 +2953,17 @@ def _boot(out_dir: str) -> dict:
             _registry.end_mod()
     except BaseException:
         log_exc("cannot install the stall guard")
+    # 戦闘の効果（battle_effects.py）。MOD の層より後、能力値の窓口より前に当てる（`319_` が差し替えた後の
+    # ダメージに足し、能力値の補正はその内側で見える）。答える MOD が居なくても包む（効果が空なら何もしない）。
+    try:
+        from . import battle_effects as _battle_effects
+        _registry.begin_mod("(loader)")
+        try:
+            _battle_effects.install(ctx)
+        finally:
+            _registry.end_mod()
+    except BaseException:
+        log_exc("cannot install the battle effects")
     # 能力値の補正を、ゲームが読む場面の間だけ足して見せる（abilities.py）。MOD の層より後に当てる
     # （MOD が自分の包みの中で読む攻撃力・能力値にも補正が乗る）。
     try:
@@ -2311,6 +2975,9 @@ def _boot(out_dir: str) -> dict:
             _registry.end_mod()
     except BaseException:
         log_exc("cannot install the ability bonuses")
+    # 全部の MOD とローダの部品が登録し直した。前の世代の登録の引き継ぎをここで終える
+    # （登録し直さなかった持ち主は、ここから呼ばれない）。
+    _end_grace(generation)
     try:
         _patch.drop_stale_layers()
     except BaseException:
@@ -2613,15 +3280,8 @@ def _unload(out_dir: str | None) -> dict:
     # 期間・日数の望み・値段・装備の窓口の登録簿も空にする（関所が剥がれた後も sys に残るため）。
     try:
         from . import durations as _durations
-        from . import prices as _prices
-        from . import combat as _combat
-        from . import equipment as _equipment
         from . import abilities as _abilities
-        base, layers = _prices.item_price_sources()
-        _inn_answer, inn_layers = _prices.inn_price_sources()
-        owners = (set(_durations.owners()) | {base} | set(layers) | set(inn_layers)
-                  | set(_combat.owners()) | set(_equipment.owners()) | set(_abilities.owners()))
-        for owner in sorted(owners - {""}):
+        for owner in sorted(_window_owners() - {""}):
             _durations.forget(owner, write=log)
         # 読み口はクラスに残る（剥がさない）。場面の包みが剥がれたので補正は足されないが、念のため素通しにする
         _abilities.detach()
@@ -2649,7 +3309,8 @@ def status() -> dict:
         ["manifests"]  フォルダ名 -> 名乗り（name/description は {"en","ja"}）
         ["settings"]   フォルダ名 -> その mod に実際に効いている設定値
         ["problems"]   宣言と実体のずれ（順序・依存・非互換）。人が読む行
-        ["patches"]    台帳（by_target / by_mod / conflicts / unresolved / counts）
+        ["patches"]    台帳（by_target / by_mod / conflicts / unresolved / counts）と、
+                       関所に前後の処理を預けた MOD（gates。対象 -> {関所: [MOD, ...]}）
         ["api"]        このローダの API 番号
 
     `_state` を浅く写してから台帳を足している。
@@ -2666,6 +3327,12 @@ def status() -> dict:
         snapshot.pop(key, None)
     snapshot["ready_pending"] = len(_state.get("ready") or [])
     snapshot["patches"] = _registry.summary()
+    # 関所に前後の処理を預けた MOD は台帳に載らないので、対象ごとに足す（TECH.md §3.7.2）
+    try:
+        from . import gates as _gates
+        snapshot["patches"]["gates"] = _gates.subscribers()
+    except Exception:
+        snapshot["patches"]["gates"] = {}
     try:
         from . import drift as _drift
         snapshot["drift"] = _drift.report()

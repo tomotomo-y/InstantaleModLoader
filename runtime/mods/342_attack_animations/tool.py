@@ -20,20 +20,29 @@ MOD_DIR = os.path.dirname(os.path.abspath(__file__))
 _IML_ROOT = os.environ.get("IML_ROOT") or ""
 for _tools in ([os.path.join(_IML_ROOT, "tools")] if _IML_ROOT else []) + [
         os.path.normpath(os.path.join(MOD_DIR, os.pardir, os.pardir, os.pardir, "tools"))]:
-    if os.path.isfile(os.path.join(_tools, "modtool.py")) and _tools not in sys.path:
-        sys.path.insert(0, _tools)
+    # 見つかった最初の候補で止める（両方を先頭へ足すと、後の3つ上が IML_ROOT より先になる）
+    if os.path.isfile(os.path.join(_tools, "modtool.py")):
+        if _tools not in sys.path:
+            sys.path.insert(0, _tools)
+        break
 
 import modtool  # noqa: E402
 
+modtool.add_loader_path(modtool.locate(MOD_DIR)[0], MOD_DIR)   # ローダを sys.path に載せる（言語は main() で決める）
+from instantale_modloader import i18n  # noqa: E402
+
+t = i18n.translator(__file__)
+
 #: 見え方（設定 `ART_STYLE` の値）と、`effects\` の下のフォルダ。並びは画面の列の並び。
-STYLES = (("soft", "控えめ"), ("bright", "はっきり"))
+STYLES = (("soft", i18n.mark("控えめ")), ("bright", i18n.mark("はっきり")))
 #: 見本に出す演出と表示名（DOC.md の表の言い方）。並びは画面の行の並び。
 EFFECTS = (
-    ("heavy_slash", "重い一撃"), ("cross_slash", "十字斬り"), ("thrust", "突き"),
-    ("energy_slash", "光の刃"), ("whip", "鞭"), ("claw", "爪"), ("bite", "噛みつき"),
-    ("arrow_shot", "矢"), ("thrown_weapon", "投擲"),
-    ("gun_shot", "銃撃"), ("rapid_fire", "連射"), ("shotgun_blast", "散弾"), ("sniper_shot", "狙撃"),
-    ("energy_beam", "光線"), ("shockwave", "衝撃波"), ("poison", "毒"), ("poison_aoe", "毒（全体）"),
+    ("heavy_slash", i18n.mark("重い一撃")), ("cross_slash", i18n.mark("十字斬り")), ("thrust", i18n.mark("突き")),
+    ("energy_slash", i18n.mark("光の刃")), ("whip", i18n.mark("鞭")), ("claw", i18n.mark("爪")),
+    ("bite", i18n.mark("噛みつき")), ("arrow_shot", i18n.mark("矢")), ("thrown_weapon", i18n.mark("投擲")),
+    ("gun_shot", i18n.mark("銃撃")), ("rapid_fire", i18n.mark("連射")), ("shotgun_blast", i18n.mark("散弾")),
+    ("sniper_shot", i18n.mark("狙撃")), ("energy_beam", i18n.mark("光線")), ("shockwave", i18n.mark("衝撃波")),
+    ("poison", i18n.mark("毒")), ("poison_aoe", i18n.mark("毒（全体）")),
 )
 #: 1コマの時間（ミリ秒）と、1回流した後の間（ミリ秒）。ゲームの絵の再生は約 0.07 秒ずつ（VERIFICATION.md §3.111）。
 FRAME_MS = 70
@@ -46,7 +55,7 @@ PER_ROW = 3
 #: 止めている間に出すコマの位置（コマの数に対する割合）。頭のコマはほぼ空で最後のコマは空なので、絵がいちばん出ている中ほどを出す。
 STILL_AT = 0.45
 #: 見本の背景（表示名, 色）。戦闘の画面は暗いので黒が既定。
-BACKGROUNDS = (("黒", "#000000"), ("暗い灰色", "#2a2a2e"), ("明るい灰色", "#f0f0f2"))
+BACKGROUNDS = ((i18n.mark("黒"), "#000000"), (i18n.mark("暗い灰色"), "#2a2a2e"), (i18n.mark("明るい灰色"), "#f0f0f2"))
 
 
 def frames_of(mod_dir, style, effect):
@@ -89,47 +98,24 @@ def shown_width(width):
 
 def build_window(mod_dir=MOD_DIR):
     """設定画面を組んで返す（`mainloop()` は呼ばない。検査が中を数えるため）。"""
-    import time
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import ttk
 
-    info = modtool.manifest(mod_dir)
-    title = (info.get("name") or {}).get("ja") or modtool.mod_name(mod_dir)
-    root_dir, _state_dir, _game_dir = modtool.locate(mod_dir)
-    runtime = os.path.join(root_dir, "runtime")
-    config = modtool.config_module(root_dir, mod_dir)
-    found = modtool.decls(mod_dir, root_dir)
-    current = modtool.load_settings(root_dir, mod_dir)
-
-    root = tk.Tk()
-    root.title(title)
-    root.minsize(820, 740)           # 見本の6行が切れない高さ
-    modtool.restore_window(root_dir, mod_dir, root, "900x820")
-    modtool.setup_theme(root, root_dir)
-
-    outer = ttk.Frame(root, padding=12)
-    outer.pack(fill="both", expand=True)
-    ttk.Label(outer, text=title, style="Title.TLabel").pack(anchor="w")
-    ttk.Label(outer, style="Sub.TLabel", wraplength=780, justify="left",
-              text="設定はどの世界にも効く（settings\\mod_settings.json）。ゲームを起動し直すと効く。\n"
-                   "見本は、描き足した絵をゲームの戦闘と同じ速さで繰り返し動かす。\n"
-                   "ゲームに入っていた絵（打撃・爆発・風・光・闇・魔力など）は見え方を選べないので出さない。"
-              ).pack(anchor="w", pady=(0, 8))
-
-    footer = ttk.Frame(outer)
-    footer.pack(side="bottom", fill="x")
-    ttk.Separator(outer).pack(side="bottom", fill="x", pady=8)
+    win = modtool.SettingsWindow(          # 高さは見本の6行が切れない寸法
+        mod_dir, geometry="900x820", minsize=(820, 740), subtitle_wrap=780,
+        subtitle=t("見本は、描き足した絵をゲームの戦闘と同じ速さで動かす。\n"
+                   "ゲームに元からある絵（打撃・爆発・風・光・闇・魔力など）は見え方を選べない"))
+    root, found, outer = win.root, win.found, win.outer
 
     holder = ttk.Frame(outer)
     holder.pack(fill="x")
-    form = modtool._Form(holder, dict((key, found[key]) for key in found),
-                         lambda k: "既定: " + modtool.shown(found[k]["default"], found[k]))
+    form = win.form(holder, found)
 
     picker = ttk.Frame(outer)
     picker.pack(fill="x", pady=(12, 4))
-    ttk.Label(picker, text="見本", style="Group.TLabel").pack(side="left")
-    ttk.Label(picker, text="背景", style="Group.TLabel").pack(side="left", padx=(16, 8))
-    bg_box = ttk.Combobox(picker, state="readonly", width=12, values=[name for name, _c in BACKGROUNDS])
+    ttk.Label(picker, text=t("見本"), style="Group.TLabel").pack(side="left")
+    ttk.Label(picker, text=t("背景"), style="Group.TLabel").pack(side="left", padx=(16, 8))
+    bg_box = ttk.Combobox(picker, state="readonly", width=12, values=[t(name) for name, _c in BACKGROUNDS])
     bg_box.current(0)
     bg_box.pack(side="left")
 
@@ -145,14 +131,14 @@ def build_window(mod_dir=MOD_DIR):
     width = 1 + len(STYLES)            # 1つの演出が使う列（名前 + 見え方ごと）
     for block in range(PER_ROW):
         for offset, (style, name) in enumerate(STYLES, start=1):
-            head = ttk.Label(body, text=name, style="Group.TLabel")
+            head = ttk.Label(body, text=t(name), style="Group.TLabel")
             head.grid(row=0, column=block * width + offset, padx=6, pady=(0, 4))
             heads.setdefault(style, []).append(head)
 
     rows = sample_rows(mod_dir)
     for index, (effect, label, frames) in enumerate(rows):
         row, block = 1 + index // PER_ROW, index % PER_ROW
-        ttk.Label(body, text=label).grid(row=row, column=block * width, sticky="e",
+        ttk.Label(body, text=t(label)).grid(row=row, column=block * width, sticky="e",
                                          padx=(12 if block else 0, 6))
         for offset, (style, _name) in enumerate(STYLES, start=1):
             column = block * width + offset
@@ -166,7 +152,7 @@ def build_window(mod_dir=MOD_DIR):
                 zoom, sub = scale_for(image.width())
                 images.append(image.zoom(zoom) if zoom > 1 else image.subsample(sub) if sub > 1 else image)
             still = still_index(len(images))
-            cell = tk.Label(body, image=images[still] if images else "", text="" if images else "（絵が無い）",
+            cell = tk.Label(body, image=images[still] if images else "", text="" if images else t("（絵が無い）"),
                             bg=background(), bd=0, padx=3, pady=3)
             cell.grid(row=row, column=column, padx=4, pady=3)
             cells.append(cell)
@@ -183,7 +169,7 @@ def build_window(mod_dir=MOD_DIR):
         chosen = form.get().get("ART_STYLE")
         for style, name in STYLES:
             for head in heads.get(style, []):
-                head.configure(text=("▶ " + name) if style == chosen else name)
+                head.configure(text=("▶ " + t(name)) if style == chosen else t(name))
 
     for var in form.vars.values():
         var.trace_add("write", mark_current)
@@ -213,65 +199,17 @@ def build_window(mod_dir=MOD_DIR):
     if players:
         root.after(FRAME_MS, tick)
 
-    # ---- 値の出し入れ（`338_` の tool.py と同じ）
-    def as_shown(values):
-        return dict((k, v if isinstance(v, bool) else str(v)) for k, v in values.items())
-
-    saved = {"values": {}}
-    last = {"values": current}
-
-    def load_values(values):
-        form.set(dict((k, values.get(k, found[k]["default"])) for k in form.vars))
-        saved["values"] = as_shown(dict((k, values.get(k, found[k]["default"])) for k in found))
+    def set_values(values):
+        form.set(dict((k, values[k]) for k in form.vars))
         mark_current()
 
-    load_values(current)
-
-    def dirty():
-        return as_shown(dict((k, v) for k, v in form.get().items() if k in found)) != saved["values"]
-
-    status = ttk.Label(footer, style="Faint.TLabel", text="ゲームを起動し直すと効きます")
-    status.pack(side="left")
-
-    def save():
-        values, bad = modtool.coerce_all(mod_dir, form.get(), root_dir)
-        if bad:
-            messagebox.showerror("設定を確かめてください", bad, parent=root)
-            return False
-        try:
-            modtool.save_settings(root_dir, mod_dir, values, strict=True)
-        except Exception as exc:
-            messagebox.showerror("保存に失敗しました", "{}\n{}: {}".format(
-                config.store_path(runtime), type(exc).__name__, exc), parent=root)
-            return False
-        saved["values"] = as_shown(values)
-        last["values"] = values
-        status.configure(text="保存しました {}  {}".format(time.strftime("%H:%M:%S"), config.store_path(runtime)))
-        return True
-
-    def reset():
-        load_values(dict((k, d["default"]) for k, d in found.items()))
-        saved["values"] = as_shown(dict((k, last["values"][k]) for k in found if k in last["values"]))
-
-    def close():
-        modtool.save_window(root_dir, mod_dir, root)
-        if dirty():
-            answer = messagebox.askyesnocancel("未保存の変更", "変更を保存してから閉じますか？", parent=root)
-            if answer is None:
-                return
-            if answer and not save():
-                return
-        root.destroy()
-
-    ttk.Button(footer, text="閉じる", command=close).pack(side="right")
-    ttk.Button(footer, text="保存", style="Accent.TButton", command=save).pack(side="right", padx=(0, 6))
-    ttk.Button(footer, text="既定に戻す", command=reset).pack(side="right", padx=(0, 12))
-    root.protocol("WM_DELETE_WINDOW", close)
+    win.finish(form.get, set_values)
     root._iml_players = players       # 検査が数える（見本の升ごとのコマ）
     return root
 
 
 def main():
+    modtool.use_game_language(MOD_DIR)
     build_window().mainloop()
 
 

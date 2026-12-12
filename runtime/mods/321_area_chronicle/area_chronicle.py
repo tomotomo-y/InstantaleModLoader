@@ -34,7 +34,7 @@
 
 `world_data.json` はゲームが書き戻さない世界の骨格で、MOD も書かない
 （`app.world_dict` へ書くと世界のファイルに焼かれ、同じ世界で新しく始めた
-別のキャラクタにまで乗る。GAME.md §2.9.1、`318_` が初版で踏んだ）。
+別のキャラクタにまで乗る。GAME.md §2.9.1）。
 実行時の `Area.descriptions` の dict は骨格側と共有されている可能性があるので、
 **中身を書き換えず、新しい dict を作って属性ごと差し替える**。
 
@@ -48,7 +48,7 @@
 控え（`done`）より後に増えた achievements だけを渡す。
 古い功績は前回の編纂で既に文面へ織り込まれているので、
 毎回全部渡すと同じ変化が何度も適用され、頼み文も際限なく伸びる
-（achievements は追記され続ける。観測最大8件、上限管理の形跡なし）。
+（achievements は追記され続ける。GAME.md §2.20、VERIFICATION.md §3.40）。
 一度に増えた分が多いときは直近 `RECENT_DEEDS` 件に絞り、絞ったことをログに書く。
 
 編纂が走らないまま終了しても巻き戻らない。
@@ -64,11 +64,10 @@
 """
 
 import datetime
-import os
 import sys
 import time
 
-from instantale_modloader import arrivals, durations, frames, jobs, llm, loads, modnpc, ui
+from instantale_modloader import arrivals, durations, frames, i18n, jobs, llm, loads, modnpc, quest_ends, state as state_parts, ui
 from instantale_modloader.state import WorldStore
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
@@ -79,9 +78,16 @@ MENTION_IN_STARTER = False  # 会話の第一声に「近況に触れてよい�
 #: 自分で包んでいたときの重なり（外側から 321・317・403・311・326・301）を保つ。TECH.md §3.3.21。
 NOTES_PRIORITY = -6
 MENTION_TEXT = "この土地の近況は【土地情報】に書かれているとおりで、あなたも見聞きしている。会話の中で自然に触れてよい。"
-LOG_MATERIAL = True       # descriptions の実行時の形を1回だけログに残すか
 
 # ---- 以下は設定にしない値 -------------------------------------------------
+
+#: 第一声に足す1行の既定（mod.json の default と同じ文）。設定がこの文のままのときだけ、
+#: プロンプトの言語の訳（`lang/<言語>.json`）を引く（手で書いた文は書いたまま）。
+#: 設定画面も同じ表で既定値を画面の言語に引く（TECH.md §5.17）。
+#: 英語の第一声のプロンプトの見出しは【Region information】なので、英語の訳はその見出しを指す。
+DEFAULT_MENTION_TEXT = i18n.mark(
+    "この土地の近況は【土地情報】に書かれているとおりで、あなたも見聞きしている。会話の中で自然に触れてよい。")
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "area_chronicle.log"
 
@@ -120,8 +126,14 @@ FACILITIES_KEY = "facilities"
 OVERVIEW_FLOOR = 100
 FACILITIES_FLOOR = 300
 
-#: 功績1件の文字列の上限。`achievements` は LLM が書いた文章なので長いことがある。
-ITEM_CHARS = 400
+#: 上の底の言語ごとの値（言語コード → 字数）。底は全角の字数で決めたので、英語は同じ中身が収まる長さにする
+#: （ゲームの訳の表で、15字以上の文の英語は日本語の約 2.0〜2.2 倍、上位1割で 2.75 倍。その 2.5 倍）。
+#: 表に無い言語は英語の値。元の長さ（`len(old)`）は案内文と同じ言語で数えるので言語で分けない。
+OVERVIEW_FLOORS = {"ja": OVERVIEW_FLOOR, "en": 250}
+FACILITIES_FLOORS = {"ja": FACILITIES_FLOOR, "en": 750}
+
+#: 功績1件の文字列の上限。None は切らない（版6。1件は依頼ごとの1〜2文で、件数は `RECENT_DEEDS` で決まる。VERIFICATION.md §3.95）。
+ITEM_CHARS = None
 
 #: 土地の名前が引けなかったときの言い方。
 AREA_FALLBACK = "この土地"
@@ -170,6 +182,21 @@ def clean_text(text):
     return "\n".join(line for line in lines if line).strip()
 
 
+def floor_of(floors, lang=None):
+    """底の表（`OVERVIEW_FLOORS` / `FACILITIES_FLOORS`）から、言語 `lang`（省けば今のプロンプトの言語）の値。
+
+    表に無い言語は英語の値（`t.pick`。TECH.md §5.17）。前の版は日本語の値だった。
+    """
+    return t.pick(floors, _lang=lang or llm.prompt_language())
+
+
+def mention_text(text, lang=None):
+    """第一声に足す1行。設定が既定の文のままなら言語 `lang`（省けば今のプロンプトの言語）の訳（無ければ設定のまま）。"""
+    if text == DEFAULT_MENTION_TEXT:
+        return t.lookup(text, lang or llm.prompt_language())
+    return text
+
+
 def acceptable(new, old, floor):
     """書き直しを受けるか。空と、元の2倍（底あり）を超える膨張は受けない。"""
     if not new:
@@ -207,32 +234,28 @@ def by_area_id(bucket):
 
 
 def ordered_record(record):
-    """控え1件を `RECORD_KEYS` の並びに直す。知らない鍵は落とさず後ろへ回す。"""
-    if not isinstance(record, dict):
-        return {}
-    out = {key: record[key] for key in RECORD_KEYS if key in record}
-    for key, value in record.items():
-        if key not in out:
-            out[key] = value
-    return out
+    """控え1件を `RECORD_KEYS` の並びに直す。知らない鍵は落とさず後ろへ回す（ローダの `state.ordered`）。"""
+    return state_parts.ordered(record, RECORD_KEYS)
 
 
 def bullet_list(items, empty="（記録なし）"):
     return "\n".join("- " + item for item in items) if items else empty
 
 
-def build_messages(item):
+def build_messages(item, lang=None):
     """編纂の頼み文。**出来事を並べ直させない**（`317_` と同じ縛り）。
 
     achievements の素の文章は会話プロンプトに毎回載っている（GAME.md §2.24）。
     ここで出来事を書き足させると同じ事実が二重に載るので、
     頼むのは「変化を織り込んだ案内文の書き直し」の1点に絞る。
+    プロンプトは日本語のまま、日本語でない世界では出力の言語の指示を1行足す（`llm.add_language_rule`）。
+    `lang` は言語コード（省けば今のプロンプトの言語）。
     """
     area = item.get("area_name") or AREA_FALLBACK
     overview = item.get(OVERVIEW_KEY) or ""
     facilities = item.get(FACILITIES_KEY) or ""
-    over_limit = max(len(overview), OVERVIEW_FLOOR)
-    faci_limit = max(len(facilities), FACILITIES_FLOOR)
+    over_limit = max(len(overview), floor_of(OVERVIEW_FLOORS, lang))
+    faci_limit = max(len(facilities), floor_of(FACILITIES_FLOORS, lang))
     body = [
         "あなたは「{}」という土地の案内文を預かる書記である。".format(area),
         "以下は現在の案内文と、この土地で新しく起きた出来事の記録である。",
@@ -258,7 +281,7 @@ def build_messages(item):
         "返答は次の形の JSON オブジェクト1個だけとし、他には何も書かない。",
         '{"overview": "書き直した概要", "facilities": "書き直した土地の様子"}',
     ]
-    return [{"role": "user", "content": "\n".join(body)}]
+    return llm.add_language_rule([{"role": "user", "content": "\n".join(body)}], lang)
 
 
 # --------------------------------------------------------------------------
@@ -281,15 +304,12 @@ def apply(ctx):
     state = store["state"]
 
     write = ctx.logger(LOG_BASENAME)
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "321_area_chronicle"
+    owner = ctx.mod_name or "321_area_chronicle"
     worlds = store["worlds"].rebind(ctx, write)
     data_lock = worlds.lock
 
-    def note_once(key, message):
-        if key in state["noted"]:
-            return
-        state["noted"].add(key)
-        write(message)
+    # 覚えは sys の器の集合に置き、注入をまたいで同じ知らせを繰り返さない（TECH.md §3.2.3 の ctx.once）
+    note_once = ctx.once(write, store=state["noted"])
 
     #: 注入の結末。直前と同じ内容なら書かない（会話は1ターンに何度も回る）。
     note_inject = ctx.logger(LOG_BASENAME, dedup=True)
@@ -327,7 +347,7 @@ def apply(ctx):
 
         world_data.json では `{overview, facilities}` の dict。
         実行時に同じ形かは版で変わりうるので、決めつけずに形で見る。
-        読めない形は `LOG_MATERIAL` が1回だけ記録する（追う手がかり）。
+        読めない形は、差し替えや編纂を見送るときに土地ごとに1回だけ記録する（追う手がかり）。
         """
         value = getattr(area, "descriptions", None)
         return value if isinstance(value, dict) else None
@@ -357,7 +377,7 @@ def apply(ctx):
         **中身を書き換えず、新しい dict を作って属性ごと差し替える。**
         いまの dict は世界の骨格（`app.world_dict`）と共有されている可能性があり、
         あちらへ書くと `worlds/<世界名>/world_data.json` に焼かれる
-        （GAME.md §2.9.1。`318_` が初版で踏んだ轍）。
+        （GAME.md §2.9.1）。
         """
         desc = descriptions_of(area)
         if desc is None:
@@ -430,9 +450,6 @@ def apply(ctx):
         area_id = ui.area_id_of(ui.current_area(app))
         if not area_id:
             return
-        if LOG_MATERIAL:
-            note_once("shape", "実行時の形: 土地 {} の {}".format(
-                area_id, describe_shape(ui.current_area(app))))
         key = worlds.playthrough(app)
         total, done = pending_deeds(app, key, area_id)
         if total > done:
@@ -463,7 +480,13 @@ def apply(ctx):
             return
 
         record = ui.area_record(getattr(app, "player", None), area_id)
-        fresh = achievements_of(record)[done:]
+        deeds = achievements_of(record)
+        # 控えの `done` は頼み文に渡した功績と同じ読みから数える。待ちの時点の数のままだと、
+        # その後にゲームが書き足した1件を頼み文に入れたのに未処理と数え、次の照合でもう一度織り込む
+        total = len(deeds)
+        if total <= done:
+            return
+        fresh = deeds[done:]
         keep = max(1, int(RECENT_DEEDS))
         if len(fresh) > keep:
             write("編纂: 新しい功績 {}件のうち直近{}件だけを渡す（{} / {}）".format(
@@ -482,7 +505,7 @@ def apply(ctx):
             return
         overview = clean_text(text_of(desc, OVERVIEW_KEY))
         facilities = clean_text(text_of(desc, FACILITIES_KEY))
-        name = frames.short(getattr(area, "name", ""), 40) or ""
+        name = ui.area_name(app, area, "", 40)
 
         messages = build_messages({
             "area_name": name,
@@ -501,12 +524,12 @@ def apply(ctx):
             return
 
         new_overview = parsed[OVERVIEW_KEY]
-        if new_overview and not acceptable(new_overview, overview, OVERVIEW_FLOOR):
+        if new_overview and not acceptable(new_overview, overview, floor_of(OVERVIEW_FLOORS)):
             write("編纂: 概要が膨らみすぎたので捨てた（{}字）".format(len(new_overview)))
             new_overview = ""
         new_facilities = parsed[FACILITIES_KEY]
         if new_facilities and not acceptable(new_facilities, facilities,
-                                             FACILITIES_FLOOR):
+                                             floor_of(FACILITIES_FLOORS)):
             write("編纂: 土地の様子が膨らみすぎたので捨てた（{}字）".format(
                 len(new_facilities)))
             new_facilities = ""
@@ -554,7 +577,8 @@ def apply(ctx):
         """
         if not MENTION_IN_STARTER:
             return None
-        text = MENTION_TEXT.strip() if isinstance(MENTION_TEXT, str) else ""
+        # 言語はローダが渡すリクエストの言語（送り口のモジュールの言語）。無ければ今のプロンプトの言語
+        text = mention_text(MENTION_TEXT, info.get("lang")).strip() if isinstance(MENTION_TEXT, str) else ""
         if not text:
             return None
         app = info.get("app") or ui.find_app()
@@ -577,32 +601,22 @@ def apply(ctx):
         modnpc.unregister(owner, modnpc.ANY)
 
     # ------------------------------------------------------------------ フック
-    @ctx.wrap("__main__:QuestEndManager.execute", required=False, safe=True)
-    def quest_end(orig, self, *args, **kwargs):
-        """依頼を片付けた。その依頼の土地の編纂を予約する。
+    def quest_end_before(call):
+        """依頼を片付ける前に、その依頼の土地を読む（`orig` の中で依頼のデータが片付く。`318_` と同じ）。"""
+        return area_of_quest(call.quest) if call.quest is not None else None
 
-        **どの依頼が終わるのかは `orig` の前に読む**
-        （終わった後では `current_quest_data` が片付いている。`318_` と同じ）。
-        """
-        app = getattr(self, "app", None) or ui.find_app()
-        area_id = None
-        try:
-            quest = getattr(app, "current_quest_data", None) if app is not None else None
-            if quest is not None:
-                area_id = area_of_quest(quest)
-        except Exception:
-            ctx.log_exc("area chronicle: 終わる依頼を読めなかった")
-        result = orig(self, *args, **kwargs)
-        try:
-            if app is not None and area_id:
-                enqueue({"world": worlds.playthrough(app), "area_id": area_id,
-                         "why": "クリア", "wait": True,
-                         "queued": time.monotonic()})
-            elif app is not None:
-                write("clear: 終わった依頼の土地が読めなかった（編纂しない）")
-        except Exception:
-            ctx.log_exc("area chronicle: クリアで予約できなかった")
-        return result
+    def quest_end_after(call):
+        """依頼を片付けた。その依頼の土地の編纂を予約する（ローダの窓口 `quest_ends`）。"""
+        app = call.app
+        area_id = call.memo
+        if app is not None and area_id:
+            enqueue({"world": worlds.playthrough(app), "area_id": area_id,
+                     "why": "クリア", "wait": True,
+                     "queued": time.monotonic()})
+        elif app is not None:
+            write("clear: 終わった依頼の土地が読めなかった（編纂しない）")
+
+    quest_ends.on(owner, ctx, before=quest_end_before, after=quest_end_after, write=write)
 
     def world_loaded(call):
         """セーブを読み込んだ。控えのある土地の案内文を当て直す。
@@ -610,34 +624,26 @@ def apply(ctx):
         差し替えはセーブに残らないので、ここが素へ戻った状態の始点になる
         （`318_` と同型）。世界の鍵はセーブの辞書から取る ―
         この時点では `app.world` がまだ埋まっていない。
+        例外は窓口が記録する（TECH.md §3.3.21）。下の2つも同じ。
         """
         self, save_data_dict, app = call.obj, call.save_data, call.app
-        try:
-            key = worlds.playthrough(app, save_data_dict)
-            if key:
-                applied = reapply_world(self, key, "load")
-                if applied:
-                    write("load: 周回 {!r} の案内文を当て直した（{}件）".format(
-                        key, applied))
-        except Exception:
-            ctx.log_exc("area chronicle: ロード直後に当て直せなかった")
+        key = worlds.playthrough(app, save_data_dict)
+        if key:
+            applied = reapply_world(self, key, "load")
+            if applied:
+                write("load: 周回 {!r} の案内文を当て直した（{}件）".format(
+                    key, applied))
 
     loads.on(owner, ctx, (loads.WORLD,), after=world_loaded, write=write)
 
     # 街に着いた後・日数が進んだ後はローダの窓口（`arrivals` / `durations.on_days`。TECH.md §3.3.21）
     def area_arrival(call):
-        try:
-            check(call.app, "到着")
-        except Exception:
-            ctx.log_exc("area chronicle: 土地への到着で失敗した")
+        check(call.app, "到着")
 
     arrivals.on(owner, ctx, (arrivals.AREA,), after=area_arrival, write=write)
 
     def after_days(call):
-        try:
-            check(call.app, "日数経過")
-        except Exception:
-            ctx.log_exc("area chronicle: 日数の経過で失敗した")
+        check(call.app, "日数経過")
 
     durations.on_days(owner, ctx, after=after_days, write=write)
 

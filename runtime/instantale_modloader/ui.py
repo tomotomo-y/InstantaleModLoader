@@ -16,7 +16,9 @@
     InstanTaleHUD.update_button_texts(self, instance, value)
         実際に塗っているのはこれ。Kivy のプロパティ監視で、監視対象は **HUD 側**に
         あり `app.to_display_buttons` は監視されていない（空にして入れ直しても
-        dispatch が1本も出なかった）。だから **直接呼ぶのが正解**
+        dispatch が1本も出なかった）。監視しているのは HUD の `button_texts`
+        （ListProperty）で、ゲームはここへ入れて塗る。所持品やクラフトの画面を閉じたときも
+        ゲームはこの値で塗り直すので、MOD が塗るときもここへ入れる（`paint_choices`）
 
 `PhaseSpec(cls_name, args)` はマネージャのインスタンスではなく**その作り方**。
 押されると `getattr(__main__, cls_name)(app, *args)` が組み立てられ
@@ -64,9 +66,13 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 import time
 
-from . import frames
+from . import frames, i18n
+
+#: 画面の文の訳（ローダの表 `lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 # HUD は属性名で探さず、この型で見分ける（属性名は決めつけない）。
 HUD_MODULE = "scripts.hud.new_hud"
@@ -153,6 +159,92 @@ def find_app():
     return None
 
 
+#: `language` の移行を促す WARN（呼んだ MOD と口の名前ごとに1回。TECH.md §3.9「次の API（v2.0.0）で外すもの」）。
+OLD_LANGUAGE_WARNING = (
+    "{mod} calls {name}(), which rounds every language but English to Japanese; it keeps working until v2.0.0. "
+    "Use i18n.locale() for the screen language, or i18n.context().world for words written to the save "
+    "(TECH.md section 5.17).")
+_OLD_LANGUAGE_WARNED = set()
+
+
+def _caller_mod():
+    """ローダの外で最初に在るフレームが MOD のファイルなら、その MOD のフォルダ名。違えば None。"""
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    index = 2
+    while index < 12:
+        try:
+            frame = sys._getframe(index)
+        except ValueError:
+            return None
+        index += 1
+        name = frame.f_code.co_filename
+        try:
+            folder = os.path.dirname(os.path.abspath(name))
+        except Exception:
+            return None
+        if os.path.normcase(folder) == os.path.normcase(here):
+            continue
+        if not frames.is_ours(name):
+            return None
+        return os.path.basename(folder)
+    return None
+
+
+def _warn_old_language(name):
+    mod = _caller_mod()
+    if mod is None or (mod, name) in _OLD_LANGUAGE_WARNED:
+        return
+    _OLD_LANGUAGE_WARNED.add((mod, name))
+    try:
+        from . import log
+        log(OLD_LANGUAGE_WARNING.format(mod=mod, name=name), level="WARN")
+    except Exception:
+        pass
+
+
+def _rounded_language():
+    module = sys.modules.get("scripts.languages")
+    lang = getattr(module, "language", None) if module is not None else None
+    return "en" if lang == "en" else "ja"
+
+
+def language():
+    """ゲームの表示言語（`scripts.languages.language`）。`"en"` か `"ja"`。読めなければ `"ja"`。
+
+    `134_` / `346_` / `409_` / `410_` / `411_` とローダの `battle_effects` に同じ本体が写されていた。
+    言語コードをそのまま読むのは `i18n.locale()`、文の訳は `i18n.translator()`（TECH.md §5.17）。
+
+    en 以外の言語を ja に丸めるので、繁体字・ru の画面に日本語を出し、セーブに日本語の語を書く元になった。
+    v1.23.0 で配った口なので働きは前のまま残し、v2.0.0 で外す（TECH.md §3.9「次の API（v2.0.0）で外すもの」）。
+    MOD のファイルから呼ばれたら、MOD ごとに1回 `modloader.log` へ移行を促す WARN を書く（1.24.0）。
+    """
+    _warn_old_language("ui.language")
+    return _rounded_language()
+
+
+def choice_key(choices, text):
+    """施設の `choices` の辞書（またはボタンの字の並び）に在る、`text`（ゲームの日本語の原文）の鍵。無ければ None。
+
+        key = ui.choice_key(facility.choices, "売買する")     # 日本語の世界は "売買する"、英語の世界は "Trade"
+        if key is not None:
+            spec = facility.choices[key]
+
+    原文 → ゲームの言語の訳 → 表のほかの言語の訳（`i18n.game_forms`）の順に探し、最初に在ったものを返す。
+    英語の世界の施設は `choices` の鍵を英語で持つので、原文だけで探すと外れる（TECH.md §5.1.3）。
+    `choices` が `in` で探せない・`text` が文字列でないときは None。
+    """
+    if choices is None or not isinstance(text, str):
+        return None
+    try:
+        for form in i18n.game_forms(text):
+            if form in choices:
+                return form
+    except TypeError:
+        return None
+    return None
+
+
 def spec_of(entry):
     if not isinstance(entry, dict):
         return None
@@ -215,6 +307,17 @@ def find_spec_button(buttons, cls_name):
         if spec_cls_name(entry) == cls_name:
             return entry
     return None
+
+
+#: 施設から出るボタンが呼ぶクラス。施設の選択肢の画面にだけ並ぶ。
+MOVE_PHASE_CLS = "MovePhaseManager"
+
+
+def is_facility_screen(buttons):
+    """施設の選択肢の画面か（施設から出るボタンが1つでもある）。"""
+    if not isinstance(buttons, (list, tuple)):
+        return False
+    return any(spec_cls_name(entry) == MOVE_PHASE_CLS for entry in buttons)
 
 
 #: 戦闘の画面のボタンが呼ぶクラス（`攻撃` / `スキル・防御` / `発言する` と、スキルを選んでいる最中の `やめる`）。
@@ -514,6 +617,38 @@ def close_enough(value, wanted):
 BUSY_FLAGS = ("in_battle", "in_boss_battle", "in_colosseum_battle",
               "in_conversation", "in_free_input", "in_action_in_conversation")
 
+#: 戦闘の旗。ゲームはこれを下ろし忘れる経路を持っている（`107_` の表）。
+#: 旗だけで戦闘中と決めず、敵が居るか（`app.current_enemy_dict`）まで見るかは呼ぶ側が決める。
+BATTLE_FLAGS = ("in_battle", "in_boss_battle", "in_colosseum_battle")
+
+#: `busy_flags(app, on_quest=True)` が依頼の最中に足す理由（`338_` / `911_` のログの語のまま）。
+ON_QUEST = "on a quest"
+
+
+def busy_flags(app, flags=None, on_quest=False):
+    """立っている忙しさの旗の名前を表の順に並べる。空なら手が空いている。
+
+    `flags` を省くと `BUSY_FLAGS`（`in_shopping` を入れない理由はその註）。
+    旗は真偽で読む（`modfacility.game_is_busy` と同じ `getattr(app, 旗, False)`）。
+    `on_quest=True` なら、依頼の最中（`current_quest_id` が在る）も `ON_QUEST` を後ろに足す
+    （`338_` / `911_` は依頼の最中にも知らせを出さない）。
+    最初の1つだけ要る側は `(busy_flags(app) or [None])[0]` で受ける。
+    `busy_signals` とは別物で、あちらは画面の手が塞がっている印（`is_adding_text` など）。
+    """
+    reasons = [flag for flag in (BUSY_FLAGS if flags is None else flags) if getattr(app, flag, False)]
+    if on_quest and current_quest_id(app) is not None:
+        reasons.append(ON_QUEST)
+    return reasons
+
+
+def battle_flags(app):
+    """立っている戦闘の旗（`BATTLE_FLAGS`）の名前。空なら旗の上では戦闘中ではない。
+
+    `106_` / `324_` / `336_` / `348_` / `404_` の写しと同じく旗だけを見る。
+    旗の残骸（敵の居ない戦闘の旗）を見分けるのは呼ぶ側（`modfacility.battle_leftovers` など）。
+    """
+    return [flag for flag in BATTLE_FLAGS if getattr(app, flag, False)]
+
 
 def money(value):
     """金額の表示。3桁ごとに区切る。読めない値はそのまま文字列にする。"""
@@ -618,13 +753,6 @@ def rewrite_coins(text):
     return _rewrite_coins(text, _coin_names["long"], _coin_names["short"])
 
 
-class _KeepMissing(dict):
-    """テンプレートに無い変数名が来ても落とさない（`{typo}` はそのまま残る）。"""
-
-    def __missing__(self, key):
-        return "{" + str(key) + "}"
-
-
 def fill_template(template, **values):
     """設定のテンプレートを埋め、通貨の表記を今の表記へ直す。
 
@@ -634,12 +762,9 @@ def fill_template(template, **values):
     （`130_` が差し替えていれば `馬車(1000G・14日)` → `馬車(1000円・14日)`）。
 
     `314_` / `315_` / `332_` の `fmt` に1字違わず写されていた。
+    埋め方は `frames.safe_format`（通貨の書き換えの無い版）と同じで、その後に通貨の表記を直す。
     """
-    try:
-        filled = str(template).format_map(_KeepMissing(values))
-    except Exception:
-        filled = str(template)
-    return rewrite_coins(filled)
+    return rewrite_coins(frames.safe_format(template, **values))
 
 
 def parse_coin(text):
@@ -658,7 +783,8 @@ def parse_coin(text):
         units = [re.escape(COIN_SHORT)]
         if short != COIN_SHORT:
             units.insert(0, re.escape(short))
-        pattern = re.compile(r"(\d[\d,]*)\s*(?:" + "|".join(units) + ")")
+        # 単位の後ろに英数字が続くもの（`8GB` / `3Gold`）は額ではない（`_COIN_SHORT_RE` と同じ守り）
+        pattern = re.compile(r"(\d[\d,]*)\s*(?:" + "|".join(units) + ")(?![A-Za-z0-9])")
         _coin_price_res[short] = pattern
     match = pattern.search(text or "")
     if match is None:
@@ -688,7 +814,44 @@ def gold_of(app):
     return None if value is None else int(value)
 
 
-def set_gold(app, value, on_error=None):
+def refresh_status(app, later=False):
+    """画面左の情報（所持金・年齢・日付など）を、ゲーム自身の `update_ui` で塗り直す。塗り直しを頼めたら真。
+
+    所持金や年齢を書き換えただけでは、表示は次にゲームが塗るまで古いまま残る
+    （ゲームは自分で動かした値の後でしか塗らない。日数送りの中でほかの MOD が引いた家賃も、表示に出ない）。
+    同じ処理を6本の MOD が写して持っていて、メインスレッドに回すものと回さないものが混ざっていたので、ここへ寄せた。
+
+    塗るのはメインスレッドで行う。ゲームの段（`execute`）はワーカーのスレッドで走るので、
+    そこから呼ばれたら次のフレームへ回す。メインスレッドからはその場で塗る（`later` が真なら次のフレーム）。
+    Kivy の無いところ（ゲームの外の検査）ではその場で塗る。`update_ui` の失敗はローダのログへ残し、呼ぶ側へは投げない。
+    """
+    updater = frames.attr(app, "update_ui", None)
+    if not callable(updater):
+        return False
+
+    def run(_dt=None):
+        try:
+            updater()
+        except Exception:
+            from . import log_exc       # ui はローダ本体より先に読まれるので、使うときに取り込む
+            log_exc("ui: update_ui failed")
+
+    if not later and threading.current_thread() is threading.main_thread():
+        run()
+        return True
+    try:
+        from kivy.clock import Clock
+    except Exception:
+        run()
+        return True
+    try:
+        Clock.schedule_once(run, 0)
+    except Exception:
+        run()
+    return True
+
+
+def set_gold(app, value, on_error=None, refresh=False):
     """所持金を `value` にする。書けたら新しい額、書けなければ `None`。
 
     **今の型を保つ。**
@@ -698,6 +861,11 @@ def set_gold(app, value, on_error=None):
 
     読めない所持金には書き込まない（`gold_of` が `None` を返す相手）。
     ゲーム自身の支払い経路を通さずに直接触るので、**呼ぶ側が理由を記録する** こと。
+
+    `refresh` が真なら、書けた後に画面の所持金を塗り直す（`refresh_status`）。
+    支払い・受け取り・ゲームの後の差額の直しは真にする。
+    ゲームがこの後に自分で引く前の差額（前払い調整）は偽のままにする（途中の額を一瞬出さない）。
+    既定は偽（v1.22.0 までと同じ）。
     """
     current = _raw_gold(app)
     if current is None:
@@ -705,18 +873,21 @@ def set_gold(app, value, on_error=None):
     try:
         player = frames.attr(app, "player", None)
         player.gold = float(value) if isinstance(current, float) else int(round(value))
-        return player.gold
+        written = player.gold
     except Exception:
         if on_error is not None:
             on_error("cannot change the player's gold")
         return None
+    if refresh:
+        refresh_status(app)
+    return written
 
 
-def add_gold(app, amount, on_error=None):
+def add_gold(app, amount, on_error=None, refresh=False):
     """所持金を増減する。書けたら新しい額、書けなければ `None`。
 
     足すのは**素の値**に対して（`gold_of` の切り捨てを通さない）。
-    書き方は `set_gold` と同じで、今の型を保つ。
+    書き方と `refresh` は `set_gold` と同じで、今の型を保つ。
     """
     current = _raw_gold(app)
     if current is None:
@@ -727,7 +898,7 @@ def add_gold(app, amount, on_error=None):
         if on_error is not None:
             on_error("cannot change the player's gold")
         return None
-    return set_gold(app, target, on_error=on_error)
+    return set_gold(app, target, on_error=on_error, refresh=refresh)
 
 
 # --------------------------------------------------------------------------
@@ -777,6 +948,16 @@ def quest_of(app, quest_id):
     """先に見つかった側のクエスト。無ければ None。"""
     for store in quest_stores(app):
         if quest_id in store:
+            return store[quest_id]
+    return None
+
+
+def story_quest_of(app, quest_id):
+    """物語の依頼。無ければ None。街の依頼とは別の表にあり、id が重なる（GAME.md §2.9.1）ので、呼ぶ側が種類を見て選ぶ。"""
+    save_data = frames.attr(app, "save_data_dict", None)
+    for store in (frames.attr(frames.attr(app, "world", None), "story_quests", None),
+                  save_data.get("story_quests") if isinstance(save_data, dict) else None):
+        if isinstance(store, dict) and quest_id in store:
             return store[quest_id]
     return None
 
@@ -898,6 +1079,26 @@ def quest_value(quest, name, default=None):
     return frames.attr(quest, name, default)
 
 
+#: 依頼の `config['status']` で観測できている値は2つだけ（GAME.md §2.9）。
+QUEST_COMPLETED = "completed"
+QUEST_INCOMPLETE = "incomplete"
+
+
+def quest_status(quest):
+    """依頼の状態（`config['status']` の文字列）。依頼・config・状態が読めなければ None。
+
+    インスタンスでも dict でも読む（`quest_value` を通す）。
+    値はゲームの書いたまま返し、均さない（写しはどれも `== "completed"` で比べていた）。
+    読めないときの読み方は呼ぶ側が決める。`318_` は「片付いていない」、
+    `336_` の `job_open` は `== QUEST_INCOMPLETE` だけを開いているとみなす。
+    """
+    if quest is None:
+        return None
+    config = quest_value(quest, "config", None)
+    status = config.get("status") if isinstance(config, dict) else None
+    return status if isinstance(status, str) else None
+
+
 def set_quest_value(app, quest_id, name, value, on_error=None):
     """**両方の格納先に**書く。書けた数を返す（`len(quest_stores(app))` が満額）。
 
@@ -978,7 +1179,127 @@ def clamp_into_window(widget):
 
 
 # --------------------------------------------------------------------------
-# タイトル画面の隅に出す1行（`126_` / `136_` が共有する）
+# 文字を組んだ寸法（画面に出ない CoreLabel で測る）
+# --------------------------------------------------------------------------
+#: ラベルから写す書式（`_label_options`）。数と書体のほかに、折り返しに効くものを全部。
+LABEL_STYLE_KEYS = ("font_size", "line_height", "font_name", "padding", "halign", "valign", "strip")
+
+
+def _is_size(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _style_value(style, name):
+    if isinstance(style, dict):
+        return style.get(name, frames.MISSING)
+    return frames.attr(style, name)
+
+
+def _label_options(style, text, width, font_size, line_height):
+    """`kivy.core.text.Label` に渡す書式。ラベル（または同じ鍵の dict）から写す。
+
+    `118_` / `109_` は padding を写して halign / valign / strip を写さず、`345_` はその逆で、
+    写し損ねた分だけ測った値が画面とずれる。ここでは在るものを全部写す。
+    """
+    size = font_size if font_size is not None else _style_value(style, "font_size")
+    spacing = line_height if line_height is not None else _style_value(style, "line_height")
+    if width is None:
+        text_size = _style_value(style, "text_size")
+        width = text_size[0] if isinstance(text_size, (list, tuple)) and text_size else None
+    options = {
+        "text": "" if text is None else str(text),
+        "font_size": size if _is_size(size) else 12,
+        "line_height": spacing if _is_size(spacing) else 1.0,
+        "text_size": (width if _is_size(width) else None, None),
+    }
+    font_name = _style_value(style, "font_name")
+    # `frames.attr` の番人（`<missing>` / `<... while reading>`）は書体の名前ではない。
+    if isinstance(font_name, str) and font_name and not font_name.startswith("<"):
+        options["font_name"] = font_name
+    padding = _style_value(style, "padding")
+    if isinstance(padding, (list, tuple)) and len(padding) == 4:
+        options["padding"] = tuple(padding)
+    for name in ("halign", "valign"):
+        value = _style_value(style, name)
+        if value in ("left", "center", "right", "justify", "top", "middle", "bottom", "auto"):
+            options[name] = value
+    strip = _style_value(style, "strip")
+    if isinstance(strip, bool):
+        options["strip"] = strip
+    return options
+
+
+def text_height(label_or_style, text, width=None, *, font_size=None, line_height=None):
+    """`text` をそのラベルの書式で組んだときの高さ（px の float）。測れなければ None。
+
+    画面に出ない `kivy.core.text.Label` を1枚焼いて寸法だけ取る（`109_` / `118_` の手）。
+    表示中のラベルには触らない（`text_size` を書いて `texture_update()` すると、
+    測るたびに表示中の箱が焼き直され、測定用の値が残る。`109_` の註）。
+
+    `label_or_style` はラベル、または `LABEL_STYLE_KEYS` と `text_size` を鍵に持つ dict。
+    書式は在るものを全部写す（`_label_options`）。
+    `width` は折り返す幅。省くとラベルの `text_size` の幅（`118_`）で、それも無ければ折り返さない。
+    ラベルの幅で折り返したい側（`345_`）は `label.width` を渡す。
+    `font_size` / `line_height` を渡すとラベルの値の代わりに使う（大きさを試す側）。
+    Kivy の無い環境（設定画面・テスト）や組版の失敗では None を返す。
+    """
+    try:
+        from kivy.core.text import Label as CoreLabel
+    except Exception:
+        return None
+    try:
+        probe = CoreLabel(**_label_options(label_or_style, text, width, font_size, line_height))
+        probe.refresh()
+        return float(probe.texture.size[1])
+    except Exception:
+        return None
+
+
+def text_lines(label_or_style, text, width=None, *, font_size=None, line_height=None):
+    """`text` を組んだときの `(行数, 1行の高さ)`。測れなければ None。
+
+    ラベル自身は箱の高さを超えた行を捨てるので、画面のラベルからは行数を読めない（GAME.md §2.29）。
+    高さの制限を外した別の組版で数える（`345_` の手。`render(real=False)` の後の
+    `_cached_lines` を読む。非公開の属性なので、読めなければ None）。
+    1行の高さは各行の高さの最大。引数は `text_height` と同じ。
+    """
+    try:
+        from kivy.core.text import Label as CoreLabel
+    except Exception:
+        return None
+    try:
+        core = CoreLabel(**_label_options(label_or_style, text, width, font_size, line_height))
+        core.render(real=False)
+        lines = core._cached_lines
+        return len(lines), max((line.h for line in lines), default=0)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------
+# 今出ている画面（ゲームの ScreenManager）
+# --------------------------------------------------------------------------
+#: キャラを作る画面の、ゲームの ScreenManager での名前（GAME.md §2.35）。
+CHARACTER_CREATE_SCREEN = "character_create"
+
+
+def screen_name(app=None):
+    """ゲームの ScreenManager（`app.root`）で今出ている画面の名前。引けなければ None。"""
+    app = app if app is not None else find_app()
+    name = frames.attr(frames.attr(app, "root", None), "current", None)
+    return name if isinstance(name, str) else None
+
+
+def on_character_create(app=None):
+    """キャラを作る画面が出ているか。
+
+    作成画面の「戻る」は世界の一覧へ戻るだけで `return_to_title` を通らないので、開け閉めのフックでは追えない。
+    """
+    return screen_name(app) == CHARACTER_CREATE_SCREEN
+
+
+# --------------------------------------------------------------------------
+# タイトル画面の隅に出す1行（ローダの `title_version` と `136_` が共有する）
 # --------------------------------------------------------------------------
 #: タイトル画面。`StartScreen.__init__` で組み上がる。
 TITLE_MODULE = "scripts.hud.hud_start"
@@ -1372,6 +1693,9 @@ def choices_painted(app):
     ゲームはその後のフレームで `update_ui` を通して選択肢を塗る。
     その前に `process_choice` で次の場面を起こすと、遅れて来た塗りが前の場面の選択肢を描き、
     5つ以上なら右の欄が開いたまま次の場面（戦闘の情報欄）に重なった（`316_` の実機。VERIFICATION.md §3.83）。
+
+    ゲームは `to_display_buttons` の字をゲームの訳の表に通して HUD に塗る（`painted_texts`）。
+    前は生の字と比べていて、英語表示でページ送りの枠（`次` / `戻る`）が出ている間は揃わなかった（VERIFICATION.md §3.152）。
     """
     hud = find_hud(app)
     shown = getattr(hud, "button_texts", None) if hud is not None else None
@@ -1379,9 +1703,20 @@ def choices_painted(app):
     if shown is None or wanted is None:
         return True
     try:
-        return list(shown) == list(wanted)
+        shown, wanted = list(shown), list(wanted)
+        return shown == wanted or shown == painted_texts(wanted)
     except Exception:
         return True
+
+
+def painted_texts(texts):
+    """選択肢の字の並びを、ゲームが HUD に塗る字にした並び（1.24.0）。
+
+    ゲームは `to_display_buttons` の字を1つずつゲームの訳の表（`scripts.languages:tr`）に通して HUD の
+    `button_texts` に入れる。ページ送りの枠は訳さずに `次` / `戻る` を入れ、塗るときに訳す（GAME.md §2.2）。
+    日本語表示では訳の表が同じ字を返す。
+    """
+    return [i18n.game(text) for text in texts]
 
 
 # --------------------------------------------------------------------------
@@ -1467,6 +1802,121 @@ def current_area(app):
 
 def area_id_of(area):
     return str(getattr(area, "id", "")) if area is not None else ""
+
+
+def _area_key(area_or_id):
+    """土地の id の文字列と、手元に在る土地（オブジェクトか dict。無ければ None）。
+
+    id の 0 が整数で来ても空と同じ扱いにしない（`405_` が踏んだ）。真偽値は id ではない。
+    """
+    if area_or_id is None or isinstance(area_or_id, bool):
+        return "", None
+    if isinstance(area_or_id, (str, int)):
+        return str(area_or_id).strip(), None
+    if isinstance(area_or_id, dict):
+        value = area_or_id.get("id")
+    else:
+        try:
+            value = getattr(area_or_id, "id", None)
+        except Exception:
+            value = None
+    key = "" if value is None or isinstance(value, bool) else str(value).strip()
+    return key, area_or_id
+
+
+def _saved_areas(app):
+    """セーブ側の土地の表 `{id: dict}` を見る順に並べる。
+
+    順は `save_data_dict` → その `world_data` → `world_dict` → その `world_data`
+    （`323_` / `326_` が降りていた範囲。いま遊んでいるセーブを骨格より先に見る）。
+    """
+    tables = []
+    for attr in ("save_data_dict", "world_dict"):
+        container = getattr(app, attr, None)
+        if not isinstance(container, dict):
+            continue
+        inner = container.get("world_data")
+        for holder in (container, inner):
+            areas = holder.get("areas") if isinstance(holder, dict) else None
+            if isinstance(areas, dict) and not any(areas is seen for seen in tables):
+                tables.append(areas)
+    return tables
+
+
+def _saved_area(areas, key):
+    """表から id で1件引く。鍵が文字列で一致しなければ鍵を文字列に均して引き直す。"""
+    entry = areas.get(key)
+    if entry is None:
+        entry = next((value for name, value in areas.items() if str(name) == key), None)
+    return entry if isinstance(entry, dict) else None
+
+
+def _area_text(holder, name):
+    """土地（オブジェクトか dict）の文字列の項目。空白だけ・文字列でなければ None。"""
+    if holder is None:
+        return None
+    if isinstance(holder, dict):
+        value = holder.get(name)
+    else:
+        try:
+            value = getattr(holder, name, None)
+        except Exception:
+            value = None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def area_size(app, area_or_id):
+    """土地の規模（`village` / `town` / `city` など）を小文字で返す。読めなければ None。
+
+    実行時の `Area.size` は読めない（GAME.md §2.7）ので、セーブ側の土地の表から引く。
+    写し（`121_` / `323_` / `324_` / `325_` / `326_` / `331_` / `338_` / `339_` / `405_`）の
+    一番広い読み方にそろえてある。
+
+      1. 渡された土地そのものの `size`（オブジェクトでもセーブの dict でも。`324_` / `325_`）
+      2. `save_data_dict` とその `world_data`、`world_dict` とその `world_data` の `areas`
+         （`323_` / `326_`）。鍵が文字列で一致しなければ鍵を均して引き直す（`324_` / `325_` / `405_`）
+      3. 実行時の土地の表（`world_areas`）の `size`（`323_`）
+
+    `area_or_id` は土地のオブジェクト・セーブの dict・id（文字列か整数）のどれでもよい。
+    値は strip して小文字にするだけで、別名の読み替えや知らない規模を弾くことはしない
+    （規模の表は MOD ごとに違う。`324_` の `SIZE_ALIAS` など）。
+    `405_` の「いま遊んでいる世界の側を先に見る」は持たない（同じ世界ならセーブと骨格は同じ値）。
+    `323_` / `326_` は読めないと空文字を返していた（こちらは None）。
+    """
+    key, area = _area_key(area_or_id)
+    size = _area_text(area, "size")
+    if size:
+        return size.lower()
+    if not key:
+        return None
+    for areas in _saved_areas(app):
+        size = _area_text(_saved_area(areas, key), "size")
+        if size:
+            return size.lower()
+    size = _area_text(world_areas(app).get(key), "size")
+    return size.lower() if size else None
+
+
+def area_name(app, area_or_id, fallback="", limit=40):
+    """土地の名前。取れなければ `fallback`（`facility_name` と対）。
+
+    `area_or_id` は土地のオブジェクト・セーブの dict・id（文字列か整数）のどれでもよい。
+    id なら実行時の土地の表（`world_areas`）から引き、無ければセーブ側の土地の表
+    （`area_size` と同じ範囲）の `name` を見る（ロードの途中で実行時の世界がまだ無いとき）。
+    空白だけの名前も無いとみなす（`326_`）。名前は `frames.short(名前, limit)` で切る
+    （`307_` / `317_` の40字。`limit=None` なら切らない）。`fallback` は切らない。
+    代わりの語（この土地・この街・id など）は MOD ごとに違うので呼ぶ側が渡す。
+    """
+    key, area = _area_key(area_or_id)
+    name = _area_text(area, "name")
+    if not name and key:
+        if area is None:
+            name = _area_text(world_areas(app).get(key), "name")
+        for areas in ([] if name else _saved_areas(app)):
+            name = _area_text(_saved_area(areas, key), "name")
+            if name:
+                break
+    return frames.short(name, limit) if name else fallback
 
 
 # --------------------------------------------------------------------------
@@ -1622,12 +2072,110 @@ def facilities_of(node):
     return facilities if isinstance(facilities, dict) else {}
 
 
+#: ゲームのアイテム欄の絵の地の色（`InventoryItem.define_image_color`）と、
+#: アイテムの詳細の箱の名前の色（`ItemDetailBox.define_text_color`）。2026-11-23 に実機で読んだ値。
+#: ゲームの関数を呼べないとき（ゲーム抜きの検査・撮影）だけ使う。
+RARITY_FILLS = {"common": (0.25, 0.25, 0.25), "rare": (0.08, 0.24, 0.08), "magical": (0.08, 0.16, 0.32),
+                "epic": (0.2, 0.08, 0.28), "legendary": (0.32, 0.2, 0.08), "mythic": (0.24, 0.04, 0.04)}
+RARITY_TEXTS = {"common": (1, 1, 1, 1), "rare": (0.2, 0.6, 0.2, 1), "magical": (0.3, 0.4, 1, 1),
+                "epic": (0.6, 0.3, 0.9, 1), "legendary": (0.8, 0.5, 0.2, 1), "mythic": (0.6, 0.1, 0.1, 1)}
+
+
+def _game_rarity_color(cls_name, fn_name, rarity):
+    hud = sys.modules.get("scripts.hud.new_hud")
+    fn = getattr(getattr(hud, cls_name, None), fn_name, None)
+    if not callable(fn):
+        return None
+    try:
+        got = fn(None, rarity)      # どちらの関数も self を使わない（実機）
+    except Exception:
+        return None
+    return tuple(got) if isinstance(got, (list, tuple)) and len(got) >= 3 else None
+
+
+def rarity_fill(rarity):
+    """アイテムの絵の地の色（ゲームのアイテム欄と同じ）。`(r, g, b, 1)`。知らないレア度は common の色。"""
+    got = _game_rarity_color("InventoryItem", "define_image_color", rarity) or RARITY_FILLS.get(
+        rarity, RARITY_FILLS["common"])
+    return tuple(got[:3]) + (1,)
+
+
+#: ゲームのアイテム欄のレア度の見せ方（`InventoryItem` のキャンバス。2026-11-23 に実機で読んだ）。
+#: 下端からレア度の色の帯を積んでにじませ（1マス 64px に対して帯 10px、濃さは下から順に）、同じ色で 2px の枠を引く。
+RARITY_FADE_ALPHAS = (0.9, 0.72, 0.54, 0.36, 0.18, 0.0)
+RARITY_FADE_BAND = 10.0 / 64.0
+RARITY_EDGE_ALPHA = 0.9
+RARITY_EDGE = 2
+
+
+def paint_rarity(widget, rarity, mark=None):
+    """`widget` の下地に、ゲームのアイテム欄と同じレア度の見せ方を描く（下からのにじみと 2px の枠）。
+
+    帯の高さはウィジェットの幅に合わせて縮める（ゲームは1マス 64px で帯 10px）。
+    `mark` に色を渡すと、枠の上にその色の 2px の枠を重ねる（ゲームが装備中の品に金の枠を重ねるのと同じ位置）。
+    Kivy はこの関数の中でだけ読む。
+    """
+    from kivy.graphics import Color, Rectangle
+    fill = rarity_fill(rarity)[:3]
+    with widget.canvas.before:
+        bands = []
+        for alpha in RARITY_FADE_ALPHAS:
+            Color(*(fill + (alpha,)))
+            bands.append(Rectangle())
+        Color(*(fill + (RARITY_EDGE_ALPHA,)))
+        edges = [Rectangle() for _side in range(4)]
+    marks = []
+    if mark is not None:
+        with widget.canvas.after:
+            Color(*mark)
+            marks = [Rectangle() for _side in range(4)]
+
+    def frame(rects, x, y, w, h):
+        rects[0].pos, rects[0].size = (x, y + h - RARITY_EDGE), (w, RARITY_EDGE)
+        rects[1].pos, rects[1].size = (x, y), (w, RARITY_EDGE)
+        rects[2].pos, rects[2].size = (x, y), (RARITY_EDGE, h)
+        rects[3].pos, rects[3].size = (x + w - RARITY_EDGE, y), (RARITY_EDGE, h)
+
+    def place(*_args):
+        x, y = widget.pos
+        w, h = widget.size
+        band = w * RARITY_FADE_BAND
+        for index, rect in enumerate(bands):
+            rect.pos, rect.size = (x, y + band * index), (w, band)
+        frame(edges, x, y, w, h)
+        if marks:
+            frame(marks, x, y, w, h)
+
+    widget.bind(pos=place, size=place)
+    place()
+    return widget
+
+
+def rarity_text_color(rarity):
+    """アイテムの名前の色（ゲームのアイテムの詳細の箱と同じ）。`(r, g, b, a)`。知らないレア度は白。"""
+    got = _game_rarity_color("ItemDetailBox", "define_text_color", rarity) or RARITY_TEXTS.get(
+        rarity, RARITY_TEXTS["common"])
+    return tuple(got) if len(got) == 4 else tuple(got[:3]) + (1,)
+
+
 def facility_type_of(facility):
     """`facility_type`。属性でも辞書でも読む。取れなければ空文字。"""
     value = getattr(facility, "facility_type", None)
     if value is None and isinstance(facility, dict):
         value = facility.get("facility_type")
     return value if isinstance(value, str) else ""
+
+
+def guild_of(area):
+    """そのエリアのギルド。`(施設 id（文字列）, 施設)`。無ければ `(None, None)`。
+
+    `320_` / `336_` に同じ本体が写されていた。
+    """
+    for node in nodes_of(area):
+        for key, facility in facilities_of(node).items():
+            if facility_type_of(facility) == GUILD_FACILITY_TYPE:
+                return str(key), facility
+    return None, None
 
 
 def find_facility(area, facility_id):
@@ -1644,6 +2192,27 @@ def find_facility(area, facility_id):
             if str(key) == target or str(getattr(facility, "id", "")) == target:
                 return facility, node
     return None, None
+
+
+def current_facility(app):
+    """いまプレイヤーが居る施設。**id で持っている場合も引き当てる。** 引けなければ None。
+
+    `player.location` は施設のオブジェクトとは限らない。
+    ロード直後は施設 id の文字列で、遊んでいる最中にその施設へ入ると Facility そのものに置き換わる。
+    `current_area` と同じく、持ち方は決めつけずにどちらでも引き当てる。
+    """
+    where = getattr(getattr(app, "player", None), "location", None)
+    if where is None or isinstance(where, bool):
+        return None                     # 真偽値は施設でも id でもない
+    if not isinstance(where, (str, int)):
+        return where
+    try:
+        facility, _node = find_facility(current_area(app), str(where))
+    except Exception:
+        from . import log_exc           # ui はローダ本体より先に読まれるので、使うときに取り込む
+        log_exc("ui: cannot look up the facility {!r}".format(where))
+        return None
+    return facility
 
 
 def find_guild(area, facility_type=GUILD_FACILITY_TYPE):
@@ -1684,6 +2253,50 @@ def facility_name(app, facility, limit=40):
             if found is not None:
                 return facility_name(app, found, limit)
     return ""
+
+
+def facility_owner(app, facility=None):
+    """施設の主を `(主の id（文字列）, 主の人物)` で返す。主が居なければ `(None, None)`。
+
+    `facility` を省くと、いま居る施設（`current_facility`）。施設の id（文字列か整数）なら
+    いま居る土地から引き当てる。施設はオブジェクトでも dict でもよい。
+
+    `Facility.owner` の持ち方に合わせて（写し: `312_` / `327_` / `336_` / `341_` / `405_` / `902_`）:
+
+      * id（文字列か整数）なら文字列にして `character_of` で人物を引く。人物が引けなければ `(id, None)`
+      * 人物そのもの（`405_` が受けていた形）なら、その id（`id` / `character_id` / `npc_id`）と人物。
+        id が読めなければ `(None, 人物)`
+      * None・空文字・空白だけ・真偽値・dict・list は主なし（`336_` の office と `902_` は空文字を、
+        `327_` は dict / list を主なしとみなしていた）
+
+    店か・主が MOD の人物（`mod:` で始まる id）かの判定は呼ぶ側に残す。
+    """
+    if facility is None:
+        facility = current_facility(app)
+    elif isinstance(facility, (str, int)) and not isinstance(facility, bool):
+        facility, _node = find_facility(current_area(app), str(facility))
+    if facility is None or isinstance(facility, bool):
+        return None, None
+    if isinstance(facility, dict):
+        owner = facility.get("owner")
+    else:
+        try:
+            owner = getattr(facility, "owner", None)
+        except Exception:
+            owner = None
+    if owner is None or isinstance(owner, (bool, dict, list, tuple, set)):
+        return None, None
+    if isinstance(owner, (str, int)):
+        owner_id = str(owner).strip()
+        return (owner_id, character_of(app, owner_id)) if owner_id else (None, None)
+    for name in ID_ATTRS:
+        try:
+            value = getattr(owner, name, None)
+        except Exception:
+            value = None
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value).strip(), owner
+    return None, owner
 
 
 # --------------------------------------------------------------------------
@@ -1880,12 +2493,46 @@ def fold_right_panel(app):
     return True
 
 
+#: `_watched_button_texts` の答え。`PAINTER` は入れればゲームの `update_button_texts` が塗る、
+#: `OTHER` は見張りは居るがゲームの塗る関数だと確かめられない（入れた上で直にも呼ぶ）。
+WATCH_PAINTER, WATCH_OTHER = "painter", "other"
+
+
+def _watched_button_texts(hud, wanted):
+    """HUD の `button_texts` に入れたら何が起きるか。`WATCH_PAINTER` / `WATCH_OTHER` / None。
+
+    Kivy のプロパティで見張りが付いていて、値が今と違うときだけ見張りが呼ばれる
+    （同じ値を入れても呼ばれない）。見張りの中にゲームの `update_button_texts` があれば
+    `WATCH_PAINTER`、別の見張りしか見つからなければ `WATCH_OTHER`。
+    見張りが無い・値が同じ・読めない HUD（ゲーム抜きの検査）は None（直に呼ぶ）。
+    """
+    try:
+        if hud.property("button_texts", quiet=True) is None:
+            return None
+        observers = hud.get_property_observers("button_texts")
+        if not observers or list(hud.button_texts) == wanted:
+            return None
+    except Exception:
+        return None
+    for observer in observers:
+        try:
+            name = getattr(observer, "__name__", None) or getattr(observer, "method_name", None)
+        except Exception:
+            name = None
+        if name == "update_button_texts":
+            return WATCH_PAINTER
+    return WATCH_OTHER
+
+
 def paint_choices(app, texts, oops=None):
     """選択肢の文字列を実際に画面へ塗る。効いた手段の一覧を返す（`Screen.paint` の中身）。
 
     `refresh_choice_buttons()` が組み直すのは `to_display_buttons` までで、画面の文字は
     HUD 側の `update_button_texts` を呼ばないと変わらない（冒頭の事実）。`app.buttons` だけ
     直して塗らないと、見えている文字と押される処理が食い違う（ロード後の組み直しで実機）。
+    塗るときは HUD の `button_texts` に入れる（値が今と同じとき・読めない HUD では直に呼ぶ。
+    見張りがゲームの `update_button_texts` だと確かめられないときは、入れた上で直にも呼ぶ）。
+    入れる字はゲームと同じく訳の表に通す（`painted_texts`。前は生の字を入れ、英語表示でページ送りの枠が `次` のまま出た）。
     `oops(what)` は例外の記録先。無ければ黙って続ける。
     """
     done = []
@@ -1912,7 +2559,15 @@ def paint_choices(app, texts, oops=None):
     updater = getattr(hud, "update_button_texts", None) if hud is not None else None
     if callable(updater):
         try:
-            updater(app, list(texts))
+            wanted = painted_texts(texts)
+            watched = _watched_button_texts(hud, wanted)
+            if watched:
+                # ゲームと同じく HUD の `button_texts` に入れ、見張りの `update_button_texts` に塗らせる。
+                # 直に呼ぶだけだと `button_texts` が古いまま残り、所持品やクラフトの画面を閉じたときの
+                # ゲームの塗り直しで前の題に戻り、`choices_painted` も揃わない（VERIFICATION.md §3.134）。
+                hud.button_texts = wanted
+            if watched != WATCH_PAINTER:
+                updater(app, wanted)
             done.append("hud.update_button_texts")
         except Exception:
             failed("hud.update_button_texts failed")
@@ -2020,10 +2675,8 @@ def refresh_choices_after_load(ctx, write=None, tries=12, interval=0.25):
     呼ばれるたびに `modloader.log` へ WARN で移行を促す（呼んだ MOD の名前つき）。
     """
     _warn_after_load_deprecated(ctx)
-    shared = getattr(sys, _AFTER_LOAD_ATTR, None)
-    if not isinstance(shared, dict):
-        shared = {"token": None}
-        setattr(sys, _AFTER_LOAD_ATTR, shared)
+    from . import state
+    shared = state.process_store(_AFTER_LOAD_ATTR, {"token": None})
 
     @ctx.wrap("__main__:InstantaleApp.load_game_new", required=False, safe=True)
     def load_game_new(orig, self, *args, **kwargs):
@@ -2070,6 +2723,28 @@ def describe_stores(app):
                      for label, store in party_stores(app)) or "(no party store found)"
 
 
+def reload_image(widget):
+    """Kivy の画像の部品のキャッシュを捨てて読み直す。`reload` の無い版では source を付け直す。
+
+    同じファイル名へ描き直した絵（立ち絵・表情差分）は、source が同じなので Kivy が古い絵を出し続ける。
+    """
+    reload = getattr(widget, "reload", None)
+    if callable(reload):
+        reload()
+        return
+    # 付け直すだけでは CoreImage がキャッシュ（kv.image）から古い絵を返すので、先にキャッシュから外す
+    # （Kivy 2.3 の `Image.reload` と同じ順）
+    remove = getattr(getattr(widget, "_coreimage", None), "remove_from_cache", None)
+    if callable(remove):
+        try:
+            remove()
+        except Exception:
+            pass
+    source = widget.source
+    widget.source = ""
+    widget.source = source
+
+
 def character_of(app, character_id):
     """id から Character を引く。`world.characters` は id の**文字列**が鍵。"""
     characters = getattr(getattr(app, "world", None), "characters", None)
@@ -2088,6 +2763,24 @@ def character_name(app, character_id, limit=40, fallback=None):
     if isinstance(name, str) and name.strip():
         return frames.short(name, limit)
     return str(character_id) if fallback is None else fallback
+
+
+def player_name(app, fallback="", limit=None):
+    """主人公の名前（`app.player.name`）。文字列でない・空白だけなら `fallback`。
+
+    名前は strip して返し、`limit` があれば `frames.short(名前, limit)` で切る（`317_` は40字）。
+    `fallback` は切らない。代わりの語は MOD ごとに違い、頼みの文に入るので呼ぶ側が渡す
+    （プレイヤー・プレイヤーキャラクター・冒険者・主人公・旅人など）。
+    `app` そのものの `name` は見ない（Kivy の `App.name` はアプリ名を返す）。
+    `talk_summary.player_name(app)` はこれを `fallback="プレイヤー"` で呼ぶ。
+    """
+    try:
+        name = getattr(getattr(app, "player", None), "name", None)
+    except Exception:
+        name = None
+    if not isinstance(name, str) or not name.strip():
+        return fallback
+    return frames.short(name, limit)
 
 
 #: 戦闘で逃げた者の預かり。逃げる手で `app.party` から外した者を、ゲームはここへ入れる（GAME.md §2.10）。
@@ -2123,12 +2816,26 @@ def put_back_party(app, members):
         if isinstance(escaped, dict):
             escaped.pop(member_id, None)
         back.append(member_id)
-    if PLAYER_ID in back and next(iter(party)) != PLAYER_ID:
-        ordered = [(PLAYER_ID, party[PLAYER_ID])] + [
-            (key, value) for key, value in party.items() if key != PLAYER_ID]
-        party.clear()
-        party.update(ordered)
+    if PLAYER_ID in back:
+        player_to_front(app)
     return back, missing
+
+
+def player_to_front(app):
+    """主人公を一覧（`app.party`）の先頭へ置く。動かしたら True。
+
+    ゲームは預かりから戻すときも一覧の末尾へ足す（GAME.md §2.10）。
+    画面の並びもセーブの並びも一覧の順なので、戻した後はここで揃える。
+    """
+    party = getattr(app, "party", None) if app is not None else None
+    if not isinstance(party, dict) or PLAYER_ID not in party \
+            or next(iter(party)) == PLAYER_ID:
+        return False
+    ordered = [(PLAYER_ID, party[PLAYER_ID])] + [
+        (key, value) for key, value in party.items() if key != PLAYER_ID]
+    party.clear()
+    party.update(ordered)
+    return True
 
 
 def return_escaped(app):
@@ -2300,6 +3007,19 @@ def window_watcher(ctx, handler, attr, tag="mod"):
             return False
 
     return watch_window
+
+
+class _RunPhase(object):
+    """`Screen.run_phase` が作る使い捨てのフェーズ。**`PhaseSpec` には決して載せない。**
+
+    `process_choice` はインスタンスを受け取るので、`__main__` に名前が無くてよい。
+    """
+
+    def __init__(self, run):
+        self._run = run
+
+    def execute(self, choice_text):
+        return self._run()
 
 
 class Screen(object):
@@ -2534,7 +3254,9 @@ class Screen(object):
         **監視されているプロパティは HUD 側にあり、
         `app.to_display_buttons` は監視対象ではない**ので、
         そこをどう触っても画面は変わらない。
-        この関数を直接呼ぶのが正解（GAME.md §2.3）。
+        塗るときは HUD の `button_texts` に入れて、見張りの `update_button_texts` に塗らせる
+        （`paint_choices`。直に呼ぶのは、値が今と同じとき・見張りを確かめられないときだけ。
+        直に呼ぶだけだと `button_texts` が古いまま残る。GAME.md §2.3、VERIFICATION.md §3.134）。
 
         ついでに `display_button_load(self, dt)`（ゲーム自身のボタン読み込み。
         Clock コールバックの形なので `dt` を渡せば直接呼べる）も通す。
@@ -2770,6 +3492,53 @@ class Screen(object):
                 self._oops("direct dispatch failed")
         return False
 
+    def run_phase(self, app, choice_text, fn, *args, label=None, acting=None,
+                  busy_off_on_error=False, on_error=None):
+        """押されたボタンの処理 `fn(app, *args)` を、ゲームと同じ経路（`start_phase`）で走らせる。
+
+        MOD が各自で書いていた「`execute(choice_text)` だけを持つ自前のフェーズ」
+        （`301_` / `307_` / `320_` / `325_` / `330_` / `331_` / `336_` / `348_` / `349_` / `350_`）の代わり。
+        フェーズはこちらで作るので、`PhaseSpec` に載せない注意もここだけで済む。
+
+          * `fn` はゲームの別スレッド（`execute` の中）で呼ばれる。例外はゲームへ抜けさせず、
+            `ctx.log_exc("<tag>: phase <label> failed")` に残す（`label` を省くと `fn` の名前）
+          * `acting=(dict, 鍵)` を渡すと、`fn` の間だけ `dict[鍵] = True` にし、終わったら（投げても）
+            False に戻す（`325_` / `330_` / `331_` の連打よけ。2発目を捨てる判断は押下の側に残る）
+          * `busy_off_on_error=True` なら、投げたときに待機表示（`busy_on`）が出ていれば解く（`336_`）
+          * `on_error(app)` は投げたときに呼ぶ（その中の例外も残して握る）
+          * `process_choice` が使えなければ `fn(app, *args)` を直に呼ぶ（写しの `fallback` と同じく、
+            直に呼ぶ道では `acting` と失敗の手当てを通さない）
+
+        `choice_text` を `fn` に渡したい側は `args` に入れる
+        （`execute` が受ける文字列は `process_choice` に渡した `choice_text` そのもの）。
+        `fn` の戻り値は `execute` の戻り値になる（投げたときは None）。
+        処理が偽を返したときの手当て（`350_` の塗り直し）は `fn` の中に書く。
+        戻り値は `start_phase` と同じ（`process_choice` に渡せたら True）。
+        """
+        name = label if label is not None else getattr(fn, "__name__", "phase")
+
+        def run():
+            if acting is not None:
+                acting[0][acting[1]] = True
+            try:
+                return fn(app, *args)
+            except Exception:
+                self.ctx.log_exc("{}: phase {!r} failed".format(self.tag, name))
+                try:
+                    if busy_off_on_error and self.is_busy():
+                        self.busy_off(app)
+                    if on_error is not None:
+                        on_error(app)
+                except Exception:
+                    self._oops("cleanup after phase {!r} failed".format(name))
+                return None
+            finally:
+                if acting is not None:
+                    acting[0][acting[1]] = False
+
+        return self.start_phase(app, _RunPhase(run), choice_text,
+                                fallback=lambda: fn(app, *args))
+
     # -- 手が空くのを待つ ---------------------------------------------------
     def _others_busy(self, app):
         """手が空いていない理由。ただし**自分が出している待機表示は数えない。**
@@ -2903,7 +3672,7 @@ class Screen(object):
             abort("could not build ConversationEndManager")
             return False
 
-        text = (end_entry or {}).get("text") or "会話を終了する"
+        text = (end_entry or {}).get("text") or i18n.game("会話を終了する")
         self.write("{}: process_choice(ConversationEndManager, {!r})".format(tag, text))
         try:
             app.process_choice(manager, text)
@@ -2977,6 +3746,9 @@ _DAMAGE_NOTE_CAP = 32
 
 _damage_notes = []
 
+#: 出どころの名前を繋ぐ区切り（`take_damage_notes`。画面の行に添える）。
+DAMAGE_NOTE_SEP = i18n.mark("・")
+
 
 def note_damage(name, amount, label):
     """HP をこれから動かす側が、増減の出どころを控える。
@@ -3015,5 +3787,5 @@ def take_damage_notes(name, amount):
             _damage_notes.remove(note)
             if note[3] not in labels:
                 labels.append(note[3])
-        return "・".join(labels)
+        return t(DAMAGE_NOTE_SEP).join(labels)
     return None

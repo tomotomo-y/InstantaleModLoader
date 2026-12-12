@@ -1,0 +1,16 @@
+{
+  "entry": "fix_language_gaps.py",
+  "api": 1,
+  "kind": "fix",
+  "name": {
+    "en": "Fixes for errors and missing text in translated displays",
+    "ja": "外国語表示の不具合と翻訳漏れの修正"
+  },
+  "description": {
+    "en": "The game's English prompts lack functions the game calls, so signing up for a colosseum match and finishing a won match stopped with an error. The game's own Japanese prompts are used for them, with an instruction to write the output in English. Text missing from the game's translation table, such as the colosseum receptionist, the gambling screens and inn room names, is shown in English, and lines like \"14日前-7 days ago\", where the wrong row of the table matched, get the game's intended translation.",
+    "ja": "ゲームの英語のプロンプトに、ゲームが呼ぶ関数が無いので、闘技場の試合の申し込みと勝った試合の締めがエラーで止まった。その2つはゲームの日本語のプロンプトに出力の言語の指示を足して使う。闘技場の受付・賭け事の画面・宿の部屋の名前など、ゲームの訳の表に無い文を英語で出し、「14日前-7 days ago」のように表の別の行が当たっていた文にはゲームが用意した訳を出す。"
+  },
+  "before": ["130_currency_unit"],
+  "version": "1",
+  "author": "R01/Flossian"
+}

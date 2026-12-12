@@ -17,9 +17,9 @@
 | 部屋の名前・宿代・ボタンの表示 | ローダの窓口 `prices` に答え（額・呼び名・ボタンの形）を置く。ボタンの書き直し・手持ちの断り・前払い調整はローダの宿代の関所（`prices.install_inn`。TECH.md §3.3.4）が持つ |
 | 宿泊期間（月単位） | `DisplayVacationChoice.__init__` に渡る `period_months` を差し替える |
 | 宿泊期間（週単位） | `period_months` は 1 にして、宿泊の窓の間だけローダの日数送りの関所へ「残りは何日か」を出す |
-| LLM の描写の月数 | 窓の間だけ、出ていく本文の `数ヵ月の宿泊` を実際の期間へ（`llm.wrap_outgoing`） |
-| 宿の主への指示文 | `conversation_facilitator` と `_after_retrieval` の `response_prompt_instruction` の一文を、今の期間・部屋の名前・宿代へ |
-| 宿の主の記録 | `VacationStartManager.execute` の間に主の `life_log` へ増えた記録の期間・部屋の名前・日付の範囲を実際の値へ |
+| LLM の描写の月数 | 窓の間だけ、ゲームの頼みの本文の `数ヵ月の宿泊` を実際の期間へ（ローダの窓口 `prompts.window` の後の段） |
+| 宿の主への指示文 | `conversation_facilitator` と `_after_retrieval` の `response_prompt_instruction` の一文を、今の期間・部屋の名前・宿代へ（ローダの `modnpc` の `prompt` の口。日本語の文も英語の文も） |
+| 宿の主の記録 | `VacationStartManager.execute` の間（ローダの窓口 `stays`）に主の `life_log` へ増えた記録の期間・部屋の名前・日付の範囲を実際の値へ |
 | 主人公の活動の記録 | 宿泊の各段の間に主人公の `life_log` へ増えた `生活の記憶` の日付の範囲を、週単位の日数へ |
 
 ボタンに出す期間・料金は設定値そのもので、ゲームに渡す値も同じ設定値。
@@ -42,49 +42,47 @@
   選んだ期間にも加算を掛けられる（`AGE_BONUS`。既定 ON）。
   `app.player.age` が数字として読めなければ加算なしに倒してログに残す
 - 週単位のときは LLM の描写の月数も直す。
-  錨は後ろの語（`の宿泊` / `の滞在`）に打つので、
+  錨は後ろの語（`の宿泊` / `の滞在` / `の休暇`）に打つので、
   人生ログや会話の記憶に混じった「数ヵ月」には当たらない。
+  `の休暇` は交流の締めの「このエリアで数ヵ月の休暇におけるある一日の行動として」（VERIFICATION.md §3.147）。
   月単位のときは触らない。
-  仕掛け口はローダの `llm.wrap_outgoing`（TECH.md §5.3）。
-  ローカルもクラウドも同じ1か所で、
-  `LlamaCppClient.chat` だけに仕掛けるとクラウド実行で丸ごと落ちる（`119_` が踏んだ）。
+  宿泊の途中のセーブを読み込んだ回は、宿泊の開始（日数の予算を積む所）を通らない。
+  そのときは活動の窓の間だけ、設定の期間を文の書き替えにだけ使う（日数は宿泊の開始で進み終わっている）
+  仕掛け口はローダの窓口 `prompts.window` の後の段（`late`。TECH.md §5.18）。
+  ローカルもクラウドも、日本語用も言語別のモジュールも同じ送り口を通る。
+  前の版は `llm.wrap_outgoing` だった（`LlamaCppClient.chat` だけに仕掛けるとクラウド実行で丸ごと落ちる。`119_` が踏んだ）。
   当たらなかった本文はその一節だけログへ残す
-- 部屋の見分け・ラベルの素の料金の控え・前払い調整・精算は、v1.15.1 でローダの宿代の関所へ移した
-  （`prices.install_inn`。中身は移す前のこの MOD の形のまま）。
+- 部屋の見分け・ラベルの素の料金の控え・前払い調整・精算は、ローダの宿代の関所が持つ
+  （`prices.install_inn`）。
   街の出来事（`338_`）のような宿代へ倍率を掛ける MOD が、この MOD の答えの上に段を重ねられるようにするため。
   こちらは部屋ごとの答え（額・呼び名・ボタンの形）を置くだけで、素のままの部屋では答えない
-- **ボタンは `text` だけ触る**（spec と `args` はゲーム自身のものを残す）ので、
-  この MOD を外しても押下の挙動は壊れない。
-  `refresh_choice_buttons` が描く前に書くため、
-  `314_` のような次フレームの塗り直しは要らない。
+- 宿泊のボタンは、ゲームのボタンと同じ spec の写しを今の期間の文言で出す（窓口 `choices` の宣言型の口、`replace`）。
+  ゲームのボタンは書き換えないので、セーブにはゲームの文言が残り、この MOD を外しても押下の挙動は壊れない。
   `306_party_train_exp` も `VacationTrainManager.execute` を包むが、
   こちらは外側から重なるだけ
 
 遊び方の説明は MODS.md の `315_` の項、検証の経過は VERIFICATION.md §3.28。
 
-版9: 宿泊のフック（`DisplayVacationChoice.__init__`・`VacationStartManager.__init__`・`execute`・各段の `execute`・`add_text`）は、
-引数を受け取った形のまま元の関数へ渡す（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
-月数と文言の差し替えは来た側（位置かキーワード）に合わせる。
-同じ版で、宿の主に渡る2つの文を今の設定に揃えた（GAME.md §2.17、VERIFICATION.md §3.28）。
+宿の主に渡る2つの文も今の設定に揃える（GAME.md §2.17、VERIFICATION.md §3.28）。
 会話の指示文（`response_prompt_instruction`）の期間・部屋の名前・宿代と、宿泊のたびに主の `life_log` へ入る記録。
-それまでは1週間の設定でも主が「三ヵ月単位の宿だよ」と言い、記録には「1ヵ月間」と残っていた。
 主人公の活動の記録（文に期間は無い）も、週単位なら日付の範囲を実際の日数へ縮める。
 """
 
-import os
 import sys
 import re
 import time
 
-from instantale_modloader import choices, durations, frames, llm, prices, ui
+from instantale_modloader import choices, durations, frames, i18n, llm, modnpc, prices, prompts, stays, text_filters, ui
+
+#: 画面の文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "vacation_custom.log"
 
 #: 控えの置き場（`sys` の属性名）。注入し直しをまたいで残す。
 STATE_STORE_ATTR = "__instantale_vacation_custom_store__"
 
-# ボタンには何も足さないが、`ui.Screen` の道具（say）を使うので印のキーは他の MOD と別にして持つ（TECH.md
-# §3.3）。
+# `choices.provide` に渡す `ui.Screen` の印。キーは他の MOD と別にして持つ（TECH.md §3.3）。
 MARK = "mod_vacation_custom"
 
 # ---------------------------------------------------------------- 設定（mod.json）
@@ -137,6 +135,19 @@ STAY_TEXT = "{length}泊まることにした。"
 # これを切ると**描写と宿の主だけが素の期間と値段を言い続ける**。
 LLM_STAY_WORDING = True
 
+# 訳を引く原文（`STAY_BUTTON` / `STAY_TEXT` の既定値と同じ文字列。TECH.md §5.17）。
+# 設定の値がこの形のときだけ画面の言語で引く。手で書き換えた形は書いたまま出す。
+DEFAULT_STAY_BUTTON_TEXT = i18n.mark("宿泊する({length})")
+DEFAULT_STAY_TEXT_TEXT = i18n.mark("{length}泊まることにした。")
+# 画面に出す期間の呼び名（`compute_stay` の `length` と同じ形）。`length` そのものは
+# LLM へ渡る文と記録にも入るので原文のまま持ち、画面に出す所でだけこれで引き直す。
+WEEKS_TEXT = i18n.mark("{n}週間")
+MONTHS_TEXT = i18n.mark("{n}ヵ月")
+# 1 のときの呼び名（1 と 2 以上で語形が変わる言語のために分けて持つ。日本語では上と同じ字になる）。
+WEEK_TEXT = i18n.mark("1週間")
+MONTH_TEXT = i18n.mark("1ヵ月")
+LENGTH_RE = re.compile(r"^(\d+)(週間|ヵ月)$")
+
 # ---------------------------------------------------------------- コード側の設定
 # 期間の選択肢。
 # 値は (単位, 数)。
@@ -174,48 +185,79 @@ WEEK_DAYS = 7
 GAME_QUALITIES = {"kennel": "kennel", "bunk": "simple",
                   "private_room": "private", "luxury_suite": "luxury"}
 
-GAME_NAMES = {"kennel": "犬小屋", "simple": "簡易寝台", "private": "個室",
-              "luxury": "高級個室"}
+# 印（`i18n.mark`）は設定画面が既定値を画面の言語で見せるための訳のキー（ゲームの英語の部屋名）。本体は訳さない
+GAME_NAMES = {"kennel": i18n.mark("犬小屋"), "simple": i18n.mark("簡易寝台"), "private": i18n.mark("個室"),
+              "luxury": i18n.mark("高級個室")}
 GAME_PRICES = {"kennel": 0, "simple": 10, "private": 100, "luxury": 1000}
-
-# ラベルから月数を読む形。
-# `宿泊する(3ヵ月)` → 3。
-# 料金を読むのはローダの語彙（`ui.parse_coin`。`314_` と共有）。
-# `個室(100G)` → 100。通貨の表記が差し替えられていれば
-# （`130_`）`個室(100円)` も読む。
-MONTHS_RE = re.compile(r"(\d+)\s*ヵ月")
 
 # 「Nヵ月泊まることにした。」を見分ける手掛かり（実測の文言）。
 STAY_TEXT_MARK = "泊まることにした"
+# 同じ文のゲームの訳の表の原文（`pattern_dict`）。英語のゲームでは本文の1行に訳した文
+# （`You decided to stay for 1 months.`）が届くので、表の今の言語の形でも見分ける（`i18n.game_patterns`。TECH.md §5.17）。
+STAY_TEXT_PATTERN = r"(\d+)ヵ月泊まることにした。"
 
 # LLM へ出ていく本文の中の月数。
 # 後ろの語で錨を打つので、人生ログや会話の記憶に混じった「数ヵ月」には当たらない（実測の文言は
-# `今プレイヤーキャラの…はこのエリアで数ヵ月の宿泊をし、疲労を回復した。`）。
+# `今プレイヤーキャラの…はこのエリアで数ヵ月の宿泊をし、疲労を回復した。` と、交流の締めの
+# `今プレイヤーキャラはこのエリアで数ヵ月の休暇におけるある一日の行動として`）。
 # 数字入りの `1ヵ月の宿泊` も拾う。
 # 週単位ではゲームに 1 を渡しているため。
 PROMPT_MONTHS_RE = re.compile(
-    r"(?:数|[0-9０-９]+)[ヵヶカか]月(?=の(?:宿泊|滞在))")
+    r"(?:数|[0-9０-９]+)[ヵヶカか]月(?=の(?:宿泊|滞在|休暇))")
+
+#: 言語ごとの月数の形（`t.pick` で引き、その言語の行が無ければ英語。前は日本語の原文だった）。
+#: 英語はゲームの英語のプロンプトの実物の2つに錨を打つ（TECH.md §5.3。数字入りは日本語と同じく拾う）。
+#: `has spent several months staying in this area`（活動の段の始まりと交流の場面の生成）と、
+#: `during several months of vacation spent in this area`（交流の締め）。
+#: 休養の描写の英語の文はまだ測っていない（当たらなければ下の印でログに残る）。
+PROMPT_MONTHS_PATTERNS = {
+    "ja": PROMPT_MONTHS_RE,
+    "en": re.compile(r"\b(?:several|[0-9]+) months?(?= (?:staying in this area|of vacation))"),
+}
+
+#: 本文へ入れる期間の呼び名は、画面の呼び名と同じ原文（`WEEK_TEXT` など）をプロンプトの言語で引く（`prompt_length`）。
+#: 日本語は `length` をそのまま入れる。前はコードの英語の表（`PROMPT_LENGTH_FORMS`）で、`lang/en.json` と同じ字だった。
 
 # 宿泊の話に見えるのに手掛かりへ当たらなかった本文の印。
 # 活動ごとのプロンプトの実文言は、
 # まだ全部を読めていない（`out/events.log` は長い行を途中で切る）。
 # だから**当たらなかった側を実機から拾う**ための口を置く。
 PROMPT_MISS_MARKS = ("の宿泊", "の滞在")
+#: 言語ごとの印（`t.pick` で引き、その言語の行が無ければ英語。前は日本語の原文だった）。
+PROMPT_MISS_MARKS_BY_LANG = {"ja": PROMPT_MISS_MARKS, "en": ("several months",)}
 
-# 宿の主との会話の LLM と、その `response_prompt_instruction` の引数の位置（recon の signatures.json）。
-KEEPER_TALK_TARGETS = (("scripts.llm.llm_manager:conversation_facilitator", 10),
-                       ("scripts.llm.llm_manager:conversation_facilitator_after_retrieval", 9))
+# 宿の主との会話の LLM（`response_prompt_instruction` を受ける2本。recon の signatures.json）。
+# 引数はローダの `modnpc` の `prompt` の口が名前で渡す。
+KEEPER_TALK_SITES = ("conversation_facilitator", "conversation_facilitator_after_retrieval")
 
 # 宿の主への指示文の一文（exe の定数。GAME.md §2.17）。
 # 金額の後ろは見ない。`130_` が `scripts.languages:tr` の段で `10G` を `10円` へ直していることがあるため。
 INN_TERMS_RE = re.compile(
     r"(\d+)ヵ月単位の宿泊が可能であり、前払いで簡易寝台.*?、個室.*?、高級個室.*?が必要な事")
-INN_TERMS = ("{length}単位の宿泊が可能であり、前払いで{simple}{simple_price}G、"
-             "{private}{private_price}G、{luxury}{luxury_price}Gが必要な事")
+INN_TERMS = i18n.mark("{length}単位の宿泊が可能であり、前払いで{simple}{simple_price}G、"
+                      "{private}{private_price}G、{luxury}{luxury_price}Gが必要な事")
 INN_TERMS_MARK = "宿泊をしたいと伝えられた場合"
 INN_KENNEL_TEXT = "犬小屋なら宿泊無料であることも"
-INN_KENNEL_FREE = "{name}なら宿泊無料であることも"
-INN_KENNEL_PAID = "{name}なら{price}Gで泊まれることも"
+INN_KENNEL_FREE = i18n.mark("{name}なら宿泊無料であることも")
+INN_KENNEL_PAID = i18n.mark("{name}なら{price}Gで泊まれることも")
+#: 指示文の言語ごとの目印・一文の正規表現・犬小屋の句（`INN_TERMS_MARK` / `INN_TERMS_RE` / `INN_KENNEL_TEXT` の組）。
+#: 指示文はゲームが訳の表（`scripts.languages:tr`）に通してから会話の関数へ渡すので、言語は文に在る目印で見分ける。
+#: 英語の文はゲームの訳の表の正規表現の行の英語（`out/language_probe/pattern_dict.json`）:
+#: `explain that stays are available in units of \1 months, and that upfront payment is required: 10G for a simple bunk, ...`。
+#: ただしゲームのその行は月数の所が `(\\d+)` で数字に当たらず、今の版の英語表示では日本語の文のまま届くと読める
+#: （その日本語の文は日本語の行で直す）。英語の行は、文が英語で届いたときのため。
+#: 書き換える一文と犬小屋の句は `INN_TERMS` などの原文を、見分けた言語で引く（`lang/en.json`）。
+INN_TERMS_ROWS = {
+    "ja": (INN_TERMS_MARK, INN_TERMS_RE, INN_KENNEL_TEXT),
+    "en": ("When told they want lodging",
+           re.compile(r"stays are available in units of (\d+ months?), and that upfront payment is required: "
+                      r".*? for a simple bunk, .*? for a private room, and .*? for a luxury private room"),
+           "that the doghouse is free"),
+}
+#: 指示文に書く部屋の呼び名の、素のままの部屋の形（文脈つきのキー。英語はゲームの指示文の語 `a simple bunk` など）。
+#: 名前を設定で変えた部屋は、設定の名前をそのまま書く。日本語は設定の名前（素なら原文と同じ字）。
+INN_ROOM_WORDS = {"kennel": i18n.mark("犬小屋", _ctx="指示文"), "simple": i18n.mark("簡易寝台", _ctx="指示文"),
+                  "private": i18n.mark("個室", _ctx="指示文"), "luxury": i18n.mark("高級個室", _ctx="指示文")}
 
 # 宿泊のたびに宿の主の `life_log` へ入る記録（exe の定数と `out/npc_memory.log` の実物）。
 # `〈生活の記憶〉<主人公>を高級個室に1ヵ月間宿泊させた。\n`
@@ -223,6 +265,9 @@ KEEPER_MEMORY_RE = re.compile(
     r"(〈生活の記憶〉.*?を)(犬小屋|簡易寝台|個室|高級個室)に(\d+ヵ月間)宿泊させた")
 # 主人公の活動の記録の印（`〈生活の記憶〉…しばらく休暇をとり`、`<生活の記憶>…自己鍛錬に費やした`）。
 KEEPER_MEMORY_MARK = "生活の記憶"
+# 日本語でない世界で組み直す宿の主の記録（`mark` は印のゲームの訳）。ゲームはこの記録の部屋の名前だけを訳して書き、
+# `KEEPER_MEMORY_RE` に合わない（英語の世界では `〈生活の記憶〉…をPrivate Roomに1ヵ月間宿泊させた。`。GAME.md §2.17）。
+KEEPER_RECORD_TEXT = i18n.mark("〈{mark}〉{name}を{room}に{length}宿泊させた。")
 
 # 週単位の日数の予算を数える宿泊のマネージャ（すべて targets.txt の実在クラス）。
 # `VacationStartManager` は自前の窓（宿代）で数えるのでここには入れない。
@@ -235,6 +280,8 @@ STAY_WINDOW_MANAGERS = (
     "VacationBeggingManager",
     "VacationEndManager",
 )
+#: そのうちローダの窓口 `stays` が包むもの（`REST` / `END`）。残りはこの MOD が自分で包む。
+STAY_GATED_MANAGERS = ("VacationRestManager", "VacationEndManager")
 
 #: 設定のテンプレートを埋める（知らない変数名は残し、通貨の表記を今の表記へ直す）。
 #: ローダの語彙（`314_` / `315_` / `332_` で共有）。
@@ -285,6 +332,68 @@ def compute_stay(choice, age, scaling):
             "length": "{}ヵ月".format(count)}
 
 
+def shown_length(length):
+    """`compute_stay` の `length`（`2週間` / `4ヵ月`）を画面の言語の呼び名にする。
+
+    日本語では同じ文字列が返る。形が違えばそのまま返す。
+    """
+    match = LENGTH_RE.match(str(length))
+    if match is None:
+        return length
+    count = int(match.group(1))
+    if count == 1:
+        return t(WEEK_TEXT if match.group(2) == "週間" else MONTH_TEXT)
+    return t(WEEKS_TEXT if match.group(2) == "週間" else MONTHS_TEXT, n=count)
+
+
+def prompt_length(length, lang=None):
+    """`compute_stay` の `length` を、LLM へ出ていく本文の言語 `lang`（省けばプロンプトの言語）の呼び名にする。
+
+    日本語と、形の違う値はそのまま返す。ほかの言語は `lang/<言語>.json`（表に無い言語は英語。TECH.md §5.17）。
+    """
+    lang = lang or llm.prompt_language()
+    match = LENGTH_RE.match(str(length))
+    if lang == "ja" or match is None:
+        return length
+    count = int(match.group(1))
+    if count == 1:
+        return t(WEEK_TEXT if match.group(2) == "週間" else MONTH_TEXT, _lang=lang)
+    return t(WEEKS_TEXT if match.group(2) == "週間" else MONTHS_TEXT, n=count, _lang=lang)
+
+
+def is_stay_text(text):
+    """本文の1行が「Nヵ月泊まることにした。」か。日本語の文は手掛かりの語で、訳した文はゲームの訳の表の形で見る。"""
+    if not isinstance(text, str):
+        return False
+    if STAY_TEXT_MARK in text:
+        return True
+    return any(regex.search(text) for regex in i18n.game_patterns(STAY_TEXT_PATTERN))
+
+
+def is_life_memory(content):
+    """主人公の記録が `生活の記憶` の印を持つか（ゲームの訳の表に訳があればその字でも見る。TECH.md §5.17）。"""
+    text = str(content)
+    return any(mark in text for mark in i18n.game_forms(KEEPER_MEMORY_MARK))
+
+
+def stay_button_text(length, months):
+    """宿泊期間のボタンの字。設定が既定の形なら画面の言語で引く。"""
+    template = str(STAY_BUTTON)
+    if template == DEFAULT_STAY_BUTTON_TEXT:
+        return fmt(t(DEFAULT_STAY_BUTTON_TEXT), length=shown_length(length), months=months)
+    return fmt(template, length=length, months=months)
+
+
+def stay_text_for(length):
+    """「Nヵ月泊まることにした。」の置き換えの字。設定が既定の形なら画面の言語で引く。空ならゲームのまま。"""
+    template = str(STAY_TEXT)
+    if not template:
+        return ""
+    if template == DEFAULT_STAY_TEXT_TEXT:
+        return fmt(t(DEFAULT_STAY_TEXT_TEXT), length=shown_length(length))
+    return fmt(template, length=length)
+
+
 def room_conf(slot):
     """その部屋の設定値。"""
     return {
@@ -329,8 +438,12 @@ def apply(ctx):
             # 1バイトも触らない）。
             "depth": 0,
             "age_warned": False,
+            # 日数の予算が無いまま始まった活動の窓（宿泊の途中のセーブを読み込んだ回）で、
+            # 文の書き替えにだけ使う期間（"1週間" など）。窓を全部閉じたら None。
+            "wording": None,
         }
         setattr(sys, STATE_STORE_ATTR, state)
+    state.setdefault("wording", None)   # 前の版の控えが `sys` に残っていても落ちない
 
     def slot_of_quality(quality):
         """部屋を見分ける。当たらなければ None（＝答えない）。
@@ -359,8 +472,8 @@ def apply(ctx):
     # 置くのは**関数**で、値ではない。年齢で変わるうえ、
     # 設定を変えたときに置き直す責任を読む側に持たせないため。
     # 「デフォルト」では None を返し、窓口がゲームの式へ落とす。
-    # `ctx.mod_dir` はフックの中では読めない（apply() の間だけ）ので、ここで控える。
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "vacation_custom"
+    # `ctx.mod_name` はフックの中では読めない（apply() の間だけ）ので、ここで控える。
+    owner = ctx.mod_name or "vacation_custom"
     durations.declare(durations.INN_STAY, stay_for, owner=owner, write=write)
 
     # 宿代も同じ約束でローダの窓口へ置く（`prices`）。
@@ -381,42 +494,37 @@ def apply(ctx):
     prices.install_inn(ctx, write)
 
     # ============================================================ ボタンの表示
-    def relabel_stay(entry, stay):
-        """`宿泊する(3ヵ月)` のボタン。期間を変えたときだけ書き直す。
+    noted = {"label": None}
 
-        出す期間は加算後の実値（`compute_stay` の `length`）で、
-        押したときに `period_months` へ渡す値と同じ計算から出ている。
-        月単位でゲームの月数と同じになったときは new == old で素通りする。
+    def offer(app, view):
+        """`宿泊する(3ヵ月)` のボタンを今の期間の文言で出す（窓口 `choices` の `offer`。組み直しのたびに呼ばれる）。
+
+        ゲームのボタンは書き換えず、同じ spec の写し（`replace`）を出す。押下はゲームへ流す（`on_press` 無し）。
+        保存の間は窓口が写しを外すので、セーブにはゲームの文言が残る（TECH.md §3.3.14 の宣言型の口）。
+        出す期間は加算後の実値（`compute_stay` の `length`）で、押したときに `period_months` へ渡す値と同じ計算から出ている。
+        月単位でゲームの月数と同じになったときは文言が変わらないので出さない。
         """
-        old = entry.get("text") or ""
-        new = fmt(STAY_BUTTON, length=stay["length"], months=stay["months"])
-        if new != old:
-            entry["text"] = new
-            write("label: {!r} -> {!r} (stay {})".format(old, new,
-                                                         stay["length"]))
+        out, stay = [], None
+        for entry in view.buttons:
+            if not isinstance(entry, dict) or ui.spec_cls_name(entry) != "DisplayVacationChoice":
+                continue
+            if stay is None:
+                stay = stay_for(app) or ()
+            if not stay:
+                break
+            old = entry.get("text") or ""
+            # 出すかどうかは原文の形でゲームの字と比べる（画面の言語で判断を変えない）。
+            new = fmt(STAY_BUTTON, length=stay["length"], months=stay["months"])
+            if new != old:
+                label = stay_button_text(stay["length"], stay["months"])
+                out.append(choices.Choice(label, base=entry, replace=True))
+                if noted["label"] != (old, label):
+                    noted["label"] = (old, label)
+                    write("label: {!r} -> {!r} (stay {})".format(old, label, stay["length"]))
+        return out
 
-    def refresh_buttons(self, _buttons):
-        """ボタンが描かれる直前の1か所で、宿泊の期間のラベルだけ書き直す（部屋のボタンは関所）。
-
-        spec で名指しして触るので、宿と無関係な画面では辞書引きだけで素通りする。
-        """
-        try:
-            buttons = getattr(self, "buttons", None)
-            if isinstance(buttons, (list, tuple)):
-                stay = None
-                for entry in buttons:
-                    if not isinstance(entry, dict):
-                        continue
-                    if ui.spec_cls_name(entry) == "DisplayVacationChoice":
-                        if stay is None:
-                            stay = stay_for(self) or ()
-                        if stay:
-                            relabel_stay(entry, stay)
-        except Exception:
-            ctx.log_exc("vacation custom: cannot relabel the buttons")
-
-    # 選択肢はローダの窓口 `choices`（TECH.md §3.3.14）に預ける。
-    choices.provide(ctx, screen, refresh=refresh_buttons)
+    # 選択肢はローダの窓口 `choices`（TECH.md §3.3.14 の宣言型の口）に預ける。例外は窓口が捕まえて記録する。
+    choices.provide(ctx, screen, offer=offer)
 
     # ============================================================ 宿泊期間
     @ctx.wrap("__main__:DisplayVacationChoice.__init__", required=False, safe=True)
@@ -452,23 +560,8 @@ def apply(ctx):
         return orig(self, *args, **kwargs)
 
     # ============================================================ 宿代と予算
-    @ctx.wrap("__main__:VacationStartManager.__init__", required=False, safe=True)
-    def start_init(orig, self, *args, **kwargs):
-        """`execute` には引数が来ないので、月数と部屋をここで自分に控える。
-
-        自分専用の属性名で持つだけで、ゲームのデータには何も書かない（マネージャはセーブに入らない。セーブに入るのは
-        PhaseSpec のほう）。
-        """
-        result = orig(self, *args, **kwargs)
-        try:
-            # (app, months, quality)。受け取った形のまま渡し、ここでは読むだけ。
-            months = frames.arg(args, kwargs, "months", 1)
-            quality = frames.arg(args, kwargs, "quality", 2)
-            self._mod_vacation_custom = {"months": str(months),
-                                         "quality": str(quality)}
-        except Exception:
-            pass
-        return result
+    # `execute` には月数と部屋が来ない。ローダの窓口 `stays` が `VacationStartManager.__init__` から控えて
+    # `call.months` / `call.quality` で渡す（TECH.md §3.3.21）。
 
     # ------------------------------------------------ 宿の主の記録
     def keeper_memory_mark(app):
@@ -476,7 +569,7 @@ def apply(ctx):
         if not LLM_STAY_WORDING:
             return None
         try:
-            location = getattr(getattr(app, "player", None), "location", None)
+            location = ui.current_facility(app)     # ロード直後の施設 id の文字列も引き当てる
             keeper = ui.character_of(app, getattr(location, "owner", None))
             logs = getattr(keeper, "life_log", None)
             if not isinstance(logs, list):
@@ -485,6 +578,15 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("vacation custom: cannot read the keeper's memory")
             return None
+
+    def keeper_record(app, slot, length, lang):
+        """日本語でない世界の、宿の主の記録の1行（世界の言語 `lang`）。主人公の名前か部屋が読めなければ None。"""
+        name = getattr(getattr(app, "player", None), "name", None)
+        if not isinstance(name, str) or not name or slot not in GAME_NAMES:
+            return None
+        room = room_conf(slot)["name"] if name_changed(slot) else i18n.game(GAME_NAMES[slot])
+        return t(KEEPER_RECORD_TEXT, _lang=lang, mark=i18n.game(KEEPER_MEMORY_MARK), name=name, room=room,
+                 length=prompt_length(length, lang)) + "\n"
 
     def correct_memory_range(entry, days, today):
         """週単位の記録の日付の範囲を実際の日数へ縮める。
@@ -518,10 +620,22 @@ def apply(ctx):
                 return "{}{}に{}宿泊させた".format(
                     match.group(1), room_conf(names[match.group(2)])["name"], length)
 
+            world = i18n.context().world
             for entry in added:
                 content = entry.get("content") if isinstance(entry, dict) else None
-                if not isinstance(content, str) or KEEPER_MEMORY_RE.search(content) is None:
+                if not isinstance(content, str):
                     continue
+                if KEEPER_MEMORY_RE.search(content) is None:
+                    # 日本語でない世界は、週単位の宿泊の記録を実際の値で組み直す（`151_` が先に訳していても同じ）
+                    rebuilt = None
+                    if world != "ja" and block is not None and is_life_memory(content):
+                        rebuilt = keeper_record(app, mark.get("slot"), block["length"], world)
+                    if rebuilt is None:
+                        continue
+                    correct_memory_range(entry, int(block["days"]), ui.game_day(app))
+                    entry["content"] = rebuilt
+                    write("memory: {!r} {}-{}".format(rebuilt.strip(), entry.get("day_start"), entry.get("day_end")))
+                    return
                 replaced = KEEPER_MEMORY_RE.sub(reword, content)
                 if block is not None:
                     correct_memory_range(entry, int(block["days"]), ui.game_day(app))
@@ -550,33 +664,27 @@ def apply(ctx):
         try:
             logs = getattr(getattr(app, "player", None), "life_log", None)
             for entry in logs[size:] if isinstance(logs, list) else ():
-                if isinstance(entry, dict) and KEEPER_MEMORY_MARK in str(entry.get("content")):
+                if isinstance(entry, dict) and is_life_memory(entry.get("content")):
                     correct_memory_range(entry, int(block["days"]), ui.game_day(app))
                     write("memory: player {!r} {}-{}".format(
                         str(entry.get("content")).strip(), entry.get("day_start"), entry.get("day_end")))
         except Exception:
             ctx.log_exc("vacation custom: cannot correct the player's memory")
 
-    @ctx.wrap("__main__:VacationStartManager.execute", required=False)
-    def start_execute(orig, self, *args, **kwargs):
-        """宿泊の開始の間だけ窓を開け、週単位の予算を積み直す（宿代は関所が持つ）。
+    def start_before(call):
+        """宿泊の開始の間だけ窓を開け、週単位の予算を積み直す（宿代は関所が持つ。窓口 `stays` の `START` の前）。
 
         連泊（`まだ宿泊する`）も同じ窓を通るので、週単位の予算も積み直る。
-        抜けるときに、ゲームが宿の主へ書いた記録を実際の値へ直す。
+        戻り値（宿の主の記録の控え）は `start_after` に `call.memo` で渡る。
         """
-        app = getattr(self, "app", None) or ui.find_app()
-        info = getattr(self, "_mod_vacation_custom", None) or {}
+        app = call.app
         # ---- 週単位の予算。ゲームに渡した月数（=1）の宿泊にだけ積む。
         #      設定を途中で変えた・素の宿泊が進行中、という月数が合わない
         #      宿泊では積まない（文言も日数もゲームのまま）。
         try:
             stay = stay_for(app)
-            try:
-                months = int(str(info.get("months")))
-            except (TypeError, ValueError):
-                months = None
             if stay is not None and stay["days"] is not None \
-                    and months == stay["months"]:
+                    and call.months == stay["months"]:
                 state["block"] = {"left": int(stay["days"]), "spent": 0,
                                   "days": int(stay["days"]),
                                   "length": stay["length"],
@@ -584,44 +692,88 @@ def apply(ctx):
                                   # 「先に始まった事情が決める」で使う）。
                                   "since": time.time()}
                 write("stay: block of {} day(s) for {} (quality {!r})".format(
-                    stay["days"], stay["length"], info.get("quality")))
+                    stay["days"], stay["length"], call.quality))
             else:
                 state["block"] = None
         except Exception:
             ctx.log_exc("vacation custom: cannot open the day budget")
             state["block"] = None
         memory = keeper_memory_mark(app)
+        if memory is not None:
+            memory["slot"] = GAME_QUALITIES.get(call.quality)
         state["depth"] += 1
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            state["depth"] -= 1
-            correct_keeper_memory(app, memory)
+        return memory
+
+    def start_after(call):
+        """抜けるときに、ゲームが宿の主へ書いた記録を実際の値へ直す（元の処理が投げても来る）。"""
+        state["depth"] -= 1
+        correct_keeper_memory(call.app, call.memo)
+
+    stays.on(owner, ctx, (stays.START,), before=start_before, after=start_after, always=True, write=write)
 
     # ------------------------------------------------ 週単位の予算が効く窓
+    def wording_for(app, months):
+        """日数の予算が無い活動の窓で、文の書き替えに使う期間。週単位でなければ None。
+
+        宿泊の途中のセーブを読み込むと、宿泊の開始を通らずに活動を選べる。
+        そのときゲームのプロンプトは「数ヵ月」のままなので、設定の期間を文にだけ当てる。
+        活動に渡った月数が読めて、設定の月数（週単位は 1）と違う宿泊には当てない（予算と同じ条件）。
+        """
+        stay = stay_for(app)
+        if stay is None or stay["days"] is None:
+            return None
+        if months is not None and months != stay["months"]:
+            return None
+        return stay["length"]
+
+    def window_open(app, months=None):
+        """宿泊の各段の間だけ窓を開ける。日数の予算はこの窓の中だけ。主人公の記録の控えを返す。"""
+        memory = player_memory_mark(app)
+        if state["block"] is None and state["depth"] <= 0:
+            try:
+                state["wording"] = wording_for(app, months)
+            except Exception:
+                ctx.log_exc("vacation custom: cannot decide the wording of a stay under way")
+                state["wording"] = None
+            if state["wording"]:
+                write("stay: no day budget (a stay under way at loading?); "
+                      "the wording only uses {}".format(state["wording"]))
+        state["depth"] += 1
+        return memory
+
+    def window_close(app, memory, ended):
+        state["depth"] -= 1
+        if state["depth"] <= 0:
+            state["wording"] = None
+        correct_player_memory(app, memory)
+        if ended:
+            block = state["block"]
+            state["block"] = None
+            if block is not None and block["spent"] == 0:
+                write("WARN stay: the {} block ended with no "
+                      "elapse_days call; this build may not elapse "
+                      "the stay through elapse_days -- run "
+                      "218_probe_vacation".format(block["length"]))
+
+    # 休養と終わりはローダの窓口 `stays`（`REST` / `END`）。元の処理が投げても窓を閉じる（always）。
+    stays.on(owner, ctx, (stays.REST, stays.END), before=lambda call: window_open(call.app, call.months),
+             after=lambda call: window_close(call.app, call.memo, call.kind == stays.END),
+             always=True, write=write)
+
+    # 窓口の無い段（鍛錬・労働・交流・物乞い）は自分で包む。
     def install_stay_window(cls_name):
         @ctx.wrap("__main__:{}.execute".format(cls_name), required=False)
         def stay_window(orig, self, *args, **kwargs):
-            """宿泊の各段の間だけ窓を開ける。日数の予算はこの窓の中だけ。"""
             app = getattr(self, "app", None) or ui.find_app()
-            memory = player_memory_mark(app)
-            state["depth"] += 1
+            memory = window_open(app, stays.terms_of(self)[0])
             try:
                 return orig(self, *args, **kwargs)
             finally:
-                state["depth"] -= 1
-                correct_player_memory(app, memory)
-                if cls_name == "VacationEndManager":
-                    block = state["block"]
-                    state["block"] = None
-                    if block is not None and block["spent"] == 0:
-                        write("WARN stay: the {} block ended with no "
-                              "elapse_days call; this build may not elapse "
-                              "the stay through elapse_days -- run "
-                              "218_probe_vacation".format(block["length"]))
+                window_close(app, memory, False)
 
     for name in STAY_WINDOW_MANAGERS:
-        install_stay_window(name)
+        if name not in STAY_GATED_MANAGERS:
+            install_stay_window(name)
 
     # `elapse_days` はこちらでは包まない。包むのはローダの関所1枚だけで、
     # ここは「この宿泊であと何日進めてよいか」を答える側に回る（TECH.md §3.3.3）。
@@ -647,34 +799,36 @@ def apply(ctx):
     durations.claim_days(owner, days_wish, note=days_note, write=write)
     durations.install(ctx, write)
 
-    @ctx.wrap("__main__:InstantaleApp.add_text", required=False)
-    def add_text(orig, self, *args, **kwargs):
-        """週単位のときだけ「1ヵ月泊まることにした。」を実際の期間に直す。
+    def stay_length():
+        """いまの窓で文に当てる期間。日数の予算があればその期間、無ければ読み込んだ宿泊の期間。窓の外は None。"""
+        if state["depth"] <= 0:
+            return None
+        block = state["block"]
+        return block["length"] if block is not None else state.get("wording")
+
+    def stay_text(context, app):
+        """週単位のときだけ「1ヵ月泊まることにした。」を実際の期間に直す（ローダの窓口 `text_filters`）。
 
         窓の中で、名指しの手掛かりに当たった文言だけ。
+        英語のゲームでは訳した文（`You decided to stay for 1 months.`）が届くので、ゲームの訳の表の形でも見る。
         テンプレートが空ならゲームのまま。
         月単位はゲームが正しい月数を言うので触らない。
         """
-        try:
-            block = state["block"]
-            if block is not None and state["depth"] > 0:
-                context = frames.arg(args, kwargs, "context", 0)
-                template = str(STAY_TEXT)
-                if isinstance(context, str) and STAY_TEXT_MARK in context and template:
-                    replaced = fmt(template, length=block["length"])
-                    if replaced != context:
-                        write("text: {!r} -> {!r}".format(context, replaced))
-                        args, kwargs, _ = frames.replace_arg(args, kwargs, "context", 0, replaced)
-        except Exception:
-            ctx.log_exc("vacation custom: cannot reword the stay text")
-        return orig(self, *args, **kwargs)
+        length = stay_length()
+        if not length:
+            return None
+        if is_stay_text(context) and str(STAY_TEXT):
+            replaced = stay_text_for(length)
+            if replaced != context:
+                write("text: {!r} -> {!r}".format(context, replaced))
+                return replaced
+        return None
+
+    text_filters.on(owner, ctx, stay_text, write=write)
 
     # ================================================ LLM へ出ていく文の月数
-    def rewrite_outgoing(texts, site):
-        """週単位の宿泊の間だけ、出ていく本文の月数を実際の期間に直す。
-
-        ここが持つのは何をどう書き換えるかだけ。
-        仕掛け先の選択と「1回の推論で1回だけ」はローダ側（`llm.wrap_outgoing`）が持つ。
+    def reword_months(p):
+        """週単位の宿泊の間だけ、ゲームの頼みの本文の月数を実際の期間に直す（ローダの窓口 `prompts.window` の後の段）。
 
         窓（`state["depth"]`）はわざとスレッドをまたぐ形にしてある。
         宿泊の `execute` はワーカースレッドで走り、
@@ -683,36 +837,43 @@ def apply(ctx):
         またいだぶん無関係な推論に当たりうるが、
         錨が `の宿泊` / `の滞在` なので実害は無い。
 
-        書き換えに失敗しても本文はそのまま送られる（ローダが握る）。
+        書き換えに失敗しても本文はそのまま送られる（窓口が握る）。
         描写の月数がずれるだけで、遊びは止めないほうがよい。
         """
-        block = state["block"]
-        if block is None or state["depth"] <= 0:
-            return None
-        result, changed = [], False
-        for content in texts:
-            new = PROMPT_MONTHS_RE.sub(block["length"], content)
+        length = stay_length()
+        if not length:
+            return
+        # 錨と期間の呼び名はこの頼みのプロンプトの言語で選ぶ（行の無い言語は英語。TECH.md §5.17・§5.18）。
+        pattern = t.pick(PROMPT_MONTHS_PATTERNS, _lang=p.lang)
+        marks = t.pick(PROMPT_MISS_MARKS_BY_LANG, _lang=p.lang)
+        said = prompt_length(length, p.lang)
+        site = p.manager
+
+        def reword(content):
+            new = pattern.sub(said, content)
             if new != content:
-                changed = True
-                write("prompt at {}: months -> {}".format(site, block["length"]))
-            elif any(mark in content for mark in PROMPT_MISS_MARKS):
-                # 活動ごとの実文言はまだ全部読めていない。
-                # 当たらなかった側を実機から拾えるよう、
-                # その一節だけ残す（前後 40 字）。
-                for mark in PROMPT_MISS_MARKS:
-                    at = content.find(mark)
-                    if at >= 0:
-                        write("prompt at {} kept as is: ...{}...".format(
-                            site, content[max(0, at - 40):at + 40]))
-                        break
-            result.append(new)
-        return result if changed else None
+                write("prompt at {}: months -> {}".format(site, said))
+                return new
+            # 活動ごとの実文言はまだ全部読めていない。
+            # 当たらなかった側を実機から拾えるよう、
+            # その一節だけ残す（前後 40 字）。
+            for mark in marks:
+                at = content.find(mark)
+                if at >= 0:
+                    write("prompt at {} kept as is: ...{}...".format(
+                        site, content[max(0, at - 40):at + 40]))
+                    break
+            return None
+
+        p.each(reword)
 
     if LLM_STAY_WORDING:
         # 週単位を選んでいなくても仕掛けておく（設定は遊んでいる最中に変わりうる）。
-        # 窓の外・月単位では `rewrite_outgoing` が即 None を返すので、
-        # 他の推論の邪魔はしない。
-        llm.wrap_outgoing(ctx, rewrite_outgoing, label="vacation custom")
+        # 窓の外・月単位では `reword_months` が即返るので、他の推論の邪魔はしない。
+        # 宿泊の描写の頼みはどれもゲームの送り口（`llm.MANAGER_SEND_TARGETS` の `llm_manager`）を通る。
+        # 前の版は `llm.wrap_outgoing` で、窓口の書き換えの後に本文を書き換えていた。同じ並びになるよう後の段（`late`）に置く。
+        months = prompts.window(owner, ctx, None, write=write, late=True)
+        months.edit(reword_months)
 
     # ================================================ 宿の主への指示文
     def room_words(app, slot, quality):
@@ -721,91 +882,85 @@ def apply(ctx):
         price = prices.inn_room(app, quality, write=write)
         return conf["name"], conf["price"] if price is None else price
 
+    def inn_language(text):
+        """指示文の言語（`INN_TERMS_ROWS` の目印が在る最初の言語）。宿の主の文でなければ None。"""
+        for lang, row in INN_TERMS_ROWS.items():
+            if row[0] in text:
+                return lang
+        return None
+
+    def inn_room_name(slot, lang):
+        """指示文に書く部屋の呼び名。素のままの名前なら言語 `lang` の指示文の語、変えた名前は設定のまま。"""
+        if lang == "ja" or name_changed(slot):
+            return room_conf(slot)["name"]
+        return t(INN_ROOM_WORDS[slot], _ctx="指示文", _lang=lang)
+
     def reword_inn_terms(app, text):
         """指示文の期間・部屋の名前・宿代を今の値にする。宿の主の文でなければそのまま返す。
 
+        文の言語は目印で見分け、書き換える一文もその言語で書く（日本語の文なら前と同じ字）。
         素の設定なら同じ文ができるので、何も変わらない。
         """
-        if not isinstance(text, str) or INN_TERMS_MARK not in text:
+        if not isinstance(text, str):
             return text
-        match = INN_TERMS_RE.search(text)
+        lang = inn_language(text)
+        if lang is None:
+            return text
+        mark, terms_re, kennel_source = INN_TERMS_ROWS[lang]
+        match = terms_re.search(text)
         if match is None:
             if not state.get("terms_missed"):
                 state["terms_missed"] = True
                 write("WARN keeper: the inn terms did not match: ...{}...".format(
-                    text[text.find(INN_TERMS_MARK):][:120]))
+                    text[text.find(mark):][:120]))
             return text
         stay = stay_for(app)
-        simple, simple_price = room_words(app, "simple", "bunk")
-        private, private_price = room_words(app, "private", "private_room")
-        luxury, luxury_price = room_words(app, "luxury", "luxury_suite")
-        terms = fmt(INN_TERMS, length=stay["length"] if stay else "{}ヵ月".format(match.group(1)),
-                    simple=simple, simple_price=simple_price,
-                    private=private, private_price=private_price,
-                    luxury=luxury, luxury_price=luxury_price)
-        kennel, kennel_price = room_words(app, "kennel", "kennel")
-        kennel_text = (fmt(INN_KENNEL_PAID, name=kennel, price=kennel_price) if kennel_price
-                       else fmt(INN_KENNEL_FREE, name=kennel))
-        return (text[:match.start()] + terms + text[match.end():]).replace(INN_KENNEL_TEXT, kennel_text)
+        _simple, simple_price = room_words(app, "simple", "bunk")
+        _private, private_price = room_words(app, "private", "private_room")
+        _luxury, luxury_price = room_words(app, "luxury", "luxury_suite")
+        if stay:
+            length = prompt_length(stay["length"], lang)
+        elif lang == "ja":
+            length = "{}ヵ月".format(match.group(1))
+        else:
+            length = match.group(1)         # 素の期間はゲームの文の語のまま（`3 months`）
+        terms = fmt(t(INN_TERMS, _lang=lang), length=length,
+                    simple=inn_room_name("simple", lang), simple_price=simple_price,
+                    private=inn_room_name("private", lang), private_price=private_price,
+                    luxury=inn_room_name("luxury", lang), luxury_price=luxury_price)
+        kennel_price = room_words(app, "kennel", "kennel")[1]
+        kennel = inn_room_name("kennel", lang)
+        kennel_text = (fmt(t(INN_KENNEL_PAID, _lang=lang), name=kennel, price=kennel_price) if kennel_price
+                       else fmt(t(INN_KENNEL_FREE, _lang=lang), name=kennel))
+        return (text[:match.start()] + terms + text[match.end():]).replace(kennel_source, kennel_text)
 
-    def install_keeper_talk(target, text_at):
-        @ctx.wrap(target, required=False, safe=True)
-        def keeper_talk(orig, *args, **kwargs):
-            """指示文の差し替えは来た側（位置かキーワード）に合わせる。"""
-            try:
-                text = frames.arg(args, kwargs, "response_prompt_instruction", text_at)
-                new = reword_inn_terms(ui.find_app(), text)
-                if new != text:
-                    args, kwargs, _ = frames.replace_arg(
-                        args, kwargs, "response_prompt_instruction", text_at, new)
-                    write("keeper: the inn terms were reworded for {}".format(target.rsplit(":", 1)[1]))
-            except Exception:
-                ctx.log_exc("vacation custom: cannot reword the inn terms")
-            return orig(*args, **kwargs)
-        return keeper_talk
+    def keeper_talk(info):
+        """宿の主との会話の指示文を今の値にする（ローダの `modnpc` の `prompt`。誰と話していても呼ばれる）。
+
+        引数は窓口が名前で渡すので、位置かキーワードかを見分けなくてよい。
+        """
+        site, args = info.get("site"), info.get("args")
+        if site not in KEEPER_TALK_SITES or not isinstance(args, dict):
+            return
+        try:
+            text = args.get("response_prompt_instruction")
+            new = reword_inn_terms(info.get("app") or ui.find_app(), text)
+            if new != text:
+                args["response_prompt_instruction"] = new
+                write("keeper: the inn terms were reworded for {}".format(site))
+        except Exception:
+            ctx.log_exc("vacation custom: cannot reword the inn terms")
 
     if LLM_STAY_WORDING:
-        for target, text_at in KEEPER_TALK_TARGETS:
-            install_keeper_talk(target, text_at)
+        modnpc.install(ctx, write=write)
+        modnpc.register(owner, modnpc.ANY, prompt=keeper_talk, write=write)
+    elif modnpc.ANY in modnpc.entries(owner):
+        # 登録簿は注入をまたいで残るので、設定を切った回は前の注入の層を外す。
+        # 自分の層が無い回は呼ばない（`unregister` は自分の層が無くても、ほかの MOD の層があれば「外した」と記録に書くため）。
+        modnpc.unregister(owner, modnpc.ANY, write=write)
 
-    # ------------------------------------------------------------ 自己検証
-    # 実経路は宿に泊まるまで通らない。
-    # ラベルの読み書きと期間の計算だけは作ったデータで先に確かめておく（`314_` と同じ方針）。
-    # 通貨の表記は `130_` が差し替えていることがあるので、
-    # 見本のほうも同じ表記へ通してから突き合わせる。
-    parsed = ui.parse_coin(ui.rewrite_coins("個室(1,000G)"))
-    # テンプレートは既定の形を直に書く（`ROOM_BUTTON` は GUI で変えられるので、
-    # 設定を通すと変えた回に期待値とずれる）。
-    sample = fmt("{name}({price}G)", name="大部屋", price=30)
-    room_label = ui.rewrite_coins("大部屋(30G)")
-    survives = fmt("{name}と{typo}", name="個室")
-    def stay_field(choice, age, scaling, key):
-        stay = compute_stay(choice, age, scaling)
-        return None if stay is None else stay.get(key)
-
-    stays = (
-        compute_stay("デフォルト", 55, True) is None,
-        compute_stay("1週間", 25, True) == {"unit": "week", "count": 1,
-                                            "months": 1, "days": 7,
-                                            "length": "1週間"},
-        stay_field("1週間", 35, True, "length") == "2週間",
-        stay_field("2週間", 55, True, "days") == 28,      # 2+3 → 上限4週間
-        stay_field("1ヵ月", 42, True, "months") == 3,
-        stay_field("3ヵ月", 47, True, "months") == 5,
-        stay_field("4ヵ月", 61, True, "months") == 6,     # 4+3 → 上限6ヵ月
-        stay_field("6ヵ月", 20, True, "months") == 6,
-        stay_field("2週間", 55, False, "days") == 14,     # 加算OFF
-        stay_field("1週間", None, True, "days") == 7,     # 年齢が読めない
-        parse_age("28歳") == 28 and parse_age(None) is None,
-    )
-    if parsed == 1000 and sample == room_label \
-            and survives == "個室と{typo}" and all(stays):
-        ctx.log("verified: reads prices from labels, formats templates, and "
-                "computes the stay lengths with the age bonus")
-    else:
-        ctx.log("VERIFY FAILED: parsed={!r} sample={!r} survives={!r} "
-                "stays={!r}".format(parsed, sample, survives, stays),
-                level="ERROR")
+    # ラベルの読み書きと期間の計算の確かめは固定の入力なので tools/tests/test_vacation_custom.py にある（TECH.md §6.1）。
+    # ここに残すのは設定で変わる確かめだけ。
     if str(STAY_LENGTH).strip() not in STAY_CHOICES:
         ctx.log("STAY_LENGTH={!r} is not one of {}; staying with the game's "
                 "own period".format(STAY_LENGTH, "/".join(STAY_CHOICES)),

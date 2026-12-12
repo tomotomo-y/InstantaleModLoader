@@ -40,6 +40,8 @@ import contextlib
 import sys
 import threading
 
+from . import alive, state
+
 STORE_ATTR = "_instantale_save_lookup"
 ATTR = "world_dict"
 SAVE_ATTR = "save_data_dict"
@@ -52,22 +54,8 @@ WORLD_FILE_PREFIX = "world_data"
 
 
 def _store():
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"covers": {}, "depth": 0, "real": None, "swapped": None,
-                 "lock": threading.RLock(), "guarded": 0, "errors": []}
-        setattr(sys, STORE_ATTR, store)
-    return store
-
-
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
+    return state.process_store(STORE_ATTR, {"covers": {}, "depth": 0, "real": None, "swapped": None,
+                                            "lock": threading.RLock(), "guarded": 0, "errors": []})
 
 
 # ---------------------------------------------------------------- 名乗りと問い合わせ
@@ -111,7 +99,7 @@ def covered(site):
         return None
     owner, ctx = entry[0], entry[1]
     targets, mod = (entry[2], entry[3]) if len(entry) >= 4 else ((), owner)
-    if not _alive(ctx):
+    if not alive(ctx):
         return None
     return owner if _landed(ctx, mod, targets) else None
 

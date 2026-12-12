@@ -18,6 +18,8 @@ MOD どうしは import しない（TECH.md §3.2.3）。
 """
 import sys
 
+from . import state, window_call, window_entries, window_put
+
 STORE_ATTR = "_instantale_value_limits"
 
 #: ゲームの上限（`scripts.functions.QUEST_DIFFICULTY_VALUE_MAX`）。読めないときの値。
@@ -25,18 +27,12 @@ GAME_MAX = 76
 
 
 def _store():
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"providers": {}, "errors": []}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    return state.process_store(STORE_ATTR, {"providers": {}, "errors": []})
 
 
 def provide(owner, ctx, fn):
     """`owner` の上限を出す関数を登録する。同じ持ち主の登録は差し替える。"""
-    providers = _store()["providers"]
-    providers.pop(str(owner), None)
-    providers[str(owner)] = (ctx, fn)
+    window_put(_store()["providers"], owner, (ctx, fn))
 
 
 def withdraw(owner):
@@ -50,27 +46,14 @@ def game_max():
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else GAME_MAX
 
 
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
-
-
 def _offers():
     store = _store()
     out = []
-    for owner, (ctx, fn) in list(store["providers"].items()):
-        if not callable(fn) or not _alive(ctx):
+    for owner, (_ctx, fn) in window_entries(store["providers"]):
+        if not callable(fn):
             continue
-        try:
-            got = fn()
-        except Exception as exc:
-            store["errors"].append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
+        ok, got = window_call(store, owner, fn)
+        if not ok:
             continue
         if isinstance(got, int) and not isinstance(got, bool):
             out.append((got, owner))

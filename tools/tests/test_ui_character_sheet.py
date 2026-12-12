@@ -25,6 +25,7 @@
   スキル    … 辞書・配列・オブジェクトのどれでも名前が出る
   特性      … ゲームが空のまま置いている箱に入る（元は中央寄せ・広い余白）
   別人      … 人物欄に出ている名前が別人なら、その相手の値を出す
+  窓口      … ローダの窓口 sheet_text の項目をスキル名の後ろに並べ、説明の窓にも件を足す
 
 ゲーム側の作り（`212_probe_character_sheet` で採寸。
 窓 1920x1000）: 枠 810x497 `pos_hint {center_x:0.37, center_y:0.68}`、
@@ -281,6 +282,9 @@ class FakeCtx(object):
     STATE_DIR = os.path.normpath(
         os.path.join(HERE, os.pardir, os.pardir, "out", "test", "state"))
 
+    #: 本物の ctx.mod_name と同じく MOD のフォルダ名（窓口 `hud` に名乗る持ち主名）。
+    mod_name = os.path.basename(os.path.dirname(MOD))
+
     def __init__(self):
         self.hooks = {}
         self.messages = []
@@ -334,7 +338,14 @@ def install(mod, ctx, hud, app):
     import instantale_modloader.ui as ui_mod
     ui_mod.find_app = lambda: app
 
+    # 人物欄の開け閉めはローダの窓口 `hud` の SHEET が包む。偽の ctx は世代を持たないので、
+    # 前の install の包みを済んだものと見て立て直さないよう、窓口の控えを空にしてから当てる。
+    from instantale_modloader import hud as hud_window
+    hud_window.reset()
     mod.apply(ctx)
+    check("窓口 hud の SHEET に登録する",
+          FakeCtx.mod_name in hud_window.owners(hud_window.SHEET),
+          hud_window.owners(hud_window.SHEET))
     hook = ctx.hooks[
         "scripts.hud.new_hud:InstanTaleHUD.toggle_character_sheet_visibility"]
 
@@ -430,7 +441,8 @@ def run():
     check("リサイズで枠も変わる",
           close(layout.size[0], want[0]) and close(layout.size[1], want[1]),
           (layout.size, want))
-    check("見張りは1つだけ", len(FakeWindow.bound) == 1, len(FakeWindow.bound))
+    check("見張りは種類ごとに1つだけ（大きさ・マウス）",
+          sorted(name for name, _fn in FakeWindow.bound) == ["mouse_pos", "on_resize"], FakeWindow.bound)
     toggle()                                   # 閉じる
     FakeWindow.resize(1600, 900)
     check("閉じている間は触らない", layout.size == (0, 0), layout.size)
@@ -514,7 +526,8 @@ def run():
     ctx2, hud2 = FakeCtx(), FakeHUD()
     toggle2, _borders = install(mod, ctx2, hud2, app2)
     toggle2()
-    check("注入し直しても見張りは1つだけ", len(FakeWindow.bound) == 1, FakeWindow.bound)
+    check("注入し直しても見張りは種類ごとに1つだけ",
+          sorted(name for name, _fn in FakeWindow.bound) == ["mouse_pos", "on_resize"], FakeWindow.bound)
     text2 = "".join(box.text for box in hud2.character_sheet_layout.children
                     if "手配度" in box.text)
     check("BGM が dungeons の土地を落とす", "霧の湿地帯" not in text2, text2)
@@ -534,6 +547,75 @@ def run():
                       if box.text.startswith("スキル"))
     check("その相手の手配度を出す", "始まりの泥濘：-3" in text3, text3)
     check("その相手のスキルを出す", "影抜き" in skills3, skills3)
+    hud.visible_character_sheet_data = {"name": "名簿に居ない人"}   # ロード直後は名簿がほぼ空
+    toggle()
+    toggle()
+    skills4 = "".join(box.text for box in layout.children if box.text.startswith("スキル"))
+    check("名前が引けない相手の欄にプレイヤーのスキルを描かない（地響きの断罪はプレイヤーのもの）",
+          "地響きの断罪" not in skills4, skills4)
+    hud.visible_character_sheet_data = {"name": "カイル"}
+
+    print("\n[窓口] ほかの MOD がスキルの箱に足す項目（sheet_text）")
+    from instantale_modloader import sheet_text
+
+    class WindowCtx(object):
+        def superseded(self):
+            return False
+
+    sheet_text.reset()
+    asked = []
+
+    def fist_entry(a, character):
+        asked.append(character)
+        if character is not player:
+            return None
+        return {"line": "格闘 ★1(21/60)",
+                "detail": {"name": "格闘の熟練 ★1", "effects": ["素手の攻撃 +33"], "text": "説明"}}
+
+    sheet_text.on("353_unarmed_combat", WindowCtx(), fist_entry)
+    hud.visible_character_sheet_data = {"name": "エリス"}
+    toggle()
+    toggle()
+    skills5 = "".join(box.text for box in layout.children if box.text.startswith("スキル"))
+    check("項目の行はスキル名の後ろに並ぶ",
+          skills5.splitlines() == ["スキル:", "地響きの断罪", "格闘 ★1(21/60)"], skills5)
+    check("窓口には人物欄に出ている人物を渡す", asked and asked[-1] is player, asked)
+    hud.visible_character_sheet_data = {"name": "カイル"}
+    toggle()
+    toggle()
+    skills6 = "".join(box.text for box in layout.children if box.text.startswith("スキル"))
+    check("項目を返さない相手の箱は元のまま", skills6 == "スキル:\n影抜き", skills6)
+    nobody = FakeCharacter("ノーラ")
+    app.world.characters["72"] = nobody
+    sheet_text.on("353_unarmed_combat", WindowCtx(), lambda a, c: {"line": "格闘 ★0(0/20)"})
+    hud.visible_character_sheet_data = {"name": "ノーラ"}
+    toggle()
+    toggle()
+    skills7 = "".join(box.text for box in layout.children if box.text.startswith("スキル"))
+    check("スキルが無くても項目があれば見出しと行を出す", skills7 == "スキル:\n格闘 ★0(0/20)", skills7)
+
+    def broken(a, c):
+        raise RuntimeError("壊れた")
+
+    sheet_text.on("353_unarmed_combat", WindowCtx(), broken)
+    toggle()
+    toggle()
+    skills8 = "".join(box.text for box in layout.children if box.text.startswith("スキル"))
+    check("項目の関数が投げてもスキルの箱は塗る（空のまま）", skills8 == "" and not ctx.errors,
+          (skills8, ctx.errors[:2]))
+    rows = [{"owner": "a", "line": "格闘 ★1(21/60)",
+             "detail": {"name": "格闘の熟練 ★1", "effects": [{"text": "素手の攻撃 +33"}], "text": "説明"}},
+            {"owner": "b", "line": "剣 ★2", "detail": None}, {"owner": "c", "line": ""}]
+    check("window_lines は行のある項目の行", sheet.window_lines(rows) == ["格闘 ★1(21/60)", "剣 ★2"])
+    check("window_details は説明のある項目だけを skill_details と同じ形で",
+          sheet.window_details(rows) == [{"name": "格闘の熟練 ★1", "effects": [{"text": "素手の攻撃 +33"}],
+                                          "text": "説明"}])
+    check("説明の窓の文は名前・効果（点つき）・文の順",
+          sheet.detail_pieces(sheet.window_details(rows), {"always"})
+          == [("格闘の熟練 ★1", "name"), ("\n・素手の攻撃 +33", "effect"), ("\n説明", "text")],
+          sheet.detail_pieces(sheet.window_details(rows), {"always"}))
+    sheet_text.reset()
+    hud.visible_character_sheet_data = {"name": "カイル"}
 
     print("\n[二つ名] 評判 MOD の控えがあればレベル行に続けて出す")
     from instantale_modloader.state import playthrough_key, world_filename, world_key
@@ -604,6 +686,161 @@ def run():
           sheet.epithet_text("") == "" and sheet.epithet_text(None) == ""
           and sheet.epithet_text("竜追い") == "「竜追い」")
 
+    print("\n[マウスオーバーの説明] 特性とスキルの名前・効果・説明")
+    traits_box = hud.character_sheet_empty
+    effects_path = os.path.join(FakeCtx.STATE_DIR, sheet.TRAIT_EFFECTS_DIRNAME,
+                                world_filename(playthrough_key(app)))
+    os.makedirs(os.path.dirname(effects_path), exist_ok=True)
+    ctx.write_json(effects_path, {"display": [{"name": "不屈の闘志", "text": "体力半分以下で耐久+2"}]})
+    toggle()
+    toggle()
+    check("特質の効果の控えがあっても箱は名前だけ",
+          "不屈の闘志" in traits_box.text and "耐久+2" not in traits_box.text, traits_box.text)
+    os.remove(effects_path)
+    always = {"text": "判断+2", "condition": "always"}
+    check("効果の控えを形を決めつけずに読む（文字列だけ・つないだ1文は条件なし）",
+          sheet.trait_effect_texts({"display": [{"name": " 勘 ", "text": "判断+2"},
+                                                {"name": "癖", "text": ""}, "壊れ"]}) == {"勘": [always]}
+          and sheet.trait_effect_texts({"display": [{"name": "勘", "effects": ["判断+2"]}]}) == {"勘": [always]}
+          and sheet.trait_effect_texts(None) == {} and sheet.trait_effect_texts({"display": "x"}) == {})
+    battle = {"text": "戦闘中器用+1", "condition": "battle"}
+    check("効果ごとの並びを条件ごと読む",
+          sheet.trait_effect_texts({"display": [{"name": "勘", "text": "判断+2・戦闘中器用+1",
+                                                 "effects": [always, battle]}]}) == {"勘": [always, battle]})
+    traits = [{"name": "勘", "description": "罠に気づく。"}, {"name": "癖", "description": ""}, {"x": 1}]
+    check("特性の説明: 効果は控えのあるものだけ",
+          sheet.trait_details(traits, {"勘": [always, battle]}) == [
+              {"name": "勘", "effects": [always, battle], "text": "罠に気づく。"},
+              {"name": "癖", "effects": [], "text": ""}])
+    skills = {"斬撃": {"name": "斬撃", "description": "斬る。", "max_uses": 4, "current_uses": 2,
+                       "element": "物理"}}
+    skill_rows = sheet.skill_details(skills)
+    check("スキルの説明: 残りの使用回数と属性",
+          skill_rows[0]["effects"][0]["text"] == "使用回数 2/4・属性 物理" and skill_rows[0]["text"] == "斬る。",
+          skill_rows)
+    check("スキルの説明: 英語の属性は日本語にする",
+          sheet.skill_details({"x": {"name": "x", "element": "physical"}})[0]["effects"][0]["text"] == "属性 物理")
+    pieces = sheet.detail_pieces(sheet.trait_details(traits, {"勘": [always, battle]}), {"always"})
+    check("説明の文: 1件ごとに空行で区切り、いまの場面に無い効果は灰色",
+          pieces == [("勘", "name"), ("\n・判断+2", "effect"), ("\n・戦闘中器用+1", "inactive"),
+                     ("\n罠に気づく。", "text"), ("\n\n", None), ("癖", "name")], pieces)
+    check("説明の文: 場面に当てはまれば色を付ける",
+          ("\n・戦闘中器用+1", "effect") in sheet.detail_pieces(
+              sheet.trait_details(traits, {"勘": [battle]}), {"always", "battle"}))
+    check("説明の文: スキルの欄は行頭の印を付けない",
+          sheet.detail_pieces(skill_rows, {"always"})[1] == ("\n使用回数 2/4・属性 物理", "effect"))
+    check("説明の窓: マウスの右下、はみ出せば左・上へ",
+          sheet.detail_pos((100, 500), (300, 200), (1920, 1000), 16) == (116, 284)
+          and sheet.detail_pos((1800, 100), (300, 200), (1920, 1000), 16) == (1484, 116))
+    check("特性の効果の経路で例外を出していない", not ctx.errors, ctx.errors[:2])
+
+    print("\n[健康状態] 部位と段階を日本語で並べ、下がった能力値は説明の窓に出す")
+    health = hud.character_sheet_health_condition
+    fine = "健康状態:\n特に問題はない。"
+    check("怪我が無ければゲームの文のまま", health.text == fine, health.text)
+    intact = {"injury": 0, "stage": "intact", "state": "", "description": ""}
+    player.body_parts = {part: dict(intact) for part in ("head", "body", "arms", "legs", "organs", "sanity")}
+    player.body_parts["body"].update({"injury": 12, "stage": "hurt"})
+    player.body_parts["arms"].update({"injury": 35, "stage": "damaged"})
+    player.original_ability_scores = {"strength": 30, "dexterity": 30, "constitution": 30,
+                                      "intelligence": 16, "wisdom": 22, "charisma": 30}
+    player.ability_scores = dict(player.original_ability_scores, strength=28, dexterity=26, constitution=28)
+    health.text = "健康状態:\nbody: hurt, arms: damaged, "       # ゲームが開くたびに書く文
+    toggle()
+    toggle()
+    check("部位ごとに1行、日本語で書く", health.text == "健康状態:\n胴体: 軽傷\n腕: 重傷", health.text)
+    toggle()
+    toggle()
+    check("開き直しても同じ", health.text == "健康状態:\n胴体: 軽傷\n腕: 重傷", health.text)
+    player.body_parts["body"].update({"injury": 0, "stage": "intact"})
+    player.body_parts["arms"].update({"injury": 0, "stage": "intact"})
+    toggle()
+    toggle()
+    check("治った後にこちらの行が残っていたらゲームの文へ戻す", health.text == fine, health.text)
+    health.text = "Health:\nNo problem."
+    toggle()
+    toggle()
+    check("怪我が無く、ゲームが書いた文ならそのまま", health.text == "Health:\nNo problem.", health.text)
+    health.text = fine
+    check("段階の言葉は部位の組で変える",
+          [sheet.stage_name(part, "disabled") for part in ("arms", "legs", "head", "body", "organs", "sanity")]
+          == ["麻痺", "麻痺", "重体", "重体", "重体", "衰弱"]
+          and [sheet.stage_name(part, "lost") for part in ("arms", "head", "sanity")] == ["使用不能", "危篤", "錯乱"]
+          and sheet.stage_name("sanity", "hurt") == "軽い不調" and sheet.stage_name("legs", "hurt") == "軽傷")
+    hurt = {"injury": 12, "stage": "hurt"}
+    names = ("head", "body", "arms", "legs", "organs", "sanity")
+    check("3部位からは1行に複数並べて、見出しの下の2行に収める",
+          sheet.health_text({part: dict(hurt) for part in names[:3]})
+          == "健康状態:\n頭: 軽傷　胴体: 軽傷\n腕: 軽傷"
+          and sheet.health_text({part: dict(hurt) for part in names[:4]})
+          == "健康状態:\n頭: 軽傷　胴体: 軽傷\n腕: 軽傷　脚: 軽傷"
+          and sheet.health_text({part: dict(hurt) for part in names})
+          == "健康状態:\n頭: 軽傷　胴体: 軽傷　腕: 軽傷\n脚: 軽傷　内臓: 軽傷　精神: 軽い不調",
+          sheet.health_text({part: dict(hurt) for part in names}))
+    check("表に無い部位・段階はゲームの値のまま",
+          sheet.health_text({"tail": {"injury": 5, "stage": "broken"}}) == "健康状態:\ntail: broken"
+          and sheet.health_text({"arms": {"stage": "intact"}}) is None and sheet.health_text(None) is None
+          and sheet.health_text({"arms": "壊れ"}) is None)
+    base = {"strength": 30, "dexterity": 30, "constitution": 30, "intelligence": 16, "wisdom": 22, "charisma": 30}
+
+    def body_of(**stages):
+        parts = {part: dict(intact) for part in ("head", "body", "arms", "legs", "organs", "sanity")}
+        for part, (injury, stage) in stages.items():
+            parts[part].update({"injury": injury, "stage": stage})
+        return parts
+
+    def lines_of(rows):
+        return [(row["name"], [(e["text"], e["condition"]) for e in row["effects"]], row["text"]) for row in rows]
+
+    one = sheet.health_details(body_of(body=(12, "hurt")), base, dict(base, constitution=28))
+    check("説明: 下がった能力値を元の値・今の値・倍率で書く",
+          lines_of(one) == [("胴体　軽傷", [("耐久 30 → 28（×0.95）", "always"), ("体力の上限 ×0.97", "always")],
+                             "怪我の重さ 12（30 で重傷）")], lines_of(one))
+    # 実測（GAME.md §2.19.1）: 腕が重傷・脚が軽傷で器用 30 → 26 → 25、筋力 28。
+    two = sheet.health_details(body_of(arms=(35, "damaged"), legs=(12, "hurt")), base,
+                               dict(base, strength=28, dexterity=25))
+    check("説明: 同じ能力値は部位の並びの順に掛け、1つごとに丸める",
+          lines_of(two) == [
+              ("腕　重傷", [("筋力 30 → 28（×0.95）", "always"), ("器用 30 → 26（×0.85）", "always"),
+                            ("体力の上限 ×0.95", "always")], "怪我の重さ 35（60 で麻痺）"),
+              ("脚　軽傷", [("器用 26 → 25（×0.95）", "always"), ("体力の上限 ×0.97", "always")],
+               "怪我の重さ 12（30 で重傷）")], lines_of(two))
+    # 実測: 胴体が重体・腕が重傷で筋力 30 → 26 → 25（胴体が先）。
+    three = sheet.health_details(body_of(body=(70, "disabled"), arms=(35, "damaged")), base,
+                                 dict(base, strength=25, dexterity=26, constitution=22))
+    check("説明: 胴体は腕より先",
+          lines_of(three)[0][1][0] == ("筋力 30 → 26（×0.85）", "always")
+          and lines_of(three)[1][1][0] == ("筋力 26 → 25（×0.95）", "always"), lines_of(three))
+    idle = sheet.health_details(body_of(body=(12, "hurt")), base, dict(base))
+    check("説明: 能力値が元の値のままなら倍率だけを書き、効いていない色にする",
+          lines_of(idle)[0][1] == [("耐久 ×0.95", sheet.HEALTH_IDLE), ("体力の上限 ×0.97", "always")],
+          lines_of(idle))
+    check("説明: 効いていない倍率は灰色",
+          ("\n・耐久 ×0.95", "inactive") in sheet.detail_pieces(idle, {"always"})
+          and ("\n・耐久 30 → 28（×0.95）", "effect") in sheet.detail_pieces(one, {"always"})
+          and sheet.detail_pieces(one, {"always"})[-1] == ("\n怪我の重さ 12（30 で重傷）", "text"))
+    odd = sheet.health_details(body_of(body=(12, "hurt")), base, dict(base, constitution=20))
+    check("説明: 計算と合わないときは倍率だけを書く", lines_of(odd)[0][1][0] == ("耐久 ×0.95", "always"),
+          lines_of(odd))
+    last = sheet.health_details(body_of(sanity=(120, "lost"), organs=(9, "hurt")), base,
+                                dict(base, intelligence=12, wisdom=16, constitution=28))
+    check("説明: いちばん重い段階は次の段階を書かない。段階と重さが食い違っても段階で書く",
+          lines_of(last) == [
+              ("内臓　軽傷", [("耐久 30 → 28（×0.95）", "always"), ("体力の上限 ×0.97", "always")],
+               "怪我の重さ 9（30 で重傷）"),
+              ("精神　錯乱", [("知力 16 → 12（×0.75）", "always"), ("判断 22 → 16（×0.75）", "always"),
+                              ("体力の上限 ×0.85", "always")], "怪我の重さ 120")], lines_of(last))
+    check("説明: 能力値が読めなくても倍率は出す。怪我が無ければ空",
+          lines_of(sheet.health_details(body_of(head=(40, "damaged")), None, None))
+          == [("頭　重傷", [("知力 ×0.95", "always"), ("魅力 ×0.85", "always"), ("体力の上限 ×0.95", "always")],
+               "怪我の重さ 40（60 で重体）")]
+          and sheet.health_details(body_of(), base, base) == [] and sheet.health_details(None, base, base) == []
+          and lines_of(sheet.health_details({"tail": {"injury": "x", "stage": "broken"}}, base, base))
+          == [("tail　broken", [], "")])
+    check("段階の境目は軽い順に並ぶ",
+          [sheet.STAGE_AT[stage] for stage in sheet.STAGES] == [10, 30, 60, 100])
+    check("健康状態の経路で例外を出していない", not ctx.errors, ctx.errors[:2])
+
     buttons = [child for child in layout.children
                if isinstance(child, FakeButton)]
     check("引き直しボタンが1つ在る", len(buttons) == 1,
@@ -669,9 +906,31 @@ def run():
 
     print("\n[上限] 行数の上限を超えない")
     many = {str(i): FakeArea(str(i), "土地{}".format(i), "") for i in range(60)}
-    history = {str(i): {"lawfulness": 10} for i in range(60)}
-    entries = sheet.wanted_entries(many, {}, history, max_lines=mod.MAX_WANTED_LINES)
+    # 手配度は入口が `ui.lawfulness_by_area` で引いた `{エリアid(str): 手配度}` で渡る。
+    lawfulness = {str(i): 10 for i in range(60)}
+    entries = sheet.wanted_entries(many, {}, lawfulness, max_lines=mod.MAX_WANTED_LINES)
     check("上限まで", len(entries) == mod.MAX_WANTED_LINES, len(entries))
+
+    print("\n[出自と手配度の説明] 箱に収まらないときの全文")
+    check("出自: 見出しと本文を分け、本文は全文",
+          sheet.background_details("出自:\n一行目。\n二行目。")
+          == [{"name": "出自", "effects": [], "text": "一行目。\n二行目。"}])
+    check("出自: 見出しが無ければ全文を本文に、空なら出さない",
+          sheet.background_details("ただの文")[0]["text"] == "ただの文"
+          and sheet.background_details("ただの文")[0]["name"] == ""
+          and sheet.background_details("") == [] and sheet.background_details(None) == []
+          and sheet.background_details("出自:") == [{"name": "", "effects": [], "text": "出自:"}])
+    check("出自: 名前の無い件は本文から書き始める",
+          sheet.detail_pieces(sheet.background_details("本文だけ")) == [("本文だけ", "text")])
+    every = sheet.wanted_entries(many, {}, lawfulness, max_lines=None)
+    check("手配度: 上限なしで全件", len(every) == 60, len(every))
+    rows = sheet.wanted_details([("灰の街", 10), ("砦", -3)])
+    pieces = sheet.detail_pieces(rows, {"always"})
+    check("手配度: 土地ごとに1行、0 未満は赤の鍵",
+          pieces == [(sheet.WANTED_HEADING, "name"), ("\n灰の街：10", "plain"), ("\n砦：-3", "alert")],
+          pieces)
+    check("手配度: 土地が無ければ出さない", sheet.wanted_details([]) == [])
+    check("収まらないときだけ出す欄", set(sheet.DETAIL_WHEN_CLIPPED) == {"background", "wanted"})
 
     print("\n[入れ物] スキル・特性の形を決めつけない")
     check("辞書", sheet.names_of({"A": {"name": "A"}, "B": {}}) == ["A", "B"])
@@ -684,6 +943,65 @@ def run():
 
     check("オブジェクト", sheet.names_of([Named()]) == ["オブジェクト"])
     check("空", sheet.names_of(None) == [] and sheet.names_of({}) == [])
+
+    print("\n[英語] 画面の文は英語の表で引き、ゲームの語はゲームの訳の表で引く")
+    from instantale_modloader import i18n
+    # `i18n.game()` は `override()` を見ずにゲームの `scripts.languages.tr` を引くので、偽の表を置いて必ず戻す。
+    game_en = {"健康状態:": "Health:", "特に問題はない。": "No particular problem.", "筋力": "Str",
+               "器用": "Dex", "耐久": "Con", "スキル:": "Skill:", "使用回数": "Number of uses",
+               "属性": "Element", "物理": "Physical"}
+    saved_languages = sys.modules.get("scripts.languages")
+    fake_languages = types.ModuleType("scripts.languages")
+    fake_languages.language = "en"
+    fake_languages.tr = lambda text: game_en.get(text, text)
+    sys.modules["scripts.languages"] = fake_languages
+    try:
+        with i18n.override("en"):
+            check("英語: 健康状態の欄", sheet.health_text(body_of(body=(12, "hurt"), arms=(35, "damaged")))
+                  == "Health:\nBody: Minor wound\nArms: Severe wound",
+                  sheet.health_text(body_of(body=(12, "hurt"), arms=(35, "damaged"))))
+            check("英語: 治った後の文はゲームの訳", sheet.health_fine_text() == "Health:\nNo particular problem.",
+                  sheet.health_fine_text())
+            en_one = sheet.health_details(body_of(body=(12, "hurt")), base, dict(base, constitution=28))
+            check("英語: 健康状態の説明（能力値はゲームの訳）",
+                  lines_of(en_one) == [("Body: Minor wound", [("Con 30 → 28 (×0.95)", "always"),
+                                                              ("Max stamina ×0.97", "always")],
+                                        "Injury 12 (Severe wound at 30)")], lines_of(en_one))
+            en_skill = sheet.skill_details({"x": {"name": "x", "max_uses": 4, "current_uses": 2,
+                                                  "element": "physical"},
+                                            "y": {"name": "y", "element": "fire"}})
+            check("英語: スキルの説明（ゲームの語とこちらの語）",
+                  en_skill[0]["effects"][0]["text"] == "Number of uses 2/4, Element Physical"
+                  and en_skill[1]["effects"][0]["text"] == "Element Fire",
+                  [row["effects"] for row in en_skill])
+            check("英語: 手配度の箱の文",
+                  sheet.wanted_text([("Ash", 10), ("Fort", -3)])
+                  == "Lawfulness: (criminal below 0)\nAsh: 10\nFort: -3",
+                  sheet.wanted_text([("Ash", 10), ("Fort", -3)]))
+            check("英語: 説明の窓の行頭の印と二つ名の囲み",
+                  sheet.detail_pieces([{"name": "n", "effects": [{"text": "素手の攻撃 +33"}], "text": ""}],
+                                      {"always"})[1] == ("\n- 素手の攻撃 +33", "effect")
+                  and sheet.epithet_text("竜追い") == "\"竜追い\"")
+            toggle()
+            toggle()
+            en_texts = [box.text for box in layout.children if not isinstance(box, FakeButton)]
+            check("英語: 人物欄の見出し（スキルはゲームの訳、特性と手配度はこちらの表）",
+                  any(text.startswith("Skill:\n") for text in en_texts)
+                  and any(text.startswith("Lawfulness: (criminal below 0)\n") for text in en_texts)
+                  and hud.character_sheet_empty.text.startswith("Traits:\n"),
+                  (en_texts, hud.character_sheet_empty.text))
+    finally:
+        if saved_languages is None:
+            sys.modules.pop("scripts.languages", None)
+        else:
+            sys.modules["scripts.languages"] = saved_languages
+    toggle()
+    toggle()
+    check("日本語に戻すと原文のまま",
+          hud.character_sheet_empty.text.startswith("特性:\n")
+          and sheet.health_fine_text() == "健康状態:\n特に問題はない。"
+          and sheet.wanted_text([("灰の街", 10)]) == "手配度: (0未満で犯罪者)\n灰の街：10",
+          hud.character_sheet_empty.text)
 
     check("握り潰した例外が無い（通し）", not ctx.errors and not ctx2.errors,
           "\n".join((ctx.errors + ctx2.errors)[:2]))

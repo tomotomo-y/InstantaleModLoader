@@ -1,0 +1,12 @@
+{
+  "格闘の熟練が★{stars}になった。": "Your unarmed mastery rose to ★{stars}.",
+  "【素手】{name}は武器を持たず、素手で戦っている（格闘の熟練 ★{stars}/5）。武器で打つ攻撃は拳や蹴りに置き換え、魔法などほかの行動は入力のとおりに描写する。": "【Unarmed】{name} has no weapon and is fighting bare-handed (unarmed mastery ★{stars}/5). Turn any weapon attack into punches and kicks, and narrate magic and other actions as the input describes.",
+  "【素手】{name}は武器を持たず、{gauntlet}を着けた素手で戦っている（格闘の熟練 ★{stars}/5）。武器で打つ攻撃は拳や蹴りに置き換え、魔法などほかの行動は入力のとおりに描写する。": "【Unarmed】{name} has no weapon and is fighting bare-handed while wearing {gauntlet} (unarmed mastery ★{stars}/5). Turn any weapon attack into punches and kicks, and narrate magic and other actions as the input describes.",
+  "格闘 ★{stars}({count}/{step})": "Unarmed ★{stars}({count}/{step})",
+  "格闘 ★{stars}": "Unarmed ★{stars}",
+  "格闘の熟練 ★{stars}": "Unarmed mastery ★{stars}",
+  "素手の攻撃 +{value}": "Unarmed attack +{value}",
+  "{gauntlet}: 素手の攻撃 +{value}": "{gauntlet}: Unarmed attack +{value}",
+  "次の★まで素手で {left} 回": "Unarmed hits to next ★: {left}",
+  "素手で攻撃した手ごとに上がり、★5 まで。武器を持っている間は効かない。": "Rises with each unarmed attack, up to ★5. No effect while you hold a weapon."
+}

@@ -34,7 +34,7 @@
   （`225_` の実測。VERIFICATION_LOG.md §2.84）。枠の表（`SLOT_RANGES`）から見積もった帯を
   `BAND_ESTIMATE` の表記で出す。枠の無い街（エディタで足した id 9 以降）は `BAND_UNKNOWN`。
   空なら名前のまま。
-  街ごとの範囲を決める MOD（`922_town_quest_difficulty`）が窓口 `quest_bands` に範囲を出していれば、
+  街ごとの範囲を決める MOD（`318_area_difficulty_growth`）が窓口 `quest_bands` に範囲を出していれば、
   枠の表より先にそちらを使う（版5。id 9 以降の街にも推定が出る。TECH.md §3.3.25）
 - 「既定=素の挙動」の原則の例外。素の値を変えず情報を足すだけの UI なので、
   既定で表示する（`314_` の馬車の日数と同じ判断）
@@ -45,7 +45,10 @@
 import sys
 import threading
 
-from instantale_modloader import quest_bands, ui
+from instantale_modloader import frames, i18n, quest_bands, text_filters, ui
+
+#: 画面に出す文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "ui_area_difficulty.log"
 
@@ -95,6 +98,19 @@ BAND_ESTIMATE = "推定 {lv_min}〜{lv_max}"
 # 使える変数: {name} {band} {label}。
 CONFIRM_TEXT = "（{name}の適正Lv: {band}）"
 
+# 上の設定の既定の形（mod.json の既定値と同じ文字列）。
+# 設定の値がこの形のときだけ訳を引き、手で書き換えた形は書いたまま出す（`345_` と同じ）。
+DEFAULT_LABEL_TEXT = i18n.mark("{name}（適正Lv {band}）")
+DEFAULT_BAND_TEXT = i18n.mark("{lv_min}〜{lv_max}")
+DEFAULT_BAND_UNKNOWN_TEXT = i18n.mark("不明")
+DEFAULT_BAND_ESTIMATE_TEXT = i18n.mark("推定 {lv_min}〜{lv_max}")
+DEFAULT_CONFIRM_TEXT = i18n.mark("（{name}の適正Lv: {band}）")
+
+
+def localized(value, default):
+    """設定の値が既定の形と同じときだけ訳を引く。手で書いた形はそのまま。"""
+    return t(default) if value == default else value
+
 # ---------------------------------------------------------------- コード側の設定
 # 行き先一覧のボタンの spec のクラス名。
 # `process_choice(AreaMoveCofirmation, '陽光の砦')` の実測（GAME.md §2.18）から、
@@ -126,23 +142,8 @@ SLOT_RANGES = {
 }
 
 
-class _SafeDict(dict):
-    """テンプレートに無い変数名が来ても落とさない（`{typo}` はそのまま残る）。"""
-
-    def __missing__(self, key):
-        return "{" + str(key) + "}"
-
-
-def fmt(template, **values):
-    """設定のテンプレートを埋める。壊れたテンプレートでも素の文字列で返す。"""
-    try:
-        return str(template).format_map(_SafeDict(values))
-    except Exception:
-        return str(template)
-
-
-def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+# 設定のテンプレートはローダの `frames.safe_format` で埋める（無い変数名 `{typo}` は残し、壊れた書式は素の文字列）。
+# 数かどうかは `frames.is_number`（真偽値を数に数えない）。
 
 
 def difficulties_by_scan(world, area_id):
@@ -156,14 +157,14 @@ def difficulties_by_scan(world, area_id):
         if owner is None or str(owner) != str(area_id):
             continue
         value = ui.quest_value(quest, QUEST_DIFFICULTY_KEY, None)
-        if _number(value):
+        if frames.is_number(value):
             found.append(value)
     return found
 
 
 def band_values(values, offset):
     """難易度の一覧からテンプレートに渡す変数一式。空なら None。"""
-    numbers = [v for v in values if _number(v)]
+    numbers = [v for v in values if frames.is_number(v)]
     if not numbers:
         return None
     low = int(round(min(numbers)))
@@ -195,11 +196,13 @@ def estimate_from_band(band, offset):
 def band_text(values):
     """帯の文字列。引けないときは `BAND_UNKNOWN`（空なら None）。"""
     if values is None:
-        return BAND_UNKNOWN or None
+        return localized(BAND_UNKNOWN, DEFAULT_BAND_UNKNOWN_TEXT) or None
     if values.get("estimated"):
-        return fmt(BAND_ESTIMATE, **values)
-    template = BAND_SINGLE if values["min"] == values["max"] else BAND
-    return fmt(template, **values)
+        return frames.safe_format(
+            localized(BAND_ESTIMATE, DEFAULT_BAND_ESTIMATE_TEXT), **values)
+    template = (BAND_SINGLE if values["min"] == values["max"]
+                else localized(BAND, DEFAULT_BAND_TEXT))
+    return frames.safe_format(template, **values)
 
 
 def apply(ctx):
@@ -235,7 +238,7 @@ def apply(ctx):
         if fn is not None:
             try:
                 values = fn(area, world)
-                return [v for v in (values or []) if _number(v)]
+                return [v for v in (values or []) if frames.is_number(v)]
             except Exception as exc:
                 write("WARN get_quest_difficulties failed on {!r}: {}: {}".format(
                     getattr(area, "name", None), type(exc).__name__, exc))
@@ -253,7 +256,8 @@ def apply(ctx):
             # 依頼が1件も無い＝まだ作られていない街。範囲を決める MOD に聞き、無ければ枠から見積もる。
             area_id = ui.area_id_of(area)
             band, _by = quest_bands.band_of(app, area_id)
-            values = estimate_from_band(band, LEVEL_OFFSET) if band is not None                 else estimate_values(area_id, LEVEL_OFFSET)
+            values = (estimate_from_band(band, LEVEL_OFFSET) if band is not None
+                      else estimate_values(area_id, LEVEL_OFFSET))
         band = band_text(values)
         merged = {"name": name, "band": band or ""}
         if values is not None:
@@ -265,7 +269,7 @@ def apply(ctx):
         values, band = values_of(app, area)
         if band is None or not values["name"]:
             return None, values
-        label = fmt(LABEL, **values)
+        label = frames.safe_format(localized(LABEL, DEFAULT_LABEL_TEXT), **values)
         values["label"] = label
         return label, values
 
@@ -347,27 +351,30 @@ def apply(ctx):
 
     # ============================================================ 確認画面
     @ctx.wrap("__main__:AreaMoveCofirmation.__init__", required=False, safe=True)
-    def confirmation_init(orig, self, app, target_area_id, *args, **kwargs):
+    def confirmation_init(orig, self, *args, **kwargs):
         """`execute` には行き先が来ないので、ここで自分に控える。
 
         自分専用の属性名で持つだけで、ゲームのデータには何も書かない
         （`314_` の `AreaMoveManager.__init__` と同じ）。
+        `AreaMoveCofirmation.__init__(self, app, target_area_id)`。位置は self を除いて数える。
         """
-        result = orig(self, app, target_area_id, *args, **kwargs)
+        result = orig(self, *args, **kwargs)
         try:
-            self._mod_ui_area_difficulty = str(target_area_id)
+            self._mod_ui_area_difficulty = str(frames.arg(args, kwargs, "target_area_id", 1))
         except Exception:
             pass
         return result
 
     @ctx.wrap("__main__:AreaMoveCofirmation.execute", required=False)
-    def confirmation_execute(orig, self, choice_text=None, *args, **kwargs):
+    def confirmation_execute(orig, self, *args, **kwargs):
         """確認画面の間だけ窓を開ける。
 
         押された文字列が自分の書いたラベルなら、素の名前に戻してから渡す。
         窓の間に土地の名前を含む文言が通れば、そこへ帯を添える。
         通らなければ、`orig` の後に1行足す（`CONFIRM_TEXT`）。
+        `AreaMoveCofirmation.execute(self, choice_text)`。位置は self を除いて数える。
         """
+        choice_text = frames.arg(args, kwargs, "choice_text", 0)
         app = getattr(self, "app", None) or ui.find_app()
         window = None
         try:
@@ -383,7 +390,7 @@ def apply(ctx):
                              or name in choice_text):
                     write("choice text {!r} -> {!r} (our label, restored)".format(
                         choice_text, name))
-                    choice_text = name
+                    args, kwargs, _ = frames.replace_arg(args, kwargs, "choice_text", 0, name)
                 label, values = label_of(app, area)
                 if label is not None:
                     window = {"name": name, "label": label, "values": values,
@@ -393,12 +400,13 @@ def apply(ctx):
             ctx.log_exc("area difficulty label: cannot open the confirmation window")
             window = None
         try:
-            return orig(self, choice_text, *args, **kwargs)
+            return orig(self, *args, **kwargs)
         finally:
             state["confirm"].pop(threading.get_ident(), None)
             if window is not None and CONFIRM_TEXT and not window["seen"]:
                 try:
-                    line = fmt(CONFIRM_TEXT, **window["values"])
+                    line = frames.safe_format(
+                        localized(CONFIRM_TEXT, DEFAULT_CONFIRM_TEXT), **window["values"])
                     write("confirm: no line carried {!r}; adding {!r}".format(
                         window["name"], line))
                     screen.say(app, line)
@@ -406,44 +414,24 @@ def apply(ctx):
                     ctx.log_exc("area difficulty label: "
                                 "cannot add the confirmation line")
 
-    @ctx.wrap("__main__:InstantaleApp.add_text", required=False)
-    def add_text(orig, self, context=None, *args, **kwargs):
-        """確認画面の窓の間だけ、土地の名前を含む文言に帯を添える。"""
-        try:
-            window = state["confirm"].get(threading.get_ident())
-            if window is not None and isinstance(context, str) and context.strip():
-                name = window["name"]
-                label = window["label"]
-                if name and name in context and label not in context:
-                    replaced = context.replace(name, label, 1)
-                    window["seen"] += 1
-                    write("confirm text: {!r} -> {!r}".format(context, replaced))
-                    return orig(self, replaced, *args, **kwargs)
-                if context.strip(".。 　"):
-                    write("confirm text passing through: {!r}".format(context))
-        except Exception:
-            ctx.log_exc("area difficulty label: cannot reword the confirmation text")
-        return orig(self, context, *args, **kwargs)
+    def confirm_text(context, app):
+        """確認画面の窓の間だけ、土地の名前を含む文言に帯を添える（ローダの窓口 `text_filters`）。"""
+        window = state["confirm"].get(threading.get_ident())
+        if window is None or not isinstance(context, str) or not context.strip():
+            return None
+        name = window["name"]
+        label = window["label"]
+        if name and name in context and label not in context:
+            replaced = context.replace(name, label, 1)
+            window["seen"] += 1
+            write("confirm text: {!r} -> {!r}".format(context, replaced))
+            return replaced
+        if context.strip(".。 　"):
+            write("confirm text passing through: {!r}".format(context))
+        return None
 
-    # ------------------------------------------------------------ 自己検証
-    # 実経路は一覧を開くまで通らない。
-    # 帯の組み立てだけは作ったデータで先に確かめておく（`314_` と同じ方針）。
-    ranged = band_text(band_values([20, 29, 25], 1))
-    single = band_text(band_values([7], 1))
-    empty = band_text(band_values([], 1))
-    guess = band_text(estimate_values("8", 1))
-    survives = fmt("{name}と{typo}", name="砦")
-    # 期待値も設定の表記から組む（固定の文字列で比べると、帯の表記を変えた人に毎回 ERROR が出た）
-    if ranged == fmt(BAND, lv_min=21, lv_max=30, min=20, max=29, count=3) \
-            and single == fmt(BAND_SINGLE, lv_min=8, lv_max=8, min=7, max=7, count=1) \
-            and empty == (BAND_UNKNOWN or None) \
-            and guess == fmt(BAND_ESTIMATE, lv_min=68, lv_max=77, min=67, max=76,
-                             count=0) \
-            and survives == "砦と{typo}":
-        ctx.log("verified: builds the band from difficulties and formats templates")
-    else:
-        ctx.log("VERIFY FAILED: ranged={!r} single={!r} empty={!r} survives={!r}".format(
-            ranged, single, empty, survives), level="ERROR")
+    text_filters.on(ctx.mod_name or "133_ui_area_difficulty", ctx, confirm_text, write=write)
 
+    # 帯の組み立ての確かめは固定の入力なので tools/tests/test_ui_area_difficulty.py にある（TECH.md §6.1）。
     ctx.log("area difficulty label: show={} offset={} label={!r} log={}".format(
         SHOW, LEVEL_OFFSET, LABEL, log_path))

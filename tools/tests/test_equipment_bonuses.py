@@ -31,7 +31,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 import instantale_modloader as ml                      # noqa: E402
-from instantale_modloader import abilities, equipment, prices, ui  # noqa: E402
+from instantale_modloader import abilities, battle_effects, equipment, prices, ui  # noqa: E402
 
 failures = []
 
@@ -83,6 +83,7 @@ class Person(object):
 
 class FakeCtx:
     _mod = "411_equipment_bonuses"
+    mod_name = _mod      # 本物の ctx.mod_name と同じく MOD のフォルダ名（窓口に名乗る持ち主名）
 
     def __init__(self, out_dir, mod_dir):
         self.out_dir = out_dir
@@ -161,7 +162,14 @@ worn = {id(player): [("weapon", sword), ("free1", mail)], id(ally): [("wearable"
 equipment.gear = lambda _app, holder: worn.get(id(holder))
 ctx = FakeCtx(OUT_DIR, folder)
 mod.apply(ctx)
+battle_effects.install(ctx)     # 戦闘の効果はローダの窓口が効かせる（boot が MOD の後に当てる）
 check("窓口に答えを置いた", abilities.owners() == [package])
+# 品が作られた瞬間と店に入る処理は自分で包まず、ローダの窓口 `items.on_made` / `shopping` に登録する
+from instantale_modloader import items as items_window, shopping  # noqa: E402
+check("窓口 items.on_made に登録する", package in items_window.made_owners(), items_window.made_owners())
+check("窓口 shopping の ENTER に登録する", package in shopping.owners(shopping.ENTER),
+      shopping.owners(shopping.ENTER))
+check("戦闘の効果の窓口にも答えを置いた", battle_effects.owners() == [package], battle_effects.owners())
 check("主人公（自由枠は数えない）", abilities.bonus(app, player) == {"strength": 3, "wisdom": 1})
 check("仲間", abilities.bonus(app, ally) == {"strength": 4, "dexterity": 2})
 check("敵には答えない", abilities.bonus(app, enemy) == {})
@@ -307,6 +315,34 @@ check("毒刃と怯みが敵の status に付く", set(foe.status) == {"毒刃",
 check("画面に会心・特効が出て、吸収の行は 411 から出さない",
       said and "会心" in said[-1] and "特効: 無傷" in said[-1] and "吸収" not in said[-1], said)
 
+
+
+def guard_turn(self, key, side, action):
+    """逃走の手の代わり: 審判は敵へのダメージの欄を付けるが、敵の体力は減らない。"""
+    calc(lambda s, a: seen.setdefault("guard_power", a["instant_damage"][0]["power"]), self, action)
+
+
+del said[:]
+kept = (foe.current_hp, dict(foe.status))      # 後の検査が1手目の毒刃と怯みを読むので、終わったら戻す
+handle(guard_turn, manager, "主人公", "味方陣営",
+       {"instant_damage": [{"target": "ゴブリン", "power": "weak", "category": "physical"}]})
+check("会心は引くが、敵の体力が減らない手では行を出さない",
+      seen["guard_power"] == "normal" and not any("会心" in s for s in said), (seen, said))
+del said[:]
+
+
+def outer_turn(self, key, side, action):
+    """一撃の戻りが 0 でも、敵の体力が減った手（実機の防御の手。VERIFICATION.md §3.130）。"""
+    calc(lambda s, a: None, self, action)
+    instant(lambda attack, d: 0, 10, npc_defense(lambda s: 100, foe))
+    foe.current_hp -= 9
+
+
+handle(outer_turn, manager, "主人公", "味方陣営",
+       {"instant_damage": [{"target": "ゴブリン", "power": "weak", "category": "physical"}]})
+check("一撃の戻りが 0 でも敵の体力が減れば会心の行を出す", said and "会心" in said[0], said)
+foe.current_hp, foe.status = kept[0], kept[1]
+
 hits_blade = Item("連撃の剣", "weapon", "mythic", {"吸収": "10%"})
 worn[id(player)] = [("weapon", hits_blade)]
 
@@ -406,7 +442,16 @@ blade.attributes["成長"] = "+5% / 10体（討伐 9）"
 foe.current_hp = 100
 said.clear()
 strike("主人公")
-check("成長: 節目で本文に出る", any("討伐 10" in text for text in said), said)
+check("成長: 節目で本文に出る", any("（育つ剣が手に馴染んできた: 討伐 10）" in text for text in said), said)
+blade.attributes["成長"] = "+5% / 10体（討伐 19）"
+foe.current_hp = 100
+said.clear()
+with ml.i18n.override("en"):
+    strike("主人公")
+check("成長: 英語の画面では英語の行（lang/en.json。TECH.md §5.17）",
+      any("(育つ剣 grows stronger: 20 kills)" in text for text in said), said)
+check("成長: 品の説明欄の名前は書いたときの言語のまま", "成長" in blade.attributes, blade.attributes)
+blade.attributes["成長"] = "+5% / 10体（討伐 10）"
 foe.current_hp = 1000
 check("成長: 10体で +5%", strike("主人公") == 315, seen)
 blade.attributes["成長"] = "+5% / 10体（討伐 900）"
@@ -606,6 +651,22 @@ for kind in effects.KINDS:
     check("書いて読む: " + kind, effects.read(check_item) == [(kind, 7, "boss" if kind == "slayer" else None)]
           and effects.read(english_item) == effects.read(check_item), (check_item.attributes, english_item.attributes))
 check("例外が出ていない（新しい効果）", not ctx.errors, ctx.errors)
+
+print("英語の世界の品")
+en_sword = Item("Sword", "weapon", "mythic", {"Attack": 120, "Buy Price": 3000})
+bonus.write(en_sword, {"strength": 3}, "en")
+check("能力値補正は Buy Price の手前に入る", list(en_sword.attributes) == ["Attack", "STR", "Buy Price"],
+      en_sword.attributes)
+effects.write(en_sword, [("pierce", 50, None)], "en")
+check("効果の行も Buy Price の手前に入る",
+      list(en_sword.attributes)[0:2] == ["Attack", "STR"] and list(en_sword.attributes)[-1] == "Buy Price"
+      and len(en_sword.attributes) == 4, en_sword.attributes)
+odd_mail = Item("Mail", "wearable", "mythic", {"Defense": 30, "Sell price": 100})
+bonus.write(odd_mail, {"wisdom": 2}, "en")
+check("小文字の p の値段の鍵も値段と読む", list(odd_mail.attributes) == ["Defense", "WIS", "Sell price"],
+      odd_mail.attributes)
+check("値段の鍵の見分け", bonus.is_price_key("Buy Price") and bonus.is_price_key("売価")
+      and not bonus.is_price_key("Attack") and not bonus.is_price_key("STR"))
 
 if failures:
     print("{} failed: {}".format(len(failures), failures))

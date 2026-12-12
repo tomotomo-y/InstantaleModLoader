@@ -289,6 +289,8 @@ class FakeCtx(object):
     # ここを自前で書くと、
     # 検査だけが別のログ処理を通ることになる（`write_json` と同じ理由）。
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間フォルダ名を返す）。
+    mod_name = os.path.basename(os.path.dirname(MOD))
 
     def logger(self, name, **kw):
         import instantale_modloader as _ml
@@ -320,6 +322,10 @@ def load_mod():
 def install(mod, ctx):
     """注入をやり直す。**ラッパを重ねない**（本物は世代管理で置き換える）。"""
     FakeHUD.update_display_text, FakeHUD.update_button_texts = PRISTINE
+    # 包みはローダの窓口 hud が1つの世代に1枚立てる。偽の ctx は世代を持たないので、
+    # 包みを外した後は窓口の覚えも消して立て直させる。
+    from instantale_modloader import gates
+    gates.reset_all()
     mod.apply(ctx)
 
 
@@ -454,6 +460,25 @@ def run():
     check("他の入力欄に打っている最中は焦点を奪わない",
           polite.text_input.focus is False and polite.other_input.focus is True)
     polite.other_input.focus = False
+
+    # 窓に直付けされた入力欄（Popup の中）に打っている最中も奪わない（is_popup_window_opened が立たない窓）
+    popup_input = FakeTextInput(width=300.0)
+    popup = FakeWidget()
+    popup.children = [popup_input]
+    window_mod = types.ModuleType("kivy.core.window")
+    window_mod.Window = types.SimpleNamespace(children=[polite, popup])
+    sys.modules["kivy.core"] = types.ModuleType("kivy.core")
+    sys.modules["kivy.core.window"] = window_mod
+    try:
+        popup_input.focus = True
+        polite.text_input.blur()
+        CLOCK.tick()
+        check("窓に直付けされた入力欄に打っている最中は焦点を奪わない",
+              polite.text_input.focus is False and popup_input.focus is True)
+    finally:
+        popup_input.focus = False
+        sys.modules.pop("kivy.core.window", None)
+        sys.modules.pop("kivy.core", None)
 
     APP.is_popup_window_opened = True
     polite.text_input.blur()

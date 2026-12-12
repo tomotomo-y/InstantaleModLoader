@@ -127,7 +127,7 @@ def make_town():
 
 
 def make_two_node_town():
-    """同じ形のノードを2つ持つ街（実機のカスティア）。
+    """同じ形のノードを2つ持つ街（実機の土地F2）。
 
     ノードどうしは繋がっていない。入口の `connections` はそのノードの中で閉じる。
     プレイヤーはノード `20` の入口に立っている。
@@ -240,7 +240,21 @@ def main():
 
     print("控える: 素データの写しが控えに入る")
     facility.name = "灯火亭（改装）"
-    modfacility.snapshot_all(app)
+    second = modfacility.register("915_invest", key="shop2", fields={"name": "二軒目"})
+    modfacility.spawn(app, second, "1")
+    saves = []
+    found = modfacility.store()
+    real_save = found.save
+    found.save = lambda key, bucket=None: saves.append(key) or real_save(key, bucket)
+    try:
+        done = modfacility.snapshot_all(app)
+    finally:
+        del found.save
+    ok &= check("控えの書き出しは何軒あっても1回", sorted(done) == sorted([fid, second])
+                and len(saves) == 1)
+    ok &= check("2軒とも写る", (modfacility._persisted_entry(app, "915_invest", second) or {})
+                .get("snapshot", {}).get("name") == "二軒目")
+    modfacility.unregister("915_invest", second, app=app)
     entry = modfacility._persisted_entry(app, "915_invest", fid)
     ok &= check("写しが控えに在る", isinstance(entry, dict) and entry.get("spawned"))
     ok &= check("書き換えた名前が写る",
@@ -393,6 +407,31 @@ def main():
                          choices=[{"key": "stay", "label": "滞在する",
                                    "on": lambda info: pressed.append(info)}],
                          exit_label="外に出る")
+
+    print("出口: 既定の文言はゲームの訳の表で引く")
+    import types as _types
+    modfacility.register("915_invest", facility_id=fid,
+                         choices=[{"key": "stay", "label": "滞在する",
+                                   "on": lambda info: pressed.append(info)}])
+    real_languages = sys.modules.get("scripts.languages")
+    sys.modules["scripts.languages"] = _types.SimpleNamespace(
+        language="en", tr=lambda text: {"出る": "Leave"}.get(text, text))
+    try:
+        exits = [c["label"] for c in modfacility.choices_of(app2, fid) if c["key"] == modfacility.PRESS_EXIT]
+        ok &= check("英語では Leave", exits == ["Leave"])
+        found = modfacility.our_labels(app2)
+        ok &= check("掃除の文言は原文と訳の両方", "出る" in found and "Leave" in found)
+    finally:
+        if real_languages is None:
+            sys.modules.pop("scripts.languages", None)
+        else:
+            sys.modules["scripts.languages"] = real_languages
+    exits = [c["label"] for c in modfacility.choices_of(app2, fid) if c["key"] == modfacility.PRESS_EXIT]
+    ok &= check("ゲームの表が無ければ原文", exits == [modfacility.DEFAULT_EXIT_LABEL])
+    modfacility.register("915_invest", facility_id=fid,
+                         choices=[{"key": "stay", "label": "滞在する",
+                                   "on": lambda info: pressed.append(info)}],
+                         exit_label="外に出る")
     app2.player.location = rebuilt
     app2.buttons = []
     modfacility.maintain_buttons(app2)
@@ -404,6 +443,33 @@ def main():
                  len(app2.buttons))[1] == len(labels))
     ok &= check("spec は無害な既存クラス",
                 all(ui.spec_cls_name(e) == ui.SAFE_CLS for e in app2.buttons))
+
+    print("出口: 文言を返す関数も受ける（出すたびに引き直す）")
+    wording = {"text": "外に出る"}
+    modfacility.register("915_invest", facility_id=fid,
+                         choices=[{"key": "stay", "label": "滞在する",
+                                   "on": lambda info: pressed.append(info)}],
+                         exit_label=lambda: wording["text"])
+    wording["text"] = "Go outside"
+    exits = [c["label"] for c in modfacility.choices_of(app2, fid) if c["key"] == modfacility.PRESS_EXIT]
+    ok &= check("今の文言で出口を組む", exits == ["Go outside"])
+    ok &= check("残骸の掃除の文言にも今の文言", "Go outside" in modfacility.our_labels(app2))
+
+    def broken():
+        raise RuntimeError("boom")
+
+    real_log_exc = modfacility.log_exc
+    modfacility.log_exc = lambda *a, **k: None
+    try:
+        ok &= check("投げたら既定の文言", modfacility.exit_label_of({"exit_label": broken}) is None
+                    and modfacility.exit_label_of({"exit_label": lambda: 3}) is None
+                    and modfacility.exit_label_of({"exit_label": "外に出る"}) == "外に出る")
+    finally:
+        modfacility.log_exc = real_log_exc
+    modfacility.register("915_invest", facility_id=fid,
+                         choices=[{"key": "stay", "label": "滞在する",
+                                   "on": lambda info: pressed.append(info)}],
+                         exit_label="外に出る")
     from instantale_modloader import choices as choices_mod
     painted = []
     saved_paint = (modfacility.repaint_when_idle, choices_mod.repaint)
@@ -713,6 +779,9 @@ def main():
     plain = stores[0][pid]
     ok &= check("写しは8項目・同じ並び", list(plain) == list(modfacility.FACILITY_FIELDS))
     ok &= check("config は実体と同じ辞書", plain["config"] is arena.config)
+    modfacility.get(app2, pid).config_set("mod_mark", 1)
+    ok &= check("config_set でも辞書を入れ替えない（写しと実体が同じ辞書のまま）",
+                plain["config"] is arena.config and arena.config.get("mod_mark") == 1)
     plain["config"]["current_phase"] = 3                       # ゲームが試合の進みを書く
     plain["config"]["enemy_data"] = {0: {"type": "normal", "rank": 14},   # 実行時は int の鍵
                                      2: {"type": "normal", "rank": 21}}
@@ -1011,6 +1080,13 @@ def main():
     ok &= check("別のノードの入口には繋がない", two not in entrance1.connections)
     ok &= check("控えの置き場所もそのノード",
                 modfacility.get(town, two).placed[:2] == ("1", "20"))
+    lonely = types.SimpleNamespace(id="30", entrance_facility=None,
+                                   facilities={"60": types.SimpleNamespace(
+                                       id="60", name="宿だけ", facility_type="inn", connections=[])})
+    town_area.nodes["30"] = lonely
+    ok &= check("居るノードに繋ぎ先が無ければ、別のノードの入口を答えない",
+                modfacility.hub_of(town_area, node_id="30") == (None, None))
+    del town_area.nodes["30"]
 
     print("ノードが2つある街: 行けないノードに在る建物は移す")
     modfacility.despawn(town, two)
@@ -1022,6 +1098,16 @@ def main():
     ok &= check("プレイヤーの居るノードへ移る",
                 node_b.facilities.get(two) is moved and two not in node_a.facilities)
     ok &= check("前のノードの入口からは外れる", two not in entrance1.connections)
+    modfacility.despawn(town, two)
+    town.player.location = entrance1
+    modfacility.spawn(town, two, "1")
+    modfacility.registry()[two]["placed"] = None          # 控えの置き場所だけ空になった
+    town.player.location = entrance2
+    modfacility.spawn(town, two, "1")
+    ok &= check("控えの置き場所が空でも、行けないノードの古い建物を壊してから建てる",
+                two in node_b.facilities and two not in node_a.facilities
+                and two not in entrance1.connections)
+    moved = node_b.facilities.get(two)                    # 建て直した実体（以下の節が使う）
     ok &= check("控えの置き場所も書き換わる",
                 modfacility.get(town, two).placed[:2] == ("1", "20"))
     ok &= check("名前は写しから戻る",
@@ -1032,7 +1118,93 @@ def main():
     same = modfacility.spawn(town, two, "1")
     ok &= check("中に居るなら建て直さない", same is moved)
     town.player.location = entrance2
+
+    print("ノードが2つある街: 読み込みの間はセーブの言うノードに建てる")
+    inside_save = {"location": two, "current_area": "1", "current_node": "20"}
+
+    def reload_town(old_player, player_data):
+        """読み直しの形。世界の実体は新しく、主人公はまだ前のもの（または無い）。"""
+        fresh, fresh_area, fresh_a, fresh_b, _e1, fresh_e2 = make_two_node_town()
+        fresh.save_data_dict["player_data"] = dict(player_data)
+        fresh.player = old_player
+        modfacility.note_loading(fresh, fresh.save_data_dict)
+        return fresh, fresh_area, fresh_a, fresh_b, fresh_e2
+
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(None, inside_save)
+    loaded = modfacility.spawn(fresh, two, "1", world=fresh.world)
+    ok &= check("主人公がまだ居なくても、セーブのノードに建つ",
+                fresh_b.facilities.get(two) is loaded and two not in fresh_a.facilities)
+    ok &= check("読み込みの間は建て直さない",
+                modfacility.spawn(fresh, two, "1", world=fresh.world) is loaded)
+    fresh.player = types.SimpleNamespace(location=loaded, current_area=fresh_area)
+    ok &= check("主人公が作り直されたら控えは効かない",
+                modfacility.loading_node(fresh, fresh_area) is None)
+    ok &= check("作り直された後も建て直さない",
+                modfacility.spawn(fresh, two, "1", world=fresh.world) is loaded)
+
+    # 同じ世界をゲームの中から読み直す形。前の主人公は別のノードの施設（同じ id）に立っている。
+    stale = types.SimpleNamespace(location=entrance1, current_area=town_area)
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(stale, inside_save)
+    loaded = modfacility.spawn(fresh, two, "1", world=fresh.world)
+    ok &= check("前の主人公の立ち位置に引かれない", fresh_b.facilities.get(two) is loaded)
+    ok &= check("建っているものを前の主人公のノードへ移さない",
+                modfacility.spawn(fresh, two, "1", world=fresh.world) is loaded
+                and two not in fresh_a.facilities)
+
+    # 先頭のノードに建ってしまっていたら、読み込みの間にセーブのノードへ移す。
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(None, inside_save)
+    modfacility.forget_loading()
+    early_built = modfacility.spawn(fresh, two, "1", world=fresh.world)
+    ok &= check("控えが無ければ先頭のノードに建つ（今までの決め方）",
+                fresh_a.facilities.get(two) is early_built)
+    modfacility.note_loading(fresh, fresh.save_data_dict)
+    shifted = modfacility.spawn(fresh, two, "1", world=fresh.world)
+    ok &= check("読み込みの間にセーブのノードへ移る",
+                fresh_b.facilities.get(two) is shifted and two not in fresh_a.facilities)
+
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(
+        None, {"location": "900", "current_area": "9", "current_node": "20"})
+    ok &= check("別の土地に居るセーブは拠り所にしない",
+                modfacility.loading_node(fresh, fresh_area) is None)
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(
+        None, {"location": "50", "current_area": "1", "current_node": "99"})
+    ok &= check("引けないノードは拠り所にしない",
+                modfacility.loading_node(fresh, fresh_area) is None)
+    fresh, fresh_area, fresh_a, fresh_b, fresh_e2 = reload_town(None, inside_save)
+    ok &= check("読み込みの間は控えが引ける",
+                modfacility.loading_node(fresh, fresh_area) is fresh_b)
+    modfacility.forget_loading()
+    ok &= check("捨てたら引けない", modfacility.loading_node(fresh, fresh_area) is None)
     modfacility.unregister("914_home", app=town)
+
+    print("順: 持ち主が控えを読む前に建てても、次の保存で config を失わない")
+    arena_id = modfacility.register("915_invest", key="arena1", fields={"name": "円環"})
+    built = modfacility.spawn(app2, arena_id, "1", world=world2)
+    built.config.update(current_phase=2, enemy_data={0: {"data": {"rank": 82}}})
+    modfacility.snapshot_all(app2)
+    modfacility.forget()
+    app4, world4, _area4, _node4, _entrance4, _inn4 = make_town()
+    early = modfacility.spawn(app4, arena_id, "1", world=world4)
+    ok &= check("先に建てると config は既定のまま", "current_phase" not in early.config)
+    same_config = early.config
+    fixed_log = []
+    modfacility.restore_world(app4, world=world4, save_data_dict=app4.save_data_dict,
+                              write=fixed_log.append)
+    ok &= check("控えの config が戻る",
+                early.config.get("current_phase") == 2
+                and (early.config.get("enemy_data") or {}).get("0", {}).get("data", {}).get("rank") == 82)
+    ok &= check("実体の辞書は入れ替えない（写しが同じ辞書を指す）", early.config is same_config)
+    ok &= check("戻したことを記録する",
+                any("brought back the saved config" in row for row in fixed_log))
+    modfacility.snapshot_all(app4)
+    kept = modfacility._persisted_entry(app4, "915_invest", arena_id)
+    ok &= check("次の保存でも控えに残る",
+                ((kept or {}).get("snapshot") or {}).get("config", {}).get("current_phase") == 2)
+    again = []
+    modfacility.restore_world(app4, world=world4, save_data_dict=app4.save_data_dict,
+                              write=again.append)
+    ok &= check("揃っていれば書き直さない",
+                not any("brought back" in row for row in again))
 
     print("片付け: unregister で層も控えも消える")
     modfacility.unregister("915_invest", app=app2)

@@ -16,10 +16,8 @@ r"""闘技場の相手の強さと懸賞金を設定で決める。
 `current_phase` は施設の `config` に焼かれるので、この伸びはセーブをまたいで続く。
 
 懸賞金に乱数は乗っていない（同じ格で2回やると同額）。
-格30→173G / 43→282 / 44→288 / 58→359 / 71→426 / 85→452 / 97→454 で、
-**格70を超えると頭打ち**（85 と 97 の差は 2G）。式そのものは当てていない。
-格だけでも決まらず（`D` 32 の土地では格30で 177）、施設に焼いた格も読まない
-（上限で下げても素の格の額が出る）。
+伸びは高い格で鈍り、格70を超えると頭打ちになる。式そのものは当てていない。
+格だけでも決まらず、施設に焼いた格も読まない（上限で下げても素の格の額が出る。実測の値は GAME.md §2.11）。
 
 ## この MOD の当て所
 
@@ -44,10 +42,9 @@ r"""闘技場の相手の強さと懸賞金を設定で決める。
 審判は `in_colosseum_battle` が立っている間だけ、要約はその呼び出しの間だけ足す。
 要約の頼みは `guard_battle_summarizer` の名前で送られる（ゲーム側の取り違え。GAME.md §2.11）ので、
 名前だけでは衛兵戦の要約と見分けられず、呼び出しの間の印で見分ける。
-送り口は `401_battle_character_context` と同じ所で、後から生える別名はローダの `llm.watch_aliases` に任せる。
+送り口は `401_battle_character_context` と同じ所で、包むのはローダの窓口 `prompts.window`（TECH.md §5.18。下は `llm.on_request` で、後から生える別名も窓口が見張る）。
 
-**頼み文の難易度だけを変えても相手は弱くならない**（版1の実機。上限70を当てたのに
-敵のレベルは 72 と 86 のままで、`data.rank` も 71 / 85 で焼かれた）。
+頼み文の難易度だけを変えても相手は弱くならない（GAME.md §2.11）。
 ゲームは格を自分で計算し、**頼み文・保存・敵の数値の3か所で別々に使う**。
 だから3か所とも同じ値に揃える。
 
@@ -72,15 +69,21 @@ r"""闘技場の相手の強さと懸賞金を設定で決める。
 既出の闘士を頼み文に足す一文は 331 と同じ文面で、
 どちらも既に入っていれば足さない（読む順ではこちらが外側の包みで、先に足す）。
 
-版9: 難易度の関数・`generate_enemy_data`・試合の始め・`remove_party_member`・`add_text` のフックは、
+難易度の関数・`generate_enemy_data`・試合の始め・`remove_party_member`・`add_text` のフックは、
 引数を受け取った形のまま元の関数へ渡す（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
 難易度と懸賞金の文は来た側に合わせて差し替える。
+相手の名前は主人公や仲間と重ならないようにする（生成に伝え、それでも重なれば `generate_enemy_data` の戻りで改名する）。
 """
 
 import sys
+import threading
 import time
 
-from instantale_modloader import choices, defeat, frames, llm, loads, ui
+from instantale_modloader import battles, choices, defeat, frames, i18n, llm, loads, prompts, text_filters, ui
+from instantale_modloader.state import process_store
+
+#: 画面の文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "colosseum_custom.log"
 MARK = "_mod_colosseum_custom"
@@ -97,10 +100,13 @@ ARENA_TYPE = "colosseum"
 RANK_BASE, RANK_GAIN, RANK_DIV = 9, 4, 18
 
 #: 懸賞金の文の目印と、格を告げる文。文体はゲーム画面なので常体。
+#: 目印はゲームの文との照合なので原文のまま。画面の文は出す所で `t()` に通す。
 REWARD_MARK = "報酬として"
-ANNOUNCE_TEXT = "受付: 次の相手は{word}。腕試しにはちょうどいいだろう。"
-ANNOUNCE_RISK_TEXT = "受付: 次の相手は{word}。あんたの腕では命がいくつあっても足りんぞ。"
-DEFEAT_TEXT = "膝をついた。これ以上は続けられない。門番に肩を借り、闘技場の外へ退いた。"
+#: 懸賞金の文の原文（ゲームが `tr` に通す日本語。`{}` は額）。日本語表示のほかの形はここから作る（`is_prize_text`）。
+REWARD_SOURCE = "報酬として{}Gを貰った。"
+ANNOUNCE_TEXT = i18n.mark("受付: 次の相手は{word}。腕試しにはちょうどいいだろう。")
+ANNOUNCE_RISK_TEXT = i18n.mark("受付: 次の相手は{word}。あんたの腕では命がいくつあっても足りんぞ。")
+DEFEAT_TEXT = i18n.mark("膝をついた。これ以上は続けられない。門番に肩を借り、闘技場の外へ退いた。")
 
 #: 倒れた仲間を預かりへ入れるときに残す体力。
 SURVIVE_HP = 1
@@ -118,9 +124,10 @@ LAWFUL_WATCH_SIGNALS = 10
 
 #: 格の言い換え。ゲーム自身の頼み文の説明（ランク1が凡人や雑魚動物、
 #: ランク70が伝説の勇者や魔王、半神の怪物）に合わせてある。
-RANK_WORDS = ((10, "駆け出しの闘士"), (25, "腕に覚えのある程度の相手"),
-              (45, "一角の闘士"), (70, "歴戦の猛者"),
-              (100, "伝説に並ぶ強者"), (None, "神話の域の化け物"))
+#: 語は原文で持ち（ログにも書く）、画面に出す所で `t()` に通す。
+RANK_WORDS = ((10, i18n.mark("駆け出しの闘士")), (25, i18n.mark("腕に覚えのある程度の相手")),
+              (45, i18n.mark("一角の闘士")), (70, i18n.mark("歴戦の猛者")),
+              (100, i18n.mark("伝説に並ぶ強者")), (None, i18n.mark("神話の域の化け物")))
 
 #: 敵の数値を作る関数（`scripts.functions`。GAME.md §2.20）。
 #: 闘技場の相手の**実際の強さ**はここで決まる。依頼の敵も同じ関数を通るので、
@@ -158,29 +165,32 @@ NONLETHAL_NARRATION = False
 #: 「殺し合いではない」だけを渡した版では、審判が描写の中で「審判が試合を止めた」と書いて
 #: ダメージを付けず、以後の手も戦闘ログのその一文を引き継いで効果を出さなくなった
 #: （敵の体力が残ったまま、試合が終わらなくなった。実機）。
-NONLETHAL_MARK = "【闘技場の試合】"
-NONLETHAL_NOTE = ("\n\n" + NONLETHAL_MARK + "\n"
-                  "これは観客の前で行う闘技場の試合で、殺し合いではない。"
-                  "これは描写の言葉づかいだけの指示で、攻撃・ダメージ・効果の判定は普段どおり出すこと。"
-                  "試合の決着はゲームが体力で判定する。"
-                  "体力が残っている者を描写の中で倒したり、試合を止めたり、決着させたりしない"
-                  "（戦闘ログにそう書かれていても、体力が残っていれば試合は続いている）。"
-                  "体力が尽きた者も死なず、気を失う・降参する・膝をついて退く・担ぎ出されるなどして試合から退く。"
-                  "絶命・惨殺・致命傷・遺体の描写はしない。")
+NONLETHAL_MARK = i18n.mark("【闘技場の試合】")
+#: 最後の user の本文と一文の区切り（本文の末尾は削らない）。
+NONLETHAL_SEP = "\n\n"
+#: 一文はプロンプトの言語で足す（`p.lang`。英語は `lang/en.json`、表に無い言語は英語。TECH.md §5.17）。
+#: 見出しは `NONLETHAL_MARK` と同じ字で始める。前の版はどの言語のプロンプトにも日本語の文を足していた。
+NONLETHAL_TEXT = i18n.mark(
+    "【闘技場の試合】\n"
+    "これは観客の前で行う闘技場の試合で、殺し合いではない。"
+    "これは描写の言葉づかいだけの指示で、攻撃・ダメージ・効果の判定は普段どおり出すこと。"
+    "試合の決着はゲームが体力で判定する。"
+    "体力が残っている者を描写の中で倒したり、試合を止めたり、決着させたりしない"
+    "（戦闘ログにそう書かれていても、体力が残っていれば試合は続いている）。"
+    "体力が尽きた者も死なず、気を失う・降参する・膝をついて退く・担ぎ出されるなどして試合から退く。"
+    "絶命・惨殺・致命傷・遺体の描写はしない。")
+NONLETHAL_NOTE = NONLETHAL_SEP + NONLETHAL_TEXT
 #: 試合の要約へ足す一文。要約は決着の後なので判定の話は要らない。
-NONLETHAL_SUMMARY_NOTE = ("\n\n" + NONLETHAL_MARK + "\n"
-                          "これは観客の前で行う闘技場の試合で、殺し合いではない。"
-                          "敗れた者も死なず、気を失う・降参する・担ぎ出されるなどして退いた。"
-                          "絶命・惨殺・致命傷・遺体の描写はしない。")
+NONLETHAL_SUMMARY_TEXT = i18n.mark(
+    "【闘技場の試合】\n"
+    "これは観客の前で行う闘技場の試合で、殺し合いではない。"
+    "敗れた者も死なず、気を失う・降参する・担ぎ出されるなどして退いた。"
+    "絶命・惨殺・致命傷・遺体の描写はしない。")
+NONLETHAL_SUMMARY_NOTE = NONLETHAL_SEP + NONLETHAL_SUMMARY_TEXT
 
 #: 審判と要約の送り口（`401_battle_character_context` と同じ所）。
-#: 審判は `llm_manager_battle`、要約は `llm_manager` を通る。
-NARRATION_SEND_TARGETS = (
-    "scripts.llm.llm_manager_battle:send_request",
-    "scripts.llm.llm_manager_battle:send_request_with_no_structure",
-    "scripts.llm.llm_manager:send_request",
-    "scripts.llm.llm_manager:send_request_with_no_structure",
-)
+#: 審判は `llm_manager_battle`、要約は `llm_manager` を通る。選び方はローダの `llm.send_targets`。
+NARRATION_SEND_TARGETS = llm.send_targets("llm_manager_battle", "llm_manager")
 #: 審判の manager_name の頭。
 REFEREE_PREFIX = "referee_"
 #: 試合の要約の manager_name（ゲームは衛兵戦の名前で送る。GAME.md §2.11）。
@@ -188,10 +198,41 @@ SUMMARY_MANAGERS = ("colosseum_battle_summarizer", "guard_battle_summarizer")
 
 #: 既に出た闘士を頼み文へ足す一文。`331_facility_investment` と同じ文面
 #: （どちらが先に足しても二重にしないため、頭の句で見分ける）。
-VARIETY_NOTE = ("この闘技場には既に {names} が出場している。"
-                "名前も出自も戦い方もこれらとは重ならない、別の闘士を作ること。")
+#: 文はプロンプトの言語で引く（英語は `lang/en.json`。331 の `catalog.ARENA_VARIETY_NOTES` の英語と同じ字）。
+#: 頭の句は `{names}` の前の部分（`note_head`）。前の版はどの言語のプロンプトにも日本語の文を足していた。
+VARIETY_NOTE = i18n.mark("この闘技場には既に {names} が出場している。"
+                         "名前も出自も戦い方もこれらとは重ならない、別の闘士を作ること。")
 VARIETY_HEAD = "この闘技場には既に"
 VARIETY_LIMIT = 8
+
+#: 名前の括り方と並べ方（言語ごと。`t.pick` で引き、表に無い言語は英語）。331 の `catalog.ARENA_NAME_FORMS` と同じ表。
+#: 名前そのものに読点を含むことがあるので1人ずつ括る（331 の実機）。
+NAME_LIST_FORMS = {"ja": ("「{}」", ""), "en": ('"{}"', ", ")}
+
+#: 主人公の一行の名前を相手に使わせない一文と、それでも重なったときの名前。
+#: 街の概要に主人公の名が載ると、LLM が相手にその名を付けることがある（実機）。
+#: 同じ名前だと審判の攻撃先が主人公にも当たる（VERIFICATION.md §3.126）。
+OWN_NAMES_NOTE = i18n.mark("闘士の名前に {names} を使ってはならない（挑戦者の一行の名前である）。")
+OWN_NAMES_HEAD = "闘士の名前に"
+#: 改名した名前は施設の `enemy_data` に保存されるので、世界の言語で書く（`i18n.context().world`。表に無い言語は英語）。
+SAME_NAME_RENAME = i18n.mark("{name}の名を騙る闘士")
+
+
+def note_head(template, lang="ja"):
+    """一文 `template`（原文）の、言語 `lang` の形の頭の句（`{names}` の前）。二重に足さないための目印。"""
+    return t(template, _lang=lang).split("{names}")[0].strip()
+
+
+def name_list(names, lang="ja"):
+    """名前を言語 `lang` の形で括って並べた文字列。"""
+    wrap, sep = t.pick(NAME_LIST_FORMS, _lang=lang)
+    return sep.join(wrap.format(name) for name in names)
+
+
+#: 相手を作る包みに入っている深さ（スレッドごと）。英語表示では、言語別のモジュールに `151_` が足した関数と、
+#: それが呼ぶ日本語用の関数の両方をこの MOD が包む（`llm.wrap_prompt`）。内側の包みは素通しにして、
+#: 格の組み直しを二重に掛けない。
+_GENERATING = threading.local()
 
 
 def rank_word(rank):
@@ -212,13 +253,42 @@ def difficulty_from(raw, index):
     return raw * float(RANK_DIV) / (RANK_BASE + RANK_GAIN * index)
 
 
-def variety_note(names):
-    """既に出た闘士を並べた一文。名前が無ければ空。"""
+def variety_note(names, lang="ja"):
+    """既に出た闘士を並べた一文（言語 `lang` の形）。名前が無ければ空。"""
     names = [str(n).strip() for n in names if isinstance(n, str) and str(n).strip()]
     if not names:
         return ""
-    return VARIETY_NOTE.format(
-        names="".join("「{}」".format(name) for name in names[-VARIETY_LIMIT:]))
+    return t(VARIETY_NOTE, _lang=lang).format(names=name_list(names[-VARIETY_LIMIT:], lang))
+
+
+def own_names_note(names, lang="ja"):
+    """主人公の一行の名前を使わせない一文（言語 `lang` の形）。名前が無ければ空。"""
+    names = [str(n).strip() for n in names if isinstance(n, str) and str(n).strip()]
+    if not names:
+        return ""
+    return t(OWN_NAMES_NOTE, _lang=lang).format(names=name_list(names, lang))
+
+
+def renamed(name, lang="ja"):
+    """主人公の一行と重なった相手の名前の付け直し（言語 `lang` の形）。"""
+    return t(SAME_NAME_RENAME, _lang=lang).format(name=name)
+
+
+def name_key(name):
+    """同じ名前かを比べる形（空白と中黒の違いは同じ名前に数える）。"""
+    if not isinstance(name, str):
+        return ""
+    return "".join(ch for ch in name if not ch.isspace() and ch not in "・･.").casefold()
+
+
+def is_prize_text(text):
+    """懸賞金の文か。日本語の目印か、ゲームの今の言語の文の形（ローダの `i18n.game_shapes`）に当たれば真。
+
+    日本語の目印だけを見ていた間は、英語表示で懸賞金の設定が効かなかった（VERIFICATION.md §3.151）。
+    """
+    if REWARD_MARK in text:
+        return True
+    return any(regex.search(text) for regex in i18n.game_shapes(REWARD_SOURCE))
 
 
 def replace_amount(text, base, want):
@@ -234,33 +304,6 @@ def replace_amount(text, base, want):
             new = "{:,}".format(want) if "," in form else str(want)
             return text.replace(form, new, 1)
     return None
-
-
-def append_note(message, note):
-    """最後の user message の末尾に `note` を足した写しを返す。足さなければ `message` そのもの。
-
-    呼び出し元の list も dict も書き換えない（ゲームが同じ list を持ち続けているため）。
-    既に印が入っていれば足さない（別名の包みが二重に掛かったときや再送の保険）。
-    """
-    if not isinstance(message, list):
-        return message
-    for item in message:
-        content = item.get("content") if isinstance(item, dict) else None
-        if isinstance(content, str) and NONLETHAL_MARK in content:
-            return message
-    for index in range(len(message) - 1, -1, -1):
-        item = message[index]
-        if not isinstance(item, dict) or item.get("role") != "user":
-            continue
-        content = item.get("content")
-        if not isinstance(content, str):
-            continue
-        rewritten = list(message)
-        replacement = dict(item)
-        replacement["content"] = content + note
-        rewritten[index] = replacement
-        return rewritten
-    return message
 
 
 class _LocationView(object):
@@ -280,24 +323,28 @@ class _LocationView(object):
         setattr(object.__getattribute__(self, "_target"), name, value)
 
 
-def vary_location(location, names):
-    """頼み文に渡す `location` に、既出の闘士の一文を足したものを返す。
+def vary_location(location, names, lang="ja"):
+    """頼み文に渡す `location` に、既出の闘士の一文（言語 `lang` の形）を足したものを返す。
 
     ゲームの頼み文が読むのは施設の名前と概要だけ（GAME.md §2.11）なので概要の末尾に足す。
     既に同じ一文が入っていればそのまま返す。
     """
-    note = variety_note(names)
+    return with_note(location, variety_note(names, lang), note_head(VARIETY_NOTE, lang))
+
+
+def with_note(location, note, head):
+    """`location` の概要の末尾に一文を足したものを返す。`head` が既に入っていればそのまま返す。"""
     if not note or location is None:
         return location
     if isinstance(location, dict):
         description = location.get("description") or ""
-        if VARIETY_HEAD in description:
+        if head in description:
             return location
         copied = dict(location)
         copied["description"] = "{}\n{}".format(description, note).strip()
         return copied
     description = getattr(location, "description", None) or ""
-    if VARIETY_HEAD in description:
+    if head in description:
         return location
     return _LocationView(location, "{}\n{}".format(description, note).strip())
 
@@ -312,14 +359,11 @@ def apply(ctx):
     #: 置き場は `sys`（`332_` と同じ理由）。当て直しは最初の LLM の呼び出しのときに背景スレッドの
     #: `boot()` から来るので、相手を仕込んでいる最中に挟まることがある。ここで作り直した空の器を
     #: 新しいラッパが握ると、窓が見えないまま素の格で相手が作られ、そのまま保存される。
-    #: 版が上がって足した項目は `setdefault` で埋める（前の世代の器にはまだ無い）。
-    state = getattr(sys, STATE_STORE_ATTR, None)
-    if not isinstance(state, dict):
-        state = {}
-        setattr(sys, STATE_STORE_ATTR, state)
-    for _name, _value in (("survived", False), ("reward", None), ("window", None),
-                          ("summarizing", 0), ("fallen", {}), ("lawful_guard", None)):
-        state.setdefault(_name, _value)
+    #: 版が上がって足した項目は埋める（前の世代の器にはまだ無い。ローダの state.process_store）。
+    state = process_store(STATE_STORE_ATTR, {
+        "survived": False, "reward": None, "window": None,
+        "summarizing": 0, "fallen": {}, "lawful_guard": None,
+    })
 
     # ------------------------------------------------------------------ 設定
     def rank_untouched():
@@ -339,23 +383,13 @@ def apply(ctx):
     # -------------------------------------------------------------- 写し取り
     def level_of(app):
         value = frames.attr(frames.attr(app, "player", None), "experience_level", None)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not frames.is_number(value):
             return 1
         return max(1, int(value))
 
-    def facility_of(app):
-        """立っている施設。id しか持っていない作りなら街から引く。"""
-        player = frames.attr(app, "player", None)
-        location = frames.attr(player, "location", None)
-        if location is None or isinstance(location, (str, int)):
-            area = ui.current_area(app)
-            found, _node = ui.find_facility(area, location) if area is not None else (None, None)
-            return found
-        return location
-
     def arena_of(app):
         """立っている施設が闘技場ならそれ。よそなら None。"""
-        facility = facility_of(app)
+        facility = ui.current_facility(app)
         if facility is None or ui.facility_type_of(facility) != ARENA_TYPE:
             return None
         return facility
@@ -367,9 +401,19 @@ def apply(ctx):
     def match_index(app):
         """この闘技場で何試合目か（`current_phase` / 2）。読めなければ 0。"""
         phase = config_of(arena_of(app)).get("current_phase")
-        if isinstance(phase, bool) or not isinstance(phase, (int, float)):
+        if not frames.is_number(phase):
             return 0
         return max(0, int(phase) // 2)
+
+    def party_names(app):
+        """主人公と仲間の名前。"""
+        party = getattr(app, "party", None)
+        members = list(party.values()) if isinstance(party, dict) else []
+        player = getattr(app, "player", None)
+        if player is not None and not any(member is player for member in members):
+            members.append(player)
+        names = [getattr(member, "name", None) for member in members]
+        return [name for name in names if isinstance(name, str) and name.strip()]
 
     def fighters_so_far(app):
         """この闘技場に既に出た相手の名前（ゲームが貯める順）。"""
@@ -399,14 +443,13 @@ def apply(ctx):
             return None
         try:
             values = [v for v in (fn(ui.current_area(app), getattr(app, "world", None)) or ())
-                      if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                      if frames.is_number(v)]
         except Exception:
             return None
         if not values:
             return None
-        # ゲームは一覧の**平均を四捨五入してから**式に入れる（実測。GAME.md §2.11）。
-        # 小数のまま計算すると告げる格が1ずれ（平均 69.33 の土地で 35 と出たが実際は 34）、
-        # 切り捨てでも1ずれる（平均 31.67 の土地で 29 と出たが実際は 30）。
+        # ゲームは一覧の**平均を四捨五入してから**式に入れる。
+        # 小数のままでも切り捨てでも、告げる格が1ずれる（GAME.md §2.11）。
         return int(round(sum(values) / float(len(values))))
 
     # ------------------------------------------------------ 相手の強さを決める
@@ -414,7 +457,7 @@ def apply(ctx):
         """ゲームが決めた難易度を設定で組み直す。素のままなら `raw` をそのまま返す。"""
         if rank_untouched():
             return raw
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+        if not frames.is_number(raw) or raw <= 0:
             return raw
         difficulty = difficulty_from(raw, index)
         start = difficulty * RANK_BASE / float(RANK_DIV)
@@ -436,10 +479,16 @@ def apply(ctx):
         index = max(0, int(phase) // 2) if isinstance(phase, (int, float)) else 0
         enemies = config.get("enemy_data")
         if isinstance(enemies, dict):
-            entry = enemies.get(str(int(phase))) if isinstance(phase, (int, float)) else None
+            # 鍵はセーブから読んだ分が文字列、読み込みの後に戦った分が数（GAME.md §2.11）。
+            # 試合の直後の賞金は数の鍵の側を引くので、両方を見る。
+            entry = None
+            if frames.is_number(phase):
+                entry = enemies.get(int(phase))
+                if entry is None:
+                    entry = enemies.get(str(int(phase)))
             data = entry.get("data") if isinstance(entry, dict) else None
             rank = data.get("rank") if isinstance(data, dict) else None
-            if isinstance(rank, (int, float)) and not isinstance(rank, bool):
+            if frames.is_number(rank):
                 return int(rank)          # 既に作られている相手（調整後の値）
         difficulty = area_difficulty(app)
         if difficulty is None:
@@ -484,8 +533,7 @@ def apply(ctx):
 
         ゲームは敵の数値を施設に焼いた格から作る（実機。焼いた格が 16 なら 16 が渡る）。
         焼く格は `generate_enemy_data` で既に揃えてあるので、渡ってきたのがその値なら触らない。
-        組み直した値をもう一度組み直すと、上限以外の設定では二重に掛かる
-        （伸び0で格16に揃えた試合で、16 をさらに 6 へ下げ、敵がレベル7になった）。
+        組み直した値をもう一度組み直すと、上限以外の設定では二重に掛かる（VERIFICATION.md §3.69 #3）。
         ここで組み直すのは、揃える前の素の値が渡ってきたときと、頼み文を見ていないときだけ。
         """
         opened = window()
@@ -504,7 +552,7 @@ def apply(ctx):
             """相手の**実際の強さ**。レベルも能力値もこの難易度1つから決まる。
 
             引数は (enemy_tier, quest_difficulty)。受け取った形のまま渡し、`quest_difficulty` だけを
-            来た側に合わせて差し替える（版6 は引数名を本体に揃えた。版9 から名前で受けない）。
+            来た側に合わせて差し替える。
             """
             try:
                 quest_difficulty = frames.arg(args, kwargs, "quest_difficulty", 1)
@@ -518,13 +566,8 @@ def apply(ctx):
     for _name in ENEMY_NUMBER_FNS:
         install_enemy_number(_name)
 
-    @ctx.wrap("__main__:BattleStartManager.start_battle", required=False, safe=True)
-    def start_battle(orig, self, *args, **kwargs):
-        """相手が出来上がったら窓を閉じる。"""
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            close_window()
+    # 相手が出来上がったら窓を閉じる（戦闘の始まりの後。ローダの窓口 battles。投げた回も閉じる）。
+    battles.on(OWNER, ctx, (battles.START,), after=lambda call: close_window(), always=True, write=write)
 
     @ctx.wrap("__main__:ColosseumMatchStart.generate_enemy_data", required=False,
               safe=True)
@@ -545,35 +588,62 @@ def apply(ctx):
                 write("saved rank: {} -> {}".format(opened["raw"], opened["new"]))
         except Exception:
             ctx.log_exc("colosseum: cannot align the saved rank")
+        try:
+            data = result.get("data") if isinstance(result, dict) else None
+            app = getattr(self, "app", None) or ui.find_app()
+            if isinstance(data, dict) and name_key(data.get("name")) in \
+                    set(name_key(name) for name in party_names(app)):
+                new_name = renamed(data["name"], i18n.context().world)
+                write("same name as the party: {!r} -> {!r}".format(data["name"], new_name))
+                data["name"] = new_name
+        except Exception:
+            ctx.log_exc("colosseum: cannot check the opponent's name")
         return result
 
-    @ctx.wrap("scripts.llm.llm_manager:colosseum_enemy_generator", required=False)
+    # 英語表示のゲームは言語別のモジュールの関数を呼ぶ。今の版の英語のモジュールにはこの関数が無く、
+    # `151_` が足した関数が日本語用の関数を呼ぶ（TECH.md §5.3 `lend_senders`）。ゲームが英語の関数を持つ版にも
+    # 当たるよう、包みは言語別のモジュールにも当てる（`llm.wrap_prompt`）。両方に当たった回は内側を素通しにする。
+    @llm.wrap_prompt(ctx, "scripts.llm.llm_manager:colosseum_enemy_generator", required=False)
     def enemy_generator(orig, *args, **kwargs):
         """頼み文に載る格を組み直し、既出の闘士を足す。
 
         難易度は第4位置引数で渡る（実測）が、`kwargs` で来ても拾えるようにしてある。
         ここは**描写にしか効かない**（実際の強さは `get_enemy_*` の側）。
+        引数は (location, area, world, npc_difficulty_level)。来た側に合わせて差し替える（`frames.arg` / `replace_arg`）。
+        足す一文はプロンプトの言語（`llm.prompt_language()`）で書く。
         """
+        if getattr(_GENERATING, "depth", 0) > 0:
+            return orig(*args, **kwargs)
         try:
             app = ui.find_app()
-            if "npc_difficulty_level" in kwargs:
-                kwargs["npc_difficulty_level"] = adjust_difficulty(
-                    app, kwargs["npc_difficulty_level"], "prompt rank")
-            elif len(args) >= 4:
-                args = (args[:3] + (adjust_difficulty(app, args[3], "prompt rank"),)
-                        + args[4:])
+            lang = llm.prompt_language()
+            level = frames.arg(args, kwargs, "npc_difficulty_level", 3, frames.MISSING)
+            if level is not frames.MISSING:
+                args, kwargs, _ = frames.replace_arg(
+                    args, kwargs, "npc_difficulty_level", 3,
+                    adjust_difficulty(app, level, "prompt rank"))
             if VARY_OPPONENT:
                 names = fighters_so_far(app)
                 if names:
-                    if args:
-                        args = (vary_location(args[0], names),) + args[1:]
-                    elif "location" in kwargs:
-                        kwargs["location"] = vary_location(kwargs["location"], names)
+                    location = frames.arg(args, kwargs, "location", 0, frames.MISSING)
+                    if location is not frames.MISSING:
+                        args, kwargs, _ = frames.replace_arg(
+                            args, kwargs, "location", 0, vary_location(location, names, lang))
                     write("variety: {} earlier fighter(s) told to the generator".format(
                         len(names)))
+            note = own_names_note(party_names(app), lang)
+            location = frames.arg(args, kwargs, "location", 0, frames.MISSING)
+            if location is not frames.MISSING:
+                args, kwargs, _ = frames.replace_arg(
+                    args, kwargs, "location", 0,
+                    with_note(location, note, note_head(OWN_NAMES_NOTE, lang)))
         except Exception:
             ctx.log_exc("colosseum: cannot adjust the opponent")
-        return orig(*args, **kwargs)
+        _GENERATING.depth = getattr(_GENERATING, "depth", 0) + 1
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            _GENERATING.depth -= 1
 
     # ------------------------------------------------------ 申し込む前の口上
     @ctx.wrap("__main__:EntryColosseumMatchManager.method", required=False, safe=True)
@@ -587,7 +657,7 @@ def apply(ctx):
                 if rank:
                     risky = rank > level_of(app) * RISK_RATIO
                     text = ANNOUNCE_RISK_TEXT if risky else ANNOUNCE_TEXT
-                    screen.say(app, text.format(word=rank_word(rank)))
+                    screen.say(app, t(text, word=t(rank_word(rank))))
                     write("announce: rank {} ({}) vs level {}".format(
                         rank, rank_word(rank), level_of(app)))
         except Exception:
@@ -625,7 +695,7 @@ def apply(ctx):
             return None
         state["survived"] = True
         write("surrender: ending the match as an escape")
-        return {"text": DEFEAT_TEXT, "then": lambda app: restore_lawfulness(app, "surrendered")}
+        return {"text": t(DEFEAT_TEXT), "then":lambda app: restore_lawfulness(app, "surrendered")}
 
     defeat.declare(OWNER, ctx, spare)
 
@@ -758,7 +828,7 @@ def apply(ctx):
                 continue
             value = kept["value"]
             hp = getattr(value, "current_hp", None)
-            if isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 0:
+            if frames.is_number(hp) and hp <= 0:
                 value.current_hp = SURVIVE_HP
             escaped[member_id] = value
             write("fallen: handed {} ({}) to escaped_member_in_battle, hp {} -> {}".format(
@@ -789,54 +859,63 @@ def apply(ctx):
                         ctx.log_exc("colosseum: cannot put {}.{} back".format(member_id, name))
         fallen.clear()
 
-    @ctx.wrap("__main__:BattleEndManager.end_phase", required=False)
-    def escaped_end_phase(orig, self, *args, **kwargs):
-        """闘技場から逃げた（負けて切り上げた）試合の終わり。倒れた仲間を連れて戻る。"""
-        app = getattr(self, "app", None) or ui.find_app()
+    # 試合の終わり方の前後はローダの窓口 battles（TECH.md §3.3.21）。後の処理は orig が投げても来る（always=True）。
+    def escaped_before(call):
+        """闘技場から逃げた（負けて切り上げた）試合の終わりの前。倒れた仲間を預ける。
+
+        闘技場の旗は終わり方の後で下りるので、闘技場の試合かは orig の前に読んで後の処理へ渡す（`call.memo`）。
+        """
+        app = call.app
         arena = bool(getattr(app, "in_colosseum_battle", False))
         if arena:
             try:
                 hand_over_fallen(app)
             except Exception:
                 ctx.log_exc("colosseum: cannot hand over the fallen members")
-            arm_lawfulness("escaped")
+            # 前の処理が投げると窓口が握って memo が None になり、預けた仲間を後の処理で戻さなくなる。
+            try:
+                arm_lawfulness("escaped")
+            except Exception:
+                ctx.log_exc("colosseum: cannot arm the lawfulness watch")
+        return arena
+
+    def escaped_after(call):
+        """逃げた試合の終わりの後。倒れた仲間を連れて戻り、下がった手配度を拾う。"""
+        if not call.memo:
+            return
+        app = call.app
         try:
-            return orig(self, *args, **kwargs)
-        finally:
-            if arena:
-                try:
-                    restore_fallen(app, "escaped")
-                except Exception:
-                    ctx.log_exc("colosseum: cannot bring the fallen members back")
-                restore_lawfulness(app, "escaped")
+            restore_fallen(app, "escaped")
+        except Exception:
+            ctx.log_exc("colosseum: cannot bring the fallen members back")
+        restore_lawfulness(app, "escaped")
+
+    battles.on(OWNER, ctx, (battles.END_NORMAL,), before=escaped_before, after=escaped_after,
+               always=True, write=write)
 
     # -------------------------------------------------------------- 懸賞金
-    @ctx.wrap("__main__:InstantaleApp.add_text", required=False, safe=True)
-    def add_text(orig, self, *args, **kwargs):
-        """懸賞金の文の額を、こちらが払う額に書き換える。
+    def prize_text(context, app):
+        """懸賞金の文の額を、こちらが払う額に書き換える（ローダの窓口 `text_filters`）。
 
         試合の終わりの間（`state["reward"]`）だけ働く。
         書き換えられた回だけ、後で所持金の差額を足す（食い違わせないため）。
         """
         pending = state.get("reward")
-        context = frames.arg(args, kwargs, "context", 0)
-        if pending and isinstance(context, str) and REWARD_MARK in context:
-            try:
-                base = ui.parse_coin(context)
-                if base is not None and base > 0:
-                    want = max(0, int(round(base * pending["mult"])))
-                    rewritten = replace_amount(context, base, want)
-                    if rewritten is not None:
-                        pending["base"], pending["want"] = base, want
-                        args, kwargs, _ = frames.replace_arg(args, kwargs, "context", 0, rewritten)
-                        write("reward: {} -> {} (x{:.2f})".format(
-                            base, want, pending["mult"]))
-                    else:
-                        write("WARN reward: cannot rewrite the amount in {!r}".format(
-                            context))
-            except Exception:
-                ctx.log_exc("colosseum: cannot rewrite the prize")
-        return orig(self, *args, **kwargs)
+        if not pending or not isinstance(context, str) or not is_prize_text(context):
+            return None
+        base = ui.parse_coin(context)
+        if base is None or base <= 0:
+            return None
+        want = max(0, int(round(base * pending["mult"])))
+        rewritten = replace_amount(context, base, want)
+        if rewritten is None:
+            write("WARN reward: cannot rewrite the amount in {!r}".format(context))
+            return None
+        pending["base"], pending["want"] = base, want
+        write("reward: {} -> {} (x{:.2f})".format(base, want, pending["mult"]))
+        return rewritten
+
+    text_filters.on(OWNER, ctx, prize_text, write=write)
 
     def settle(app, before):
         """ゲームが入れた額と、こちらが言った額の差を埋める。"""
@@ -854,30 +933,23 @@ def apply(ctx):
         diff = want - moved
         if diff == 0:
             return
-        ui.add_gold(app, diff, on_error=lambda msg:
+        ui.add_gold(app, diff, refresh=True, on_error=lambda msg:
                     write("WARN reward: cannot correct: {}".format(msg)))
         write("reward: the game paid {}, we promised {}; corrected {:+d}".format(
             moved, want, diff))
 
-    @ctx.wrap("__main__:BattleEndInColosseum.end_phase", required=False)
-    def end_phase(orig, self, *args, **kwargs):
-        """勝った試合の終わり。倒れた仲間を連れて戻り、懸賞金に倍率を乗せる。"""
-        app = getattr(self, "app", None) or ui.find_app()
+    def won_before(call):
+        """勝った試合の終わりの前。倒れた仲間を預け、懸賞金に倍率を乗せる印を立てる。
+
+        所持金は終わり方の中で動き（実機）、文の額は orig の中で `prize_text` が `state["reward"]` を見て書き換える。
+        倍率を乗せる回は、控えた所持金を後の処理へ渡す（`call.memo`）。
+        """
+        app = call.app
         try:
             hand_over_fallen(app)
         except Exception:
             ctx.log_exc("colosseum: cannot hand over the fallen members")
         state["lawful_guard"] = None            # 勝った試合の手配度には触らない
-        try:
-            return won_end_phase(orig, self, app, *args, **kwargs)
-        finally:
-            try:
-                restore_fallen(app, "won")
-            except Exception:
-                ctx.log_exc("colosseum: cannot bring the fallen members back")
-
-    def won_end_phase(orig, self, app, *args, **kwargs):
-        """勝ったときの懸賞金に倍率を乗せる。所持金はこの中で動く（実機）。"""
         rank = None
         try:
             rank = expected_rank(app)
@@ -889,17 +961,27 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("colosseum: cannot work out the prize")
         if multiplier == 1.0:
-            return orig(self, *args, **kwargs)
+            return None
         before = ui.gold_of(app)
         state["reward"] = {"mult": multiplier, "base": None, "want": None}
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
+        return {"before": before}
+
+    def won_after(call):
+        """勝った試合の終わりの後。懸賞金の差を埋めてから、倒れた仲間を連れて戻る。"""
+        app = call.app
+        if call.memo is not None:
             try:
-                settle(app, before)
+                settle(app, call.memo.get("before"))
             except Exception:
                 ctx.log_exc("colosseum: cannot settle the prize")
             state["reward"] = None
+        try:
+            restore_fallen(app, "won")
+        except Exception:
+            ctx.log_exc("colosseum: cannot bring the fallen members back")
+
+    battles.on(OWNER, ctx, (battles.END_COLOSSEUM,), before=won_before, after=won_after,
+               always=True, write=write)
 
     # -------------------------------------------------------- 死なずに退く描写
     def narration_kind(manager_name):
@@ -922,7 +1004,8 @@ def apply(ctx):
                 return "summary"
         return None
 
-    @ctx.wrap("scripts.llm.llm_manager:colosseum_battle_summarizer", required=False)
+    # 言語別のモジュールにも当てる（相手を作る包みと同じ理由）。両方に当たると深さが2になるだけで、見分けは同じ。
+    @llm.wrap_prompt(ctx, "scripts.llm.llm_manager:colosseum_battle_summarizer", required=False)
     def battle_summarizer(orig, *args, **kwargs):
         """試合の要約を頼んでいる間だけ印を立てる（送り口で衛兵戦と見分けるため）。"""
         state["summarizing"] += 1
@@ -931,31 +1014,29 @@ def apply(ctx):
         finally:
             state["summarizing"] -= 1
 
-    def install_send(target):
-        """送り口1つに包みを掛ける。`llm.watch_aliases` が対象ごとに呼ぶ。"""
-        @ctx.wrap(target, required=False, safe=True)
-        def narration_send(orig, *args, **kwargs):
-            manager_name = args[0] if args else kwargs.get("manager_name")
-            try:
-                kind = narration_kind(manager_name)
-                if kind is not None:
-                    note = NONLETHAL_SUMMARY_NOTE if kind == "summary" else NONLETHAL_NOTE
-                    if len(args) >= 2 and isinstance(args[1], list):
-                        replaced = append_note(args[1], note)
-                        if replaced is not args[1]:
-                            args = args[:1] + (replaced,) + args[2:]
-                            write("nonlethal: {} ({})".format(manager_name, kind))
-                    elif isinstance(kwargs.get("message"), list):
-                        replaced = append_note(kwargs["message"], note)
-                        if replaced is not kwargs["message"]:
-                            kwargs = dict(kwargs, message=replaced)
-                            write("nonlethal: {} ({})".format(manager_name, kind))
-            except Exception:
-                ctx.log_exc("colosseum: cannot add the nonlethal note")
-            return orig(*args, **kwargs)
+    def narration_manager(manager_name):
+        """審判か試合の要約の頼みの名前か（窓口の絞り。闘技場かどうかは `narration_kind` で見る）。"""
+        return manager_name.startswith(REFEREE_PREFIX) or manager_name in SUMMARY_MANAGERS
 
-    # 送り口はプロバイダの初期化後に生える。後生えと別名はローダの見張りに任せる。
-    llm.watch_aliases(ctx, list(NARRATION_SEND_TARGETS), install_send,
-                      label="colosseum custom")
+    # 送り口はプロバイダの初期化後に生え、ゲームが作り直す。包むのはローダの1か所（TECH.md §5.18）。
+    # 前の版は `llm.on_request` と `llm.edit_turn` で同じ字を足していた。
+    narration = prompts.window(OWNER, ctx, narration_manager, write=write,
+                               targets=NARRATION_SEND_TARGETS)
+
+    @narration.edit
+    def nonlethal_note(p):
+        """審判と試合の要約の頼みの、最後の user の末尾に一文を足す（空行で区切り、本文の末尾は削らない）。
+
+        一文と印はプロンプトの言語（`p.lang`）で引く。英語表示の要約は日本語用の関数のプロンプトを
+        英語の送り口で送る（`151_`）ので、`p.lang` は英語になり、英語の一文を足す。
+        既に印が入っていれば足さない（再送や別名の送り口が重なったときの保険）。
+        """
+        kind = narration_kind(p.manager)
+        if kind is None:
+            return
+        text = NONLETHAL_SUMMARY_TEXT if kind == "summary" else NONLETHAL_TEXT
+        if p.append(t(text, _lang=p.lang), role="user", last=True,
+                    unless=t(NONLETHAL_MARK, _lang=p.lang), sep=NONLETHAL_SEP, strip=False):
+            write("nonlethal: {} ({})".format(p.manager, kind))
 
     ctx.log("colosseum custom: ready")

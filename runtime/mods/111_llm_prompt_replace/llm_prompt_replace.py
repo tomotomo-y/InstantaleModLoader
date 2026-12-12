@@ -33,29 +33,20 @@
 
 ## どこに仕掛けるか
 
-`instantale_modloader.llm.wrap_outgoing` に渡すだけ。
-次の4つはすべてあちらの担当。
-
-* ローカル（llama.cpp）の 3点
-* クラウド（APIキー）の `llm_manager` 別名包み
-* 別名の後生えの見張り
-* 入れ子で通る地点を素通しする印
-
-（v5 まではこのファイルが持っていた。`119_` にも同じものが要ると分かった時点でローダへ移した。TECH.md
-§3.2.3「写して回るものが出たら、それはローダの語彙」）。
+ローダの窓口の後の段（`prompts.window(…, late=True)`。TECH.md §5.18）に、全部の頼みで1つ開く。
+日本語用と言語別のモジュールの送り口・ローカルとクラウドの別はあちらの担当。
+`late` の段は、ほかの MOD の窓口の書き換えを済ませた後に登録の新しい順で走るので、
+同じ頼みを書き換える MOD との重なりは前の版（`wrap_outgoing` で送り口の内側を包んでいた）と同じ。
+窓口が見るのは `send_request` に渡る messages なので、`send_request` の中で足される部分
+（スキーマ文・出力の言語の指示など）と、送り口を通らない送信には当たらない（GAME.md §1.8）。
+前の版もクラウドの経路では同じ所を見ていて、ローカルの経路だけが送り口の内側を見ていた。
 経路の実測と経緯は GAME.md §2.12 / VERIFICATION_LOG.md §2.24。
 
 こちらに残るのは**この MOD 固有の歯止め**1つだけ:
 
-  * 1回の推論で抽選は1回だけ。複数地点で抽選すると確率の分母が壊れる。
-    入れ子の地点はローダの印で素通しになるが、印が届かない別スレッド経路
-    （`chat` が返った後に別のスレッドが送る場合）は止められないので、
-    「自分が作った文章」のハッシュで二度目を止める（`306_` と同じ手口）。
-    `119_` は書き換えが冪等なので、あちらにこの受け皿は要らない
-
-クラウド境界で見えるのは呼び出し側が渡した `message` だけで、
-send_request の中で足される部分（Gemini のスキーマ文など）には当たらない（GAME.md
-§1.8）。
+  * 1回の推論で抽選は1回だけ。本文の並び全体に1回抽選し、書き換えは1つずつに当てる（`rewrite_prompt`）。
+    前の版の送り口の内側では複数の地点を通ったので、「自分が作った文章」のハッシュで二度目を止めていた
+    （`306_` と同じ手口）。その受け皿（`Seen`）は残してある。
 
 ## 適用順（`mod.json` の `after` / `before`）
 
@@ -81,8 +72,7 @@ MOD は逆にこちらより外側へ置いて素の本文を見せる（その�
     <MOD>\\llm_replacements.txt                   旧い置き場。読むだけ（移行のため残す）
     <MOD>\\llm_replacements.default.txt           同梱の既定。MOD 更新で上書きされるのはこれだけ
 
-`state\\` へ移したのは、MOD のフォルダが**更新のたびに上書きされる置き場**だから。
-以前は「MOD 単体の部品は MOD のフォルダで完結させる」を理由に MOD の中だけを読んでいたが、
+`state\\` に置くのは、MOD のフォルダが**更新のたびに上書きされる置き場**だから。
 手で書いたルールは消耗品ではなく遊びの続き（§3.11 の `state\\` の定義そのもの）で、
 `state\\` なら MOD を入れ替えても、フォルダごと消しても巻き添えにならない。
 旧い置き場を読む候補に残してあるので、前の版で書いたルールは黙って無効にならない
@@ -95,19 +85,30 @@ MOD は逆にこちらより外側へ置いて素の本文を見せる（その�
 
 変更はリクエストのたびに反映（更新時刻と大きさで読み直す。
 読めない間は前回のルールで続け、無ければ何もしない）。
+
+## ルールは言語ごと
+
+英語表示ではゲームが英語のプロンプトを送る（GAME.md §2.12.3）ので、日本語の断片を探すルールは当たらない。
+ルールのファイルを言語ごとに分け、リクエストのたびにその頼みのプロンプトの言語（窓口の `p.lang`）のファイルを読む。
+名前は TECH.md §3.1.1.1 の決まり（`.default.<言語>.<拡張子>`、手元は `.default` を抜いた名前）。
+
+    言語     手元のルール                 同梱の既定
+    日本語   llm_replacements.txt         llm_replacements.default.txt
+    英語     llm_replacements.en.txt      llm_replacements.default.en.txt
+
+読む先の順は日本語と同じ（指定 → `state\\` → MOD のフォルダ → 同梱の既定）。
+指定（`RULES_PATH`）は、ファイルなら拡張子の前に言語の印を挟んだ名前（`別名.txt` → `別名.en.txt`）、
+フォルダならその中の英語の手元の名前を読む。
+表（`RULES_FILE_NAMES`）に無い言語（繁体字など）は英語のファイルを読む（`rules_language`。前の版は日本語のファイル）。
+設定画面（`tool.py`）は画面の言語のファイルを編む（表に無い言語は英語のファイル）。
 `out\\prompt_bloat.log` に
 `[RULES]`（読込）・`[REPLACE]`（置換）・`[SKIP]`（確率で見送り）が出る。
 `102_` / `103_` / `105_` と同じファイルなので、
 置換と圧縮のどちらが先に効いたかを時系列で読める。
 
-## 同じ文面の行は1プロセスで1回（版8）
+## 同じ文面の行は1プロセスで1回
 
-版7までは LLM を呼ぶたびに、当たった規則ごとに `[REPLACE]` を1行書いていた。
-同じ規則が毎回同じ文面で当たるので、約40日で `[REPLACE]` が12,806行・約2.5MB になり、
-中身は91通りしか無かった（上位3通りで4,701行）。
-`[RULES] 読込` も apply のたびに出ていた（遅れて当て直す boot を含めて1,120回・約200KB）。
-
-版8から:
+同じ規則は毎回同じ文面で当たるので、そのまま書くとログが膨らむ（VERIFICATION_LOG.md §2.24）。
 
     [REPLACE] / [SKIP]  同じ文面はこのプロセスで最初の1回だけ書き、以後は規則ごとに数える
     [TALLY]             数えた回数を1行にまとめる。規則ごとに「この起動の累計(+前の [TALLY] から)」。
@@ -131,16 +132,15 @@ MOD のモジュールは boot のたびに読み直されるので、モジュ�
 import atexit
 import collections
 import hashlib
-import json
 import os
 import random
 import re
 import sys
 import threading
 import time
+import uuid
 
-from instantale_modloader import ui
-from instantale_modloader.llm import wrap_outgoing
+from instantale_modloader import drift, llm, prompts, read_json, state, ui, write_json
 
 # --------------------------------------------------------------------------
 # 設定（既定値。`mod.json` の "settings" が同じ値を宣言している）
@@ -152,6 +152,14 @@ LOG_RULES = True             # [RULES]（読込）を残すか
 # 手元のルールは `state\` に置き、同梱の既定だけが MOD のフォルダに在る（`rules_path`）。
 RULES_FILE_NAME = "llm_replacements.txt"                  # 手元のルール（保存先）
 DEFAULT_RULES_FILE_NAME = "llm_replacements.default.txt"  # 同梱の既定
+#: 言語ごとのルールファイルの名前（言語コード → (手元, 同梱)）。日本語は上の名前。
+#: 表に無い言語は `FALLBACK_RULES_LANGUAGE`（英語）のファイル（`rules_language`。docstring の「ルールは言語ごと」）。
+RULES_FILE_NAMES = {"en": ("llm_replacements.en.txt", "llm_replacements.default.en.txt")}
+FALLBACK_RULES_LANGUAGE = "en"
+
+#: 窓口の持ち主（`prompts.window`）と、当たりの数えのラベル（`drift.note_rewrite`。前の版の `wrap_outgoing` のラベルと同じ）。
+OWNER = "111_llm_prompt_replace"
+DRIFT_LABEL = "prompt replace"
 
 #: `state\` の下のフォルダ名。番号を落とした形（TECH.md §3.11）。
 #: 番号を振り直しても手元のルールが行方不明にならないよう、`111_` は付けない。
@@ -550,24 +558,16 @@ def log_store():
     """書いた行の文面と数えた回数の控え。1プロセスに1組。
 
     遅れて当て直す boot と注入し直しをまたいで持つ（`sys` に置く）。
-    鍵が欠けているか型が違えば、その鍵だけ作り直す（版の違う器を握らない）。
+    鍵が欠けているか型が違えば、その鍵だけ作り直す（版の違う器を握らない。ローダの `state.process_store`）。
+    `since` は `time.time()` の秒を入れるので既定も float にしてある（int の 0 だと毎回型違いで 0 に戻る）。
+    `rules` は最後に `[RULES] 読込` を書いたルールファイル、`file` はログのファイルの身元。
     """
-    store = getattr(sys, LOG_STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {}
-        setattr(sys, LOG_STORE_ATTR, store)
-    for name, kind in (("written", set), ("total", dict), ("pending", dict)):
-        if not isinstance(store.get(name), kind):
-            store[name] = kind()
-    for name in ("calls", "since"):
-        if not isinstance(store.get(name), (int, float)):
-            store[name] = 0
-    # `rules` は最後に `[RULES] 読込` を書いたルールファイル、`file` はログのファイルの身元。
-    store.setdefault("rules", None)
-    store.setdefault("file", None)
-    if not hasattr(store.get("lock"), "acquire"):
-        store["lock"] = threading.Lock()
-    return store
+    return state.process_store(LOG_STORE_ATTR, {
+        "written": set(), "total": {}, "pending": {},
+        "calls": 0, "since": 0.0,
+        "rules": None, "file": None,
+        "lock": threading.Lock(),
+    })
 
 
 def file_id(path):
@@ -664,29 +664,45 @@ def save_pending(store):
         rows = [[kind, source, target, count, store["total"].get((kind, source, target), count)]
                 for (kind, source, target), count in pending.items()]
         data = {"pid": os.getpid(),
+                "proc": process_token(),
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "rows": rows}
-        tmp = path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False)
-            os.replace(tmp, path)
+        if write_json(path, data, report=_quiet):
             store["pending_saved"] = True
-        except OSError:
-            pass
+
+
+def _quiet(_message):
+    """控えの読み書きに失敗しても記録しない（書けなければ次の推論で書き直し、読めなければ諦める）。"""
+
+
+PROCESS_TOKEN_ATTR = "_instantale_prompt_replace_process"
+
+
+def process_token():
+    """このプロセスの印。`sys` に置くので注入し直しをまたいで同じ値、起動し直せば別の値。
+
+    PID は Windows が使い回すので、落ちた前の起動と同じ PID が回ってくると、前の起動の控えを
+    今のプロセスのものと取り違えて読まず、最初の保存で上書きして消していた。
+    """
+    token = getattr(sys, PROCESS_TOKEN_ATTR, None)
+    if not isinstance(token, str):
+        token = "{}-{}".format(os.getpid(), uuid.uuid4().hex)
+        setattr(sys, PROCESS_TOKEN_ATTR, token)
+    return token
 
 
 def take_leftover(path):
     """前の起動が書けずに残した回数を `[TALLY]` の1行にして返し、控えを消す。無ければ None。
 
     今のプロセスが残した控え（遅れて当て直す boot）は、手元の回数と同じなので読まない。
+    見分けはプロセスの印（`process_token`）。印の無い前の版の控えは PID で見る。
     """
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+    data = read_json(path, None, report=_quiet)
+    if not isinstance(data, dict):
         return None
-    if not isinstance(data, dict) or data.get("pid") == os.getpid():
+    mine = (data.get("proc") == process_token() if "proc" in data
+            else data.get("pid") == os.getpid())
+    if mine:
         return None
     try:
         os.remove(path)
@@ -732,12 +748,65 @@ def flush_at_exit(*_args):
 # --------------------------------------------------------------------------
 # ルールファイル
 # --------------------------------------------------------------------------
-def resolve_path(custom, state_dir="", mod_dir=""):
+def rules_language(lang=None):
+    """言語 `lang` が読むルールのファイルの言語。日本語と省いたときは None（日本語のファイル）。
+
+    `RULES_FILE_NAMES` に在る言語はその言語、表に無い言語は `FALLBACK_RULES_LANGUAGE`（英語。TECH.md §5.17）。
+    前の版は表に無い言語にも日本語のファイルを当てていた（繁体字のプロンプトに日本語の断片を探すルール）。
+    """
+    if not lang or lang == "ja":
+        return None
+    return lang if lang in RULES_FILE_NAMES else FALLBACK_RULES_LANGUAGE
+
+
+def rules_file_names(lang=None):
+    """`(手元のルールの名前, 同梱の既定の名前)`。
+
+    言語 `lang` のファイルの言語（`rules_language`）の名前。日本語と省いたときは日本語の名前。
+    """
+    return RULES_FILE_NAMES.get(rules_language(lang)) or (RULES_FILE_NAME, DEFAULT_RULES_FILE_NAME)
+
+
+def language_variant(path, lang=None):
+    """指定の置き場のファイル名に言語の印を挟む（`別名.txt` → `別名.en.txt`）。
+
+    印は言語 `lang` のファイルの言語（`rules_language`）。日本語と省いたときはそのまま返す。
+    """
+    code = rules_language(lang)
+    if code not in RULES_FILE_NAMES:
+        return path
+    stem, ext = os.path.splitext(path)
+    return "{}.{}{}".format(stem, code, ext)
+
+
+def rewrite_prompt(prompt, rewrite, site):
+    """窓口のプロンプト `prompt`（`prompts.Prompt`）の本文の並びを `rewrite(texts, site)` に1回通し、返った並びで替える。
+
+    `texts` は空でない本文だけ（前の版の `wrap_outgoing` の `rewrite` と同じ形）。並びの長さが違えば替えない。
+    抽選は並び全体に1回なので、本文を1つずつ別々に通さない（docstring の「どこに仕掛けるか」）。替えた発言の数を返す。
+    """
+    texts = [turn["content"] for turn in prompt.messages
+             if isinstance(turn, dict) and isinstance(turn.get("content"), str) and turn["content"]]
+    if not texts:
+        return 0
+    result = rewrite(texts, site)
+    if result is None:
+        return 0
+    result = list(result)
+    if len(result) != len(texts):
+        return 0
+    replies = iter(result)
+    return prompt.each(lambda text: next(replies) if text else None)
+
+
+def resolve_path(custom, state_dir="", mod_dir="", lang=None):
     r"""設定（`RULES_PATH`）が指す1つのファイル。指定が無ければ空文字。
 
     絶対パスならそのまま。
     相対パスは `state\<この MOD>\` から辿る（手元のルールの置き場と同じ起点）。
     フォルダを指していたら、その中の `llm_replacements.txt`。
+    `lang` に言語別のファイルを持つ言語を渡すと、ファイルは拡張子の前に言語の印を挟んだ名前
+    （`language_variant`）、フォルダはその中のその言語の手元の名前（`rules_file_names`）。
 
     `~` と `%VAR%` は展開する（設定欄に貼られる形として普通なので、
     そのまま繋いで「そんなフォルダは無い」にしない）。
@@ -751,11 +820,13 @@ def resolve_path(custom, state_dir="", mod_dir=""):
         base = os.path.join(state_dir, STATE_DIRNAME) if state_dir else (mod_dir or "")
         path = os.path.join(base, path)
     if os.path.isdir(path):
-        path = os.path.join(path, RULES_FILE_NAME)
+        path = os.path.join(path, rules_file_names(lang)[0])
+    else:
+        path = language_variant(path, lang)
     return os.path.normpath(path)
 
 
-def rules_candidates(mod_dir, state_dir="", custom=""):
+def rules_candidates(mod_dir, state_dir="", custom="", lang=None):
     r"""読む先を優先順に並べる。**在るものの先頭**が使われる（`rules_path`）。
 
         <RULES_PATH>                      指定が在れば最優先
@@ -763,48 +834,54 @@ def rules_candidates(mod_dir, state_dir="", custom=""):
         <MOD>\<手元のルール>               旧い置き場。読むだけ（移行のため）
         <MOD>\<同梱の既定>                 配布物。MOD の更新で上書きされる
 
+    `lang` はルールの言語。省けば日本語のルール（前の版と同じ）。
+    言語別のファイルを持つ言語では、名前がその言語のもの（`rules_file_names`）に替わる。
     `mod_dir` も `state_dir` も `apply()` の外では引けないので、呼ぶ側が控えておくこと。
     """
+    user_name, default_name = rules_file_names(lang)
     paths = []
-    picked = resolve_path(custom, state_dir, mod_dir)
+    picked = resolve_path(custom, state_dir, mod_dir, lang)
     if picked:
         paths.append(picked)
     if state_dir:
-        paths.append(os.path.join(state_dir, STATE_DIRNAME, RULES_FILE_NAME))
+        paths.append(os.path.join(state_dir, STATE_DIRNAME, user_name))
     if mod_dir:
         # 旧い置き場。前の版で書いたルールを黙って無効にしないために読む
         # （書く側はもう `state\` だけ。設定画面で保存すると向こうへ移る）。
-        paths.append(os.path.join(mod_dir, RULES_FILE_NAME))
-        paths.append(os.path.join(mod_dir, DEFAULT_RULES_FILE_NAME))
+        # 更新が書き換えられた同梱の既定を改名して残す先もここ（tools/gui.py の keep_edited_default）。
+        paths.append(os.path.join(mod_dir, user_name))
+        paths.append(os.path.join(mod_dir, default_name))
     return paths
 
 
-def rules_path(mod_dir, state_dir="", custom=""):
+def rules_path(mod_dir, state_dir="", custom="", lang=None):
     """いま読むルールファイル。
 
     候補（`rules_candidates`）の先頭から、**在るもの**を返す。
     どれも無ければ最後の候補（同梱の既定）の場所を返す（呼ぶ側が「無い」を扱う）。
     候補そのものが無い（`apply()` の外で場所を控え忘れた）なら `None`。
+    `lang` は `rules_candidates` と同じ。
     """
-    paths = rules_candidates(mod_dir, state_dir, custom)
+    paths = rules_candidates(mod_dir, state_dir, custom, lang)
     for path in paths:
         if os.path.isfile(path):
             return path
     return paths[-1] if paths else None
 
 
-def rules_target(mod_dir="", state_dir="", custom=""):
+def rules_target(mod_dir="", state_dir="", custom="", lang=None):
     r"""書く先。指定が在ればそこ、無ければ `state\<この MOD>\<手元のルール>`。
 
     **同梱の既定（`*.default.txt`）は返さない。**
     あれは配布物で、書くと MOD の更新で消える。
     `state_dir` が引けなければ `None`（書く先が決められないことを呼ぶ側に伝える）。
+    `lang` は `rules_candidates` と同じ。
     """
-    picked = resolve_path(custom, state_dir, mod_dir)
+    picked = resolve_path(custom, state_dir, mod_dir, lang)
     if picked:
         return picked
     if state_dir:
-        return os.path.join(state_dir, STATE_DIRNAME, RULES_FILE_NAME)
+        return os.path.join(state_dir, STATE_DIRNAME, rules_file_names(lang)[0])
     return None
 
 
@@ -820,9 +897,10 @@ class RuleFile(object):
     後から置いた場合も、次のリクエストで拾われる。
     手元のファイルを置いた／消したときは、
     読む先もその場で切り替わる（`rules_path`）。
+    `lang` はルールの言語（`rules_candidates`）。言語ごとに1つ作る。
     """
 
-    def __init__(self, mod_dir, state_dir, report, fresh=None):
+    def __init__(self, mod_dir, state_dir, report, fresh=None, lang=None):
         self.mod_dir = mod_dir
         self.state_dir = state_dir
         self.report = report          # ログを出す関数（行, force）
@@ -830,7 +908,8 @@ class RuleFile(object):
         # apply ごとにこの器を作り直すので、無いと同じファイルでも `[RULES] 読込` が
         # apply のたびに出ていた（版7まで）。None なら毎回書く。
         self.fresh = fresh
-        self.path = rules_path(mod_dir, state_dir, RULES_PATH)
+        self.lang = lang
+        self.path = rules_path(mod_dir, state_dir, RULES_PATH, lang)
         self.stamp = None
         self.groups = []
         self.count = 0
@@ -850,7 +929,7 @@ class RuleFile(object):
             return
         # 手元のファイルが置かれた／消えたら、読む先を入れ替える。
         # 候補は4つまでなので、リクエストごとに確かめても軽い。
-        path = rules_path(self.mod_dir, self.state_dir, RULES_PATH)
+        path = rules_path(self.mod_dir, self.state_dir, RULES_PATH, self.lang)
         if path != self.path:
             self.report("[RULES] 読む先を切り替えた: {} -> {}".format(self.path, path),
                         force=True)
@@ -949,7 +1028,7 @@ def apply(ctx):
     # `ctx.mod_dir` も `ctx.state_dir` も apply() の外では引けないので、
     # ここで控えておく（ラッパは後からこの値を使う）。
     mod_dir = ctx.mod_dir
-    state_dir = getattr(ctx, "state_dir", "") or ""
+    state_dir = ctx.state_dir
     seen = Seen()
 
     write = ctx.logger("prompt_bloat.log")
@@ -998,16 +1077,27 @@ def apply(ctx):
     # キーを世代で変えないので、boot をまたいで1回だけ走る（TECH.md §3.6）。
     ctx.on_ready(bind_on_stop, key="111_llm_prompt_replace:on_stop")
 
-    rules = RuleFile(mod_dir, state_dir, report, fresh=first_read)
+    # ルールのファイルは言語ごとに1つ（docstring の「ルールは言語ごと」）。
+    # 鍵はファイルの言語（`rules_language`）。日本語は None、表に無い言語は英語のファイルと同じ鍵。
+    rule_files = {}
 
-    def run(texts, site):
+    def rules_for(lang):
+        key = rules_language(lang)
+        found = rule_files.get(key)
+        if found is None:
+            found = rule_files.setdefault(
+                key, RuleFile(mod_dir, state_dir, report, fresh=first_read, lang=key))
+        return found
+
+    rules = rules_for(llm.prompt_language())
+
+    def run(texts, site, lang=None):
         """文章の並びにルールを当てる。変わらなければ None。
 
-        ローダ（`instantale_modloader.llm`）から、
-        1回の推論で出ていく本文の並びとして呼ばれる。
-        引数の順はあちらの約束（`rewrite(texts, site)`）。
+        窓口（`edit`）から、1回の推論で出ていく本文の並びとして呼ばれる。
+        当てるのは頼みのプロンプトの言語 `lang`（省けば今の頼みの言語。`llm.request_language()`）のルール。
         """
-        groups = rules.current()
+        groups = rules_for(lang or llm.request_language()).current()
         if not groups:
             return None
         fresh = [text for text in texts if text and text not in seen]
@@ -1064,99 +1154,27 @@ def apply(ctx):
                 save_pending(store)
         return result if changed else None
 
-    # 仕掛ける場所はローダの担当（`instantale_modloader.llm`）。
-    # ローカルの3点もクラウドの `llm_manager` 別名も、
-    # 別名の後生えの見張りも向こうにある。
-    # こちらが渡すのは「この並びをどう書き換えるか」だけ。
-    # 掛け直しの時点はローダが `modloader.log` に `late-armed on` で残す（こちらの記録へは写さない）。
-    hooks = wrap_outgoing(ctx, run, label="prompt replace")
+    # 仕掛ける場所はローダの窓口の後の段（`prompts.window(…, late=True)`。TECH.md §5.18）。全部の頼みに当てる。
+    # 前の版は `wrap_outgoing` で送り口の内側を包んでいた。`late` の段は窓口の書き換えの後に登録の新しい順で走るので、
+    # ほかの MOD の書き換えとの重なりは前と同じ（docstring の「どこに仕掛けるか」）。
+    @prompts.window(OWNER, ctx, None, write=write, late=True).edit
+    def edit(p):
+        changed = rewrite_prompt(p, lambda texts, site: run(texts, site, p.lang), p.manager or "*")
+        # 当たった数を版ごとに控える（ゲームの文面が変わってルールが当たらなくなったのを見つける。drift.py）。
+        # 前の版は `wrap_outgoing` がラベル「prompt replace」で数えていた。日本語でない頼みは言語で分ける（同じ分け方）
+        try:
+            manager = p.manager if p.lang == "ja" or not p.manager else "{}@{}".format(p.manager, p.lang)
+            drift.note_rewrite(DRIFT_LABEL, manager, bool(changed))
+        except Exception:
+            pass
 
-    # 注入した時点で、作ったデータで正しさを確かめておく。
-    # 実経路はゲームが LLM を呼ぶまで通らず、
-    # 起動直後に通る保証が無いため（102_ / 105_ と同じ方針）。
-    _verify(ctx)
+    # 書式の読み・抽選・復号の確かめは固定の入力なので tools/tests/test_llm_prompt_replace.py にある
+    # （test_sample_rules。前は注入のたびにここで回していた。TECH.md §6.1）。
 
-    # どこに仕掛かったかと、どのルールファイルを読むのかを残す。
-    armed = hooks.armed()
+    # どのルールファイルを読むのかを残す。
     groups = rules.current()
     ctx.log("prompt replace: armed on {} | {} | log {}".format(
-        ", ".join(armed) if armed else "nothing (targets missing)",
+        "every request (prompts window, late)",
         "{} rule group(s) from {}".format(len(groups), rules.path) if groups
         else "no rules in {} (nothing will be replaced)".format(rules.path),
         log_path))
-
-
-# --------------------------------------------------------------------------
-# 自己検証
-# --------------------------------------------------------------------------
-# プロキシの書式を1つずつ含めた見本。
-# タブ・無効タブ・コメント・確率・0%・エスケープ・正規表現の後方参照。
-_SAMPLE_LINES = [
-    "#tab:標準",
-    "#off:切った行=>効かない",
-    "古い言い方=>新しい言い方",
-    "念のため=>必ず替える=>100",
-    "絶対に替えない=>替わってしまった=>0",
-    "改行を入れる=>入れた\\n次の行",
-    "regex:(残り: -?\\d+)  - 効果:=>$1\\n  - 効果:",
-    "#offtab:切ったタブ",
-    "この行は切ったタブの中=>効かない",
-]
-
-_SAMPLE_TEXT = ("古い言い方。念のため。絶対に替えない。改行を入れる。"
-                "この行は切ったタブの中。残り: -1  - 効果: なし")
-
-_EXPECTED_TEXT = ("新しい言い方。必ず替える。絶対に替えない。入れた\n次の行。"
-                  "この行は切ったタブの中。残り: -1\n  - 効果: なし")
-
-
-def _verify(ctx):
-    rules, warnings = parse_rules(_SAMPLE_LINES)
-    if warnings:
-        ctx.log("VERIFY FAILED: sample rules produced warnings: {}".format(warnings),
-                level="ERROR")
-        return
-    if len(rules) != 5:
-        ctx.log("VERIFY FAILED: expected 5 rules from the sample, got {}".format(
-            len(rules)), level="ERROR")
-        return
-
-    groups = group_rules(rules)
-    chosen, skipped = decide(groups, _SAMPLE_TEXT, roll=lambda denom: 0)
-    got, _hits = apply_chosen(_SAMPLE_TEXT, chosen)
-    if got != _EXPECTED_TEXT:
-        ctx.log("VERIFY FAILED: unexpected replacement\n  got      {!r}\n"
-                "  expected {!r}".format(got, _EXPECTED_TEXT), level="ERROR")
-        return
-    if len(skipped) != 1 or "確率0" not in skipped[0][3]:
-        ctx.log("VERIFY FAILED: the 0% rule should have been skipped, got {!r}".format(
-            skipped), level="ERROR")
-        return
-
-    # 同じ「置換前」が2行あるときは1回の抽選でどちらかに決まる（合計 120 >
-    # 100 なので必ずどちらかになる）。
-    # 抽選値を固定して両方の枝を通す。
-    pair, _warnings = parse_rules(["同じ前=>Aへ=>60", "同じ前=>Bへ=>60"])
-    pair_groups = group_rules(pair)
-    if len(pair_groups) != 1:
-        ctx.log("VERIFY FAILED: same-from rules must share one group", level="ERROR")
-        return
-    outcomes = []
-    for value in (0, 70):
-        chosen, _skipped = decide(pair_groups, "同じ前", roll=lambda denom, v=value: v)
-        text, _hits = apply_chosen("同じ前", chosen)
-        outcomes.append(text)
-    if outcomes != ["Aへ", "Bへ"]:
-        ctx.log("VERIFY FAILED: probability groups picked {!r}".format(outcomes),
-                level="ERROR")
-        return
-
-    # 復号（ボディの形で書かれたルールが復号済みの本文に当たること）。
-    escaped, _warnings = parse_rules(["\\u3042い=>う\\u3048"])
-    if len(escaped) != 2 or escaped[1].from_text != "あい" or escaped[1].to_text != "うえ":
-        ctx.log("VERIFY FAILED: escaped rule was not decoded: {!r}".format(
-            [(r.from_text, r.to_text) for r in escaped]), level="ERROR")
-        return
-
-    ctx.log("verified: rule format (tabs / #off / probability / escapes / regex $1), "
-            "one draw per group, decoded forms registered")

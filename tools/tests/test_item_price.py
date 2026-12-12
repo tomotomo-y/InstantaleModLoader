@@ -106,6 +106,7 @@ class FakeCtx:
     def __init__(self, out_dir):
         self.out_dir = out_dir
         self.mod_dir = MOD_DIR
+        self.mod_name = os.path.basename(MOD_DIR)
         self.generation = None
         self.hooks = {}
         self.errors = []
@@ -181,6 +182,11 @@ def load_mod(path=MOD, name="balance_item_price_mod"):
     return module
 
 
+def new_injection():
+    """手で注入し直した形。ローダごと読み直されるので、`ctx.logger(span="injection")` の覚えが空に戻る。"""
+    ml._LOGGER_SPANS.clear()
+
+
 def fresh_mod(**settings):
     """mod を読み直して当て直す（設定は既定に戻してから上書きする）。
 
@@ -195,6 +201,7 @@ def fresh_mod(**settings):
         setattr(module, key, value)
     if hasattr(sys, module.STORE_ATTR):
         delattr(sys, module.STORE_ATTR)
+    new_injection()
     for attr in (prices._ITEM_ATTR, prices._ITEM_GATE_ATTR):
         if hasattr(sys, attr):
             delattr(sys, attr)
@@ -247,6 +254,71 @@ def herb(heal, rarity="common", value=3, detail="plant"):
 
 def material(value, rarity="common", detail="magical_material", key="買価"):
     return Item("素材", "material", {"item_detail": detail, key: 0}, value, rarity)
+
+
+#: ゲームの訳の表の、品の属性の鍵の分（英語。test_item_attr_keys.py と同じ綴り）。
+GAME_EN = {"攻撃力": "Attack", "防御力": "Defense", "買価": "Buy Price", "売価": "Sell Price",
+           "回復": "Heal", "疲労負荷": "Fatigue", "スキル": "Skill"}
+
+
+def english_main():
+    """英語の世界の品（鍵はゲームの訳）でも、同じ能力値・スキル・決済の読み方になる。"""
+    import types
+    print("[英語の世界の品]")
+    saved = sys.modules.get("scripts.languages")
+    sys.modules["scripts.languages"] = types.SimpleNamespace(
+        language="en", tr=lambda text: GAME_EN.get(text, text))
+    try:
+        module, ctx = fresh_mod()
+        ja_price = buy_price(ctx, weapon(96, "rare"))
+        en_sword = Item("Sword", "weapon",
+                        {"item_detail": "small_weapon", "Attack": 96, "Buy Price": 0}, 20, "rare")
+        buy_price(ctx, en_sword)
+        check("英語: Attack を値段の軸に読む（日本語の品と同じ額）",
+              en_sword.attributes.get("Buy Price") == ja_price and "買価" not in en_sword.attributes,
+              (en_sword.attributes, ja_price))
+        ja_armour = buy_price(ctx, armour(40))
+        en_armour = Item("Mail", "wearable",
+                         {"item_detail": "body_armor", "Defense": 40, "Buy Price": 0}, 20, "common")
+        buy_price(ctx, en_armour)
+        check("英語: Defense を値段の軸に読む", en_armour.attributes.get("Buy Price") == ja_armour,
+              (en_armour.attributes, ja_armour))
+        ja_herb = buy_price(ctx, herb(30))
+        en_herb = Item("Herb", "healing_item",
+                       {"item_detail": "plant", "Heal": 30, "Fatigue": 10, "Buy Price": 0}, 3, "common")
+        buy_price(ctx, en_herb)
+        check("英語: Heal を値段の軸に読む", en_herb.attributes.get("Buy Price") == ja_herb,
+              (en_herb.attributes, ja_herb))
+        ja_skilled = Item("剣", "weapon",
+                          {"item_detail": "small_weapon", "攻撃力": 96, "スキル": "火球", "買価": 0}, 20, "common")
+        en_skilled = Item("Sword", "weapon",
+                          {"item_detail": "small_weapon", "Attack": 96, "Skill": "Fireball", "Buy Price": 0},
+                          20, "common")
+        buy_price(ctx, ja_skilled)
+        buy_price(ctx, en_skilled)
+        check("英語: Skill を持つ品にスキル倍率が掛かる",
+              en_skilled.attributes.get("Buy Price") == ja_skilled.attributes.get("買価")
+              > buy_price(ctx, weapon(96)), (en_skilled.attributes, ja_skilled.attributes))
+
+        buy_hook = ctx.hooks["__main__:InstantaleApp.buy_item"]
+        shown = Item("Sword", "weapon",
+                     {"item_detail": "small_weapon", "Attack": 96, "Buy Price": 0}, 20, "common")
+        buy_price(ctx, shown)
+        app = InstantaleApp(Character("Hero", gold=100000))
+
+        def orig(_self, _item, *a, **k):
+            app.player.gold -= 468
+            return "bought"
+
+        buy_hook(orig, app, shown)
+        check("英語: 決済の突き合わせが Buy Price を読む",
+              app.player.gold == 100000 - shown.attributes["Buy Price"],
+              (app.player.gold, shown.attributes))
+    finally:
+        if saved is None:
+            sys.modules.pop("scripts.languages", None)
+        else:
+            sys.modules["scripts.languages"] = saved
 
 
 def main():
@@ -528,7 +600,7 @@ def main():
     check("当て直しても同じ値段", again == first, (first, again))
 
     # -- 繰り返し（版3）------------------------------------------------------
-    # 設定の書き出しは同じ注入・同じ中身なら1回。値段が読めない品の `skip` は品ごとに1プロセス1回。
+    # 設定の書き出しは同じ注入・同じ中身なら1回。値段が読めない品の `skip` は品ごとに注入の間に1回。
     log_path = os.path.join(OUT_DIR, "item_price.log")
     start = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
 
@@ -559,9 +631,10 @@ def main():
     check("繰り返し: 中身が変われば書く",
           len(installed) == 2 and "scale=2" in installed[-1], installed)
 
-    # 注入のときにログが世代送りされた形。新しいログに設定と skip を書き直す。
+    # 注入し直した形（世代送りは注入のときに起きる）。新しいログに設定と skip を書き直す。
     os.replace(log_path, log_path + ".1")
     start = 0
+    new_injection()
     reapply(PRICE_SCALE=2.0)
     buy_price(ctx, Item("謎の品", "weapon", {"item_detail": "small_weapon", "買価": 0},
                               None, "common"))
@@ -571,6 +644,22 @@ def main():
     check("繰り返し: 世代送りされたら新しいログに skip を書く",
           sum(1 for line in lines if line.startswith("skip ")) == 1, lines)
     os.remove(log_path + ".1")
+
+    # 付け直しの記録は LOG_LIMIT 行で打ち切り、打ち切りの1行を1回だけ書く（skip の行も枠を使う）。
+    start = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
+    module, ctx = fresh_mod(LOG_LIMIT=2)
+    for index in range(4):
+        buy_price(ctx, Item("謎の品{}".format(index), "weapon",
+                            {"item_detail": "small_weapon", "買価": 0}, None, "common"))
+    lines = new_lines()
+    check("上限: skip は LOG_LIMIT 行まで",
+          sum(1 for line in lines if line.startswith("skip ")) == 2, lines)
+    check("上限: 打ち切りの1行は1回だけ",
+          sum(1 for line in lines if "以降は件数だけ数える" in line) == 1, lines)
+    check("上限: 数は打ち切りの後も数える", getattr(sys, module.STORE_ATTR)["skipped"] == 4,
+          getattr(sys, module.STORE_ATTR)["skipped"])
+
+    english_main()
 
     module, ctx = fresh_mod()
     check("例外を握り潰していない", not ctx.errors, ctx.errors)

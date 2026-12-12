@@ -14,7 +14,7 @@
 敵が居ないときは戦闘が終わっているので触らない（切り上げの直後の扱いは `instantale_modloader.defeat`）。
 """
 
-from instantale_modloader import ui
+from instantale_modloader import frames, ui
 
 LOG_BASENAME = "enemy_panel_crash.log"
 
@@ -39,7 +39,7 @@ def apply(ctx):
         """戦闘の途中で畳まれている欄。畳まれていない・敵が居ないなら None。"""
         panel = getattr(hud, PANEL_ATTR, None)
         height = getattr(panel, "height", None)
-        if not isinstance(height, (int, float)) or height > 0:
+        if not frames.is_number(height) or height > 0:
             return None
         return panel if enemies_left() else None
 
@@ -75,6 +75,9 @@ def apply(ctx):
     def update_enemy_display(orig, self, *args, **kwargs):
         panel = folded_panel(self)
         if panel is None:
+            # 欄が戻った後にゲームが新しい状態で描いた。畳まれていた間の古い呼び出しは描き直さない
+            # （見張りが後から走らせると、敵の欄が1つ前の状態で上書きされる）
+            state["pending"] = None
             return orig(self, *args, **kwargs)
         height = panel.height
         panel.height = FOLDED_HEIGHT

@@ -171,7 +171,22 @@ def test_signatures(tmp):
     detected = datetime.datetime.now().isoformat(timespec="seconds")
     plant(detected)
     hook()
-    found = drift.check_signatures(out_dir)
+    from instantale_modloader import gates
+
+    class GateCtx:
+        def superseded(self):
+            return False
+
+    gate = gates.Gate("t.send", "fakedrift:send", "_instantale_test_drift_gate")
+    gate.reset()
+    gate.on("300_user", GateCtx(), after=lambda call: None)
+    try:
+        found = drift.check_signatures(out_dir)
+        check("関所に前後の処理を預けた MOD も載る",
+              [item.get("gates") for item in found] == [{"t.send": ["300_user"]}], found)
+    finally:
+        gate.reset()
+        gates._GATES.remove(gate)
     check("包んだ対象の変化だけを、包んだ MOD と一緒に出す",
           [(item["target"], item["mods"]) for item in found] == [("fakedrift:send", ["999_test"])], found)
     check("同じ変化は1プロセスに1回", drift.check_signatures(out_dir) == [])
@@ -270,6 +285,15 @@ def test_rewrites(tmp):
     now = [entry for entry in stored["builds"] if entry["build"] == "main_002|200"][0]
     check("控えへ足すのは前回からの差分だけ", now["counts"]["prompt replace|battle_referee"] == [24, 0],
           now["counts"])
+    rewrites = os.path.join(drift.store_dir(out_dir), drift.REWRITES_NAME)
+    with open(rewrites, "rb") as fh:
+        raw = fh.read()
+    with open(rewrites, "wb") as fh:
+        fh.write(b"\xef\xbb\xbf" + raw)              # エディタが BOM を付けて保存した控え
+    check("BOM 付きの控えも読める（ローダの read_json）",
+          drift._read(rewrites).get("builds") == stored["builds"])
+    check("一時ファイルを残さない",
+          [name for name in os.listdir(drift.store_dir(out_dir)) if name.endswith(".tmp")] == [])
 
     # 鍵に要素を足しただけの同じ版は比べない（main_002|200 → main_002|200|abc）。
     fresh("gen_c")

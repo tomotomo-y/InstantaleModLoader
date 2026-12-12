@@ -65,20 +65,16 @@
 こちらが外側に居ると先に置き換えてしまい、307_ の伏せが効かなくなる。
 
 遊び方の説明は MODS.md の `314_` の項、検証の経過は VERIFICATION.md §3.27。
-
-版7: `AreaMoveManager.__init__` と `add_text` のフックは、引数を受け取った形のまま元の関数へ渡す
-（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。文言の言い換えは来た側に合わせて差し替える。
-`hasattr` を既定値付きの `getattr` に替えた（TECH.md §6）。
-`add_text` は窓の外では設定を読み直さない（版6までは本文1行ごとにワールド別の設定ファイルを `os.stat` していた）。
 """
 
-import os
 import re
-import sys
 import time
 
-from instantale_modloader import arrivals, choices, durations, frames, ui
-from instantale_modloader.state import UNKNOWN_WORLD, WorldStore, playthrough_key, world_key
+from instantale_modloader import arrivals, choices, durations, i18n, text_filters, ui
+from instantale_modloader.state import WorldSettings, WorldStore, playthrough_key, process_store
+
+#: 画面の文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "area_move_custom.log"
 
@@ -102,7 +98,7 @@ MARK = "mod_area_move_custom"
 # 「-1 で無効」のような番人値は使わない。
 # 画面に出る数字がそのまま素の値になるほうが分かりやすい。
 # 素の値との照合は下の GAME_* 定数。
-# 移動にかかる日数（徒歩=90 は実測。馬車=14 は推定、`217_` で確定させる）。
+# 移動にかかる日数（徒歩=90・馬車=14 は実測。GAME.md §2.18）。
 WALK_DAYS = 90
 COACH_DAYS = 14
 
@@ -135,6 +131,16 @@ COACH_BUTTON = "{name}({price}G・{days}日)"
 WALK_DEPART_TEXT = "{name}で目指す。長旅だ..."
 COACH_DEPART_TEXT = "{price}ゴールドを支払った。快適な旅だ..."
 ARRIVE_TEXT = ""
+
+# 上の設定の既定の原文（呼び名・ボタン・移動中の文言）。
+# 値が既定と同じときだけ画面の言語で引き、手で書き換えた値は書いたまま出す
+# （設定の定数そのものには印を付けない。TECH.md §5.17）。
+DEFAULT_WALK_NAME = i18n.mark("徒歩")
+DEFAULT_COACH_NAME = i18n.mark("馬車")
+DEFAULT_WALK_BUTTON = i18n.mark("{name}({days}日)")
+DEFAULT_COACH_BUTTON = i18n.mark("{name}({price}G・{days}日)")
+DEFAULT_WALK_DEPART_TEXT = i18n.mark("{name}で目指す。長旅だ...")
+DEFAULT_COACH_DEPART_TEXT = i18n.mark("{price}ゴールドを支払った。快適な旅だ...")
 
 # 離れた街への距離補正。**`325_road_opening` が開いた道だけ**に効く。
 # ゲームは開いた道も隣の街と同じ扱い（徒歩90日・馬車1000G）にしてしまうので、
@@ -187,6 +193,40 @@ GAME_COACH_DAYS = 14
 GAME_COACH_PRICE = 1000
 #: ゲームが確認画面に書く徒歩の文言の書式（実測: `徒歩(3ヵ月)`）。前の版がセーブに焼いた自分の文言と見分ける。
 GAME_WALK_TEXT = re.compile(r"^徒歩\(\d+ヵ月\)$")
+# 移動の文言のうち、ゲームの訳の表に行がある文（原文）。
+# 英語などの世界では、ボタンと移動中の文がこの行の訳の形で来ることがあるので、
+# 日本語の手掛かりに当たらなくても、どれかの言語の形と同じならゲームの文と見なす（`i18n.game_forms`）。
+# 表の行は運賃 1000 の形だけなので、運賃が違う形の訳は探さない。
+GAME_WALK_LABEL = "徒歩(3ヵ月)"
+GAME_COACH_LABEL = "馬車(1000G)"
+GAME_DEPART_TEXTS = ("徒歩で目指す。長旅だ...", "1000ゴールドを支払った。快適な旅だ...")
+GAME_ARRIVE_TEXTS = ("辿り着いた。",)
+
+
+def game_form_of(originals, text):
+    """`text` が表の行（`originals`）のどれかの言語の形を含めば True。"""
+    if not isinstance(text, str) or not text:
+        return False
+    return any(form and form in text for original in originals for form in i18n.game_forms(original))
+
+
+def is_depart_text(text):
+    """出発の文か。日本語の手掛かり（`DEPART_MARKS`）か、表の出発の文のどれかの言語の形を含めば True。"""
+    return any(mark in text for mark in DEPART_MARKS) or game_form_of(GAME_DEPART_TEXTS, text)
+
+
+def is_arrive_text(text):
+    """到着の文か。日本語の手掛かり（`ARRIVE_MARKS`）か、表の到着の文のどれかの言語の形を含めば True。"""
+    return any(mark in text for mark in ARRIVE_MARKS) or game_form_of(GAME_ARRIVE_TEXTS, text)
+
+
+def game_label_form(kind, text):
+    """`text` が表のボタンの文（`徒歩(3ヵ月)` / `馬車(1000G)`）のどれかの言語の形そのものか。"""
+    original = GAME_WALK_LABEL if kind == "walk" else GAME_COACH_LABEL
+    forms = [form for form in i18n.game_forms(original) if form]
+    if kind == "coach":
+        forms += [ui.rewrite_coins(form) for form in forms]
+    return text in forms
 
 # ラベルから料金を読むのはローダの語彙（`ui.parse_coin`。`315_` と共有）。
 # `馬車(1000G)` → 1000。桁区切りが入っても読める。
@@ -202,7 +242,6 @@ ROADS_DIRNAME = "road_opening"
 # ワールド個別の設定の控え。
 # 書くのは同梱の tool.py だけ。ゲーム中はこの MOD が読む。
 SETTINGS_DIRNAME = "area_move_custom"
-SETTINGS_STORE_ATTR = "__instantale_area_move_custom_settings_store__"
 SETTING_NAMES = (
     "WALK_DAYS", "COACH_DAYS", "COACH_PRICE", "WALK_NAME", "COACH_NAME",
     "WALK_BUTTON", "COACH_BUTTON", "WALK_DEPART_TEXT", "COACH_DEPART_TEXT",
@@ -211,12 +250,38 @@ SETTING_NAMES = (
 )
 
 # 手持ちが設定した運賃に足りないときの一言。
-REFUSE_TEXT = "（{name}代{price}Gに足りない ― 手持ち{gold}G）"
+REFUSE_TEXT = i18n.mark("（{name}代{price}Gに足りない ― 手持ち{gold}G）")
+
+# 行き先・出発地の名前が引けないときの呼び名（テンプレートの {target} / {origin}）。
+TARGET_FALLBACK = i18n.mark("目的地")
+ORIGIN_FALLBACK = i18n.mark("出発地")
 
 
 #: 設定のテンプレートを埋める（知らない変数名は残し、通貨の表記を今の表記へ直す）。
 #: ローダの語彙（`314_` / `315_` / `332_` で共有）。
 fmt = ui.fill_template
+
+
+def shown_name(name):
+    """手段の呼び名を画面の言語で。既定の呼び名のときだけ訳し、書き換えた呼び名はそのまま。"""
+    if name == DEFAULT_WALK_NAME:
+        return t(DEFAULT_WALK_NAME)
+    if name == DEFAULT_COACH_NAME:
+        return t(DEFAULT_COACH_NAME)
+    return name
+
+
+def fill_setting(template, default, **values):
+    """設定のテンプレートを埋める。既定の原文のままなら画面の言語の訳で埋め、{name} の呼び名も訳す。
+
+    手で書き換えたテンプレートは、呼び名も含めて書いたまま埋める（1行の中で言語を混ぜない。TECH.md §5.17）。
+    日本語の画面では `fmt(template, **values)` と同じ文字列になる。
+    """
+    if template != default:
+        return fmt(template, **values)
+    if "name" in values:
+        values["name"] = shown_name(values["name"])
+    return fmt(t(template), **values)
 
 
 def kind_of_mode(mode):
@@ -235,6 +300,24 @@ def kind_of_mode(mode):
     if value in COACH_MODES:
         return "coach"
     return None
+
+
+def scaled(base, hops, add_per_hop, mode=None, factor=None):
+    """距離補正後の値。挟む街が 0 なら素通し。
+
+    `mode` / `factor` は検査（`tools/tests/test_area_move_custom.py`）が設定と無関係に式を確かめるための引数で、
+    実経路では常に設定（`HOP_SCALING` / `HOP_FACTOR`）を読む。
+    """
+    mode = str(HOP_SCALING) if mode is None else mode
+    factor = float(HOP_FACTOR) if factor is None else factor
+    hops = max(0, int(hops))
+    if hops == 0 or mode == "off":
+        return max(0, int(base))
+    if mode == "add":
+        return max(0, int(base) + int(add_per_hop) * hops)
+    if mode == "multiply":
+        return max(0, int(round(int(base) * (1.0 + factor * hops))))
+    return max(0, int(base))
 
 
 def move_options(buttons):
@@ -268,18 +351,15 @@ def apply(ctx):
     # 日数の頭打ちが効かなくなる。「2週間」の滞在が素の30日を、
     # 調整した徒歩が素の90日を消費する。
     # `311_` / `312_` が控えを `sys` に置いているのと同じ理由。
-    state = getattr(sys, STATE_STORE_ATTR, None)
-    if state is None:
-        state = {
-            # いま `AreaMoveManager.execute` の中に居るかの窓。
-            # 中身は _open_window。
-            "window": None,
-            # 確認画面のラベルから読み取った素の運賃（読めた最新の値）。
-            "game_price": None,
-            # 最後に書いた文言の差し替え（同じものを組み直しのたびにログへ書かない）。
-            "noted": None,
-        }
-        setattr(sys, STATE_STORE_ATTR, state)
+    state = process_store(STATE_STORE_ATTR, {
+        # いま `AreaMoveManager.execute` の中に居るかの窓。
+        # 中身は _open_window。
+        "window": None,
+        # 確認画面のラベルから読み取った素の運賃（読めた最新の値）。
+        "game_price": None,
+        # 最後に書いた文言の差し替え（同じものを組み直しのたびにログへ書かない）。
+        "noted": None,
+    })
 
     # 325_ が開いた道の控え。読むだけ（own=False はフォルダも作らず save も拒む）。
     # 書くのは 325_ だけなので `fresh=True` で読めば足りる（更新時刻が変われば
@@ -287,73 +367,22 @@ def apply(ctx):
     roads = WorldStore(ctx, ROADS_DIRNAME, own=False, write=write)
 
     # ワールド個別の設定。控えがあればその世界を見ているあいだだけ上書きし、
-    # 無い世界では一括設定（ローダが注入した値）へ戻す。
-    settings_store = getattr(sys, SETTINGS_STORE_ATTR, None)
-    if not isinstance(settings_store, WorldStore):
-        settings_store = WorldStore(ctx, SETTINGS_DIRNAME, default=dict,
-                                    write=write)
-        setattr(sys, SETTINGS_STORE_ATTR, settings_store)
-    elif settings_store is not None and callable(getattr(settings_store, "rebind", None)):
-        settings_store.rebind(ctx, write)
-    # 注入のたびにモジュールは作り直され、一括設定を注入してからここへ来る（TECH.md §3.8）。
-    # だからここで控えた値がそのまま一括設定（`sys` に固定してはいけない。
-    # 一括設定を変えて注入し直しても古い値が残る）。
-    base_settings = {name: globals()[name] for name in SETTING_NAMES}
-    active_settings = [None]    # 直前に反映した (世界, 値) の署名
+    # 無い世界では一括設定（ローダが注入した値）へ戻す。読み手はローダの state.WorldSettings（TECH.md §3.12.1）。
+    # 注入のたびにモジュールは作り直され、一括設定を注入してからここへ来る（TECH.md §3.8）ので、
+    # apply() の中で作れば写した値がそのまま一括設定になる。
+    world_settings = WorldSettings(ctx, SETTINGS_DIRNAME, SETTING_NAMES, globals(), write=write)
 
     def refresh_world(app=None):
-        """現在のワールドの控えを読み直す。変わっていれば True。"""
-        current_world = UNKNOWN_WORLD
+        """現在のワールドの控えを読み直してモジュールの定数へ重ねる。変わっていれば True。"""
         if app is None:
             try:
                 app = ui.find_app()
             except Exception:
                 app = None
-        try:
-            if app is not None:
-                current_world = world_key(app)
-        except Exception:
-            pass
-        record = {}
-        if isinstance(current_world, str) and current_world != UNKNOWN_WORLD:
-            try:
-                loaded = settings_store.load(current_world, fresh=True)
-                if isinstance(loaded, dict):
-                    record = loaded
-            except Exception:
-                ctx.log_exc("area move custom: cannot read world settings")
-        values = {}
-        for name in SETTING_NAMES:
-            default = base_settings[name]
-            value = record.get(name, default)
-            values[name] = value if type(value) is type(default) else default
-        signature = (current_world,
-                     tuple((name, values[name]) for name in SETTING_NAMES))
-        changed = signature != active_settings[0]
-        if changed:
-            globals().update(values)
-            active_settings[0] = signature
-        return changed
+        return world_settings.refresh(app, globals())
 
     # 起動時に現在ワールドが分かっていれば即時に反映する。
     refresh_world()
-
-    def scaled(base, hops, add_per_hop, mode=None, factor=None):
-        """距離補正後の値。挟む街が 0 なら素通し。
-
-        `mode` / `factor` は自己検証が設定と無関係に式を確かめるための引数で、
-        実経路では常に設定（`HOP_SCALING` / `HOP_FACTOR`）を読む。
-        """
-        mode = str(HOP_SCALING) if mode is None else mode
-        factor = float(HOP_FACTOR) if factor is None else factor
-        hops = max(0, int(hops))
-        if hops == 0 or mode == "off":
-            return max(0, int(base))
-        if mode == "add":
-            return max(0, int(base) + int(add_per_hop) * hops)
-        if mode == "multiply":
-            return max(0, int(round(int(base) * (1.0 + factor * hops))))
-        return max(0, int(base))
 
     def road_hops(app, origin_id, target_id):
         """この2街の間に挟む街の数。`325_` が開いた道でなければ 0。
@@ -421,8 +450,8 @@ def apply(ctx):
             "coach_fare": fare_for(hops),
         }
 
-    # `ctx.mod_dir` はフックの中では読めない（apply() の間だけ）ので、ここで控える。
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "area_move_custom"
+    # `ctx.mod_name` はフックの中では読めない（apply() の間だけ）ので、ここで控える。
+    owner = ctx.mod_name or "area_move_custom"
     durations.declare(durations.AREA_MOVE, area_move_for, owner=owner, write=write)
 
     def values_for(window):
@@ -437,8 +466,8 @@ def apply(ctx):
             (state["game_price"] or GAME_COACH_PRICE)
         return {
             "name": name_of(kind),
-            "target": window.get("target_name") or "目的地",
-            "origin": window.get("origin_name") or "出発地",
+            "target": window.get("target_name") or t(TARGET_FALLBACK),
+            "origin": window.get("origin_name") or t(ORIGIN_FALLBACK),
             "days": limit,
             "price": price,
             "hops": hops,
@@ -464,9 +493,12 @@ def apply(ctx):
         if kind == "walk":
             days = days_limit("walk", hops)
             if days is not None:
-                return fmt(WALK_BUTTON, name=WALK_NAME, days=days)
+                return fill_setting(WALK_BUTTON, DEFAULT_WALK_BUTTON, name=WALK_NAME, days=days)
             if WALK_NAME != "徒歩" and "徒歩" in old:
                 return old.replace("徒歩", WALK_NAME)
+            if WALK_NAME != "徒歩" and game_label_form("walk", old):
+                # ほかの言語の形（`On foot (3 months)` など）は呼び名の位置が分からないので、日数のテンプレートで出す
+                return fill_setting(WALK_BUTTON, DEFAULT_WALK_BUTTON, name=WALK_NAME, days=GAME_WALK_DAYS)
             return None
         if kind == "coach":
             days = days_limit("coach", hops)
@@ -476,8 +508,8 @@ def apply(ctx):
             parsed = ui.parse_coin(old)
             shown_price = fare if fare != GAME_COACH_PRICE else \
                 (parsed if parsed is not None else GAME_COACH_PRICE)
-            new = fmt(COACH_BUTTON, name=COACH_NAME, price=shown_price,
-                      days=days)
+            new = fill_setting(COACH_BUTTON, DEFAULT_COACH_BUTTON, name=COACH_NAME,
+                               price=shown_price, days=days)
             # 同じ文字列なら None。
             # ラベルを組み直さないビルドで自分の書いたラベルにもう一度来ても、
             # 塗り直しを繰り返さない。
@@ -508,7 +540,7 @@ def apply(ctx):
                         if gold is not None and gold < fare:
                             write("refused: fare {} (hops={}) > gold {}".format(
                                 fare, hops, gold))
-                            screen.say(self, fmt(REFUSE_TEXT, name=COACH_NAME,
+                            screen.say(self, fmt(t(REFUSE_TEXT), name=shown_name(COACH_NAME),
                                                  price=fare, gold=gold))
                             return True
         except Exception:
@@ -524,9 +556,11 @@ def apply(ctx):
     def game_text(kind, text):
         """ゲームの書式の文言か（`徒歩(3ヵ月)` / `馬車(1000G)`）。前の版がセーブに焼いた自分の文言なら偽。"""
         if kind == "walk":
-            return GAME_WALK_TEXT.match(text) is not None
+            return GAME_WALK_TEXT.match(text) is not None or game_label_form(kind, text)
         price = ui.parse_coin(text)
-        return price is not None and text == ui.rewrite_coins("馬車({}G)".format(price))
+        if price is not None and text == ui.rewrite_coins("馬車({}G)".format(price)):
+            return True
+        return game_label_form(kind, text)
 
     def offer(app, view):
         """確認画面の徒歩・馬車を今の設定の文言で出す（窓口 `choices` の `offer`。組み直しのたびに呼ばれる）。
@@ -555,7 +589,8 @@ def apply(ctx):
             if kind == "coach" and is_game:
                 state["game_price"] = ui.parse_coin(old)
             base = old if is_game else game_label(kind)
-            new = relabel(kind, base, hops) or base
+            # 付け直したゲームの文言をそのまま出す回は、ゲームの訳の表で引く（英語の画面に原文を出さない）。
+            new = relabel(kind, base, hops) or (base if is_game else i18n.game(base))
             if new != old:
                 out.append(choices.Choice(new, base=entry, replace=True))
                 notes.append("label: {!r} -> {!r} ({})".format(old, new, kind))
@@ -574,24 +609,9 @@ def apply(ctx):
     choices.provide(ctx, screen, offer=offer, intercept=on_button_press)
 
     # ============================================================ 移動の窓
-    @ctx.wrap("__main__:AreaMoveManager.__init__", required=False, safe=True)
-    def area_move_init(orig, self, *args, **kwargs):
-        """`execute` には引数が来ないので、行き先と手段をここで自分に控える。
-
-        自分専用の属性名で持つだけで、ゲームのデータには何も書かない（マネージャはセーブに入らない。セーブに入るのは
-        PhaseSpec のほう）。
-        """
-        result = orig(self, *args, **kwargs)
-        try:
-            # (app, target_area_id, mode)。受け取った形のまま渡し、ここでは読むだけ。
-            target_area_id = frames.arg(args, kwargs, "target_area_id", 1)
-            mode = frames.arg(args, kwargs, "mode", 2)
-            self._mod_area_move_custom = {"target_id": str(target_area_id),
-                                          "mode": str(mode)}
-        except Exception:
-            pass
-        return result
-
+    # `execute` には引数が来ないので、行き先と手段は組み立て（`AreaMoveManager.__init__`）の引数でしか読めない。
+    # 読んでマネージャに控えるのはローダの窓口 arrivals で、`AREA` の call に `target_area_id` / `mode` が載る
+    # （TECH.md §3.3.21）。
     def _open_window(app, info):
         target_id = info.get("target_id")
         target = ui.world_areas(app).get(target_id) if app is not None else None
@@ -642,7 +662,7 @@ def apply(ctx):
             write("fare: charged {} in one deduction; gold {} -> {} (arrived={})"
                   .format(int(fare), before, after, arrived))
         elif after == prepaid:
-            ui.set_gold(app, before,
+            ui.set_gold(app, before, refresh=True,
                         on_error=lambda msg: write("WARN fare: " + msg))
             write("fare: the game did not charge; gold back to {} (arrived={})"
                   .format(before, arrived))
@@ -664,12 +684,11 @@ def apply(ctx):
         引いてから返す方式だと、支払い直後の所持金表示が1000引かれた値のまま残る）。
         ずらした直後に描画は走らないので、増えた瞬間が画面に見えることもない。
         """
-        self, app = call.obj, call.app
+        app = call.app
         refresh_world(app)
         window = None
         try:
-            info = getattr(self, "_mod_area_move_custom", None) or {}
-            window = _open_window(app, info)
+            window = _open_window(app, {"target_id": call.target_area_id, "mode": call.mode})
             window["gold_before"] = ui.gold_of(app)
             window["game_price"] = state["game_price"] or GAME_COACH_PRICE
             write("move: kind={} mode={!r} {!r} -> {!r} days_limit={} hops={} "
@@ -749,65 +768,43 @@ def apply(ctx):
         if not text.strip() or not text.strip(".。 　"):
             return None                      # 待機表示の点
         kind = window.get("kind")
-        if any(mark in text for mark in DEPART_MARKS):
-            template = WALK_DEPART_TEXT if kind == "walk" else \
-                COACH_DEPART_TEXT if kind == "coach" else ""
+        if is_depart_text(text):
+            template, default = (WALK_DEPART_TEXT, DEFAULT_WALK_DEPART_TEXT) if kind == "walk" else \
+                (COACH_DEPART_TEXT, DEFAULT_COACH_DEPART_TEXT) if kind == "coach" else ("", None)
             if template:
-                return fmt(template, **values_for(window))
+                values = values_for(window)
+                plain = fmt(template, **values)
+                if plain == text or text in i18n.game_forms(plain):
+                    return text              # ゲームの文と同じ（呼ぶ側が触らない。訳はゲームに任せる）
+                return fill_setting(template, default, **values)
             return None
-        if any(mark in text for mark in ARRIVE_MARKS):
+        if is_arrive_text(text):
             if ARRIVE_TEXT:
                 return fmt(ARRIVE_TEXT, **values_for(window))
             return None
         write("text passing through (no mark matched): {!r}".format(text))
         return None
 
-    @ctx.wrap("__main__:InstantaleApp.add_text", required=False)
-    def add_text(orig, self, *args, **kwargs):
-        try:
-            window = state["window"]
-            if window is None:
-                # 言い換えはエリア移動の窓の中だけ。窓の外の本文では設定も読み直さない
-                # （窓を開く `area_move_begin` が開く前に読み直している）。
-                return orig(self, *args, **kwargs)
-            refresh_world(self)
-            window = state["window"]
-            context = frames.arg(args, kwargs, "context", 0)
-            if window is not None and isinstance(context, str):
-                replaced = reword(window, context)
-                if replaced is not None and replaced != context:
-                    write("text: {!r} -> {!r}".format(context, replaced))
-                    args, kwargs, _ = frames.replace_arg(args, kwargs, "context", 0, replaced)
-        except Exception:
-            ctx.log_exc("area move custom: cannot reword the travel text")
-        return orig(self, *args, **kwargs)
+    def travel_text(context, app):
+        """エリア移動の窓の中だけ、移動の文言を言い換える（ローダの窓口 `text_filters`）。"""
+        if state["window"] is None:
+            # 言い換えはエリア移動の窓の中だけ。窓の外の本文では設定も読み直さない
+            # （窓を開く `area_move_begin` が開く前に読み直している）。
+            return None
+        refresh_world(app)
+        window = state["window"]
+        if window is None or not isinstance(context, str):
+            return None
+        replaced = reword(window, context)
+        if replaced is not None and replaced != context:
+            write("text: {!r} -> {!r}".format(context, replaced))
+            return replaced
+        return None
 
-    # ------------------------------------------------------------ 自己検証
-    # 実経路はエリア移動を1回するまで通らない。
-    # ラベルの読み書きだけは作ったデータで先に確かめておく（`103_` /
-    # `215_` と同じ方針）。
-    # 通貨の表記は `130_` が差し替えていることがあるので、
-    # 見本のほうも同じ表記へ通してから突き合わせる。
-    parsed = ui.parse_coin(ui.rewrite_coins("馬車(1,000G)"))
-    # テンプレートは既定の形を直に書く（`COACH_BUTTON` は GUI で変えられるので、
-    # 設定を通すと変えた回に期待値とずれる）。
-    sample = fmt("{name}({price}G・{days}日)", name="馬車", price=1000, days=7)
-    survives = fmt("{name}と{typo}", name="徒歩")
-    expected = ui.rewrite_coins("馬車(1000G・7日)")
-    # 距離補正の式。設定と無関係に確かめる（mode= / factor= を明示で渡す）。
-    grown = (scaled(90, 2, 7, mode="multiply", factor=1.0),
-             scaled(90, 2, 7, mode="add"),
-             scaled(1000, 3, 500, mode="add"),
-             scaled(90, 2, 7, mode="off"),
-             scaled(90, 0, 7, mode="multiply", factor=1.0))
-    if parsed == 1000 and sample == expected and survives == "徒歩と{typo}" \
-            and grown == (270, 104, 2500, 90, 90):
-        ctx.log("verified: reads the fare from a label, formats templates, "
-                "and scales by hops")
-    else:
-        ctx.log("VERIFY FAILED: parsed={!r} sample={!r} survives={!r} grown={!r}"
-                .format(parsed, sample, survives, grown), level="ERROR")
+    text_filters.on(owner, ctx, travel_text, write=write)
 
+    # ラベルの読み書きと距離補正の式は固定の入力で確かめられるので、注入時ではなく
+    # tools/tests/test_area_move_custom.py が確かめる（TECH.md §6.1）。
     ctx.log("area move custom: walk={}d coach={}d fare={} names={}/{} "
             "hops={}(x{}/+{}d+{}G) log={}".format(
                 WALK_DAYS, COACH_DAYS, COACH_PRICE, WALK_NAME, COACH_NAME,

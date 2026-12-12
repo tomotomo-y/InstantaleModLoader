@@ -29,6 +29,9 @@
     フォルダ名。**例外は出ず、片方の機能が黙って効かなくなる**）
   * 名前のとおりに動かないゲームの旗（`in_shopping`）を条件に読んでいる
     （**店に寄った後、機能が黙って出なくなる**）
+  * `lang/*.json` の訳の表がソースの原文とずれている（抜け・不要・空の訳・埋め所の違い）か、
+    翻訳関数に表で引けない形で渡している（印の無い定数・埋めた後やつないだ後の文・
+    キーワードと埋め所の食い違い。本体は `i18n_extract.check_folder`。TECH.md §5.17）
 
 探索と適用順の判定は**ローダ本体の `discover()` を呼ぶ**。
 以前はここに同じ規則を書き写していたので、片方だけ直すと検査と実際の適用順がずれた。
@@ -46,7 +49,15 @@ sys.path.insert(0, os.path.join(_ROOT, "runtime"))
 import instantale_modloader as ml            # noqa: E402
 from instantale_modloader import config as C  # noqa: E402
 
+from instantale_modloader import i18n         # noqa: E402
+
+import i18n_extract                           # noqa: E402
+import modtool                                # noqa: E402
 import mods_meta                              # noqa: E402
+
+# 画面（標準出力）の文の訳。日本語の原文をキーに `tools/lang/<言語>.json` を引く（TECH.md §5.17）。
+# 言語は `main()` が `modtool.use_game_language()` で決める。import しただけでは決めない（tests が import する）。
+t = i18n.translator(__file__)
 
 MODS_DIR = os.path.join(_ROOT, "runtime", "mods")
 MANIFEST_NAME = "mod.json"
@@ -100,11 +111,11 @@ def _parse(path):
                 pass
             else:
                 return None, (path, "<file>",
-                              "ゲームの Python {}.{} には無い構文: {}".format(
-                                  GAME_PYTHON[0], GAME_PYTHON[1], exc.msg))
+                              t("ゲームの Python {major}.{minor} には無い構文: {message}",
+                                major=GAME_PYTHON[0], minor=GAME_PYTHON[1], message=exc.msg))
         return None, (path, "<file>", "syntax error: {}".format(exc))
     except Exception as exc:
-        return None, (path, "<file>", "読めない: {}".format(exc))
+        return None, (path, "<file>", t("読めない: {error}", error=exc))
 
 
 def check_file(path):
@@ -125,15 +136,15 @@ def check_file(path):
                 # ここが違えば別の関数に付いている。
                 if not args or args[0] != "orig":
                     problems.append((path, node.name,
-                                     "wrap({!r}) の第1引数は 'orig' のはずが {}"
-                                     .format(target, args[:3])))
+                                     t("wrap({target!r}) の第1引数は 'orig' のはずが {args}",
+                                       target=target, args=args[:3])))
                     continue
                 # メソッドを包むなら第2引数は self。
                 method = target.rsplit(":", 1)[-1]
                 if "." in method and (len(args) < 2 or args[1] != "self"):
                     problems.append((path, node.name,
-                                     "wrap({!r}) はメソッドなので (orig, self, ...) "
-                                     "が要る。今は {}".format(target, args[:3])))
+                                     t("wrap({target!r}) はメソッドなので (orig, self, ...) が要る。今は {args}",
+                                       target=target, args=args[:3])))
     return problems
 
 
@@ -142,8 +153,8 @@ def check_file(path):
 #: `in_shopping` は店を出ても下りず、セーブにも焼かれる（GAME.md §2.6 / §2.7）。
 #: これを「忙しい」と読んで店に寄った後に黙る不具合を、5本が1本ずつ踏んだ。
 UNTRUSTED_FLAGS = {
-    "in_shopping": "店を出ても下りず、セーブにも焼かれる（GAME.md §2.6）。"
-                   "忙しさは ui.BUSY_FLAGS、売買の窓は is_popup_window_opened で見る",
+    "in_shopping": i18n.mark("店を出ても下りず、セーブにも焼かれる（GAME.md §2.6）。"
+                             "忙しさは ui.BUSY_FLAGS、売買の窓は is_popup_window_opened で見る"),
 }
 
 #: 旗を条件にせず、下ろして戻すだけの行に付ける印（`330_` の保存の前後）。
@@ -176,9 +187,8 @@ def check_flag_reads(path):
         if FLAG_OK_MARK in line:
             continue
         problems.append((path, "line {}".format(node.lineno),
-                         "旗 {!r} を読んでいる。{}。下ろして戻すだけなら行に "
-                         "'# {}' を付ける".format(flag, UNTRUSTED_FLAGS[flag],
-                                                FLAG_OK_MARK)))
+                         t("旗 {flag!r} を読んでいる。{reason}。下ろして戻すだけなら行に '# {mark}' を付ける",
+                           flag=flag, reason=t(UNTRUSTED_FLAGS[flag]), mark=FLAG_OK_MARK)))
     return problems
 
 
@@ -204,8 +214,8 @@ def check_choice_ways(path):
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and node.value in CHOICE_TARGETS:
             problems.append((path, "line {}".format(node.lineno),
-                             "{!r} を自分で包んでいる。ローダの窓口 choices.provide（offer / screens / claim。"
-                             "ボタンを足さない合図なら after）に預ける（TECH.md §3.3.14）".format(node.value)))
+                             t("{target!r} を自分で包んでいる。ローダの窓口 choices.provide（offer / screens / claim。"
+                               "ボタンを足さない合図なら after）に預ける（TECH.md §3.3.14）", target=node.value)))
         elif isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
@@ -213,16 +223,16 @@ def check_choice_ways(path):
                     isinstance(sub, ast.Attribute) and sub.attr in ("refresh_choice_buttons", "on_button_press")
                     for arg in node.args for sub in ast.walk(arg)):
                 problems.append((path, "line {}".format(node.lineno),
-                                 "素の組み直し・押下を unwrap で引いている。窓口 choices の宣言型の口"
-                                 "（claim / offer）で組む（TECH.md §3.3.14）"))
+                                 t("素の組み直し・押下を unwrap で引いている。窓口 choices の宣言型の口"
+                                   "（claim / offer）で組む（TECH.md §3.3.14）")))
             elif name == "provide" and isinstance(func, ast.Attribute) \
                     and isinstance(func.value, ast.Name) and func.value.id == "choices":
                 for keyword in node.keywords:
                     if keyword.arg in OLDER_CHOICE_WAYS:
                         problems.append((path, "line {}".format(node.lineno),
-                                         "choices.provide の {}= は古い口（v2.0.0 で外す）。"
-                                         "ボタンは offer / screens / claim と choices.Choice の on_press で組む"
-                                         "（TECH.md §3.3.14）".format(keyword.arg)))
+                                         t("choices.provide の {way}= は古い口（v2.0.0 で外す）。"
+                                           "ボタンは offer / screens / claim と choices.Choice の on_press で組む"
+                                           "（TECH.md §3.3.14）", way=keyword.arg)))
     return problems
 
 
@@ -232,10 +242,57 @@ GATE_TARGETS = {
     "__main__:InstantaleApp.load_game_new": "loads.on(owner, ctx, (loads.LOAD,), ...)",
     "__main__:InstantaleApp.start_game": "loads.on(owner, ctx, (loads.NEW_GAME,), ...)",
     "__main__:World.__init__": "loads.on(owner, ctx, (loads.WORLD,), ...)",
-    "__main__:InstantaleApp.elapse_days": "durations.on_days(owner, ctx, ...)（日数を変えるなら claim_days）",
+    "__main__:InstantaleApp.elapse_days": i18n.mark("durations.on_days(owner, ctx, ...)（日数を変えるなら claim_days）"),
     "__main__:MovePhaseManager.move_phase": "arrivals.on(owner, ctx, (arrivals.FACILITY,), ...)",
     "__main__:AreaMoveManager.execute": "arrivals.on(owner, ctx, (arrivals.AREA,), ...)",
+    "__main__:InstantaleApp.save_game": "saving.on(owner, ctx, ...)",
+    "scripts.llm.llm_manager_world_generate:random_quest_generator":
+        i18n.mark("quest_generation.offer / on（引数を書き換える。TECH.md §3.3.30）"),
+    "__main__:InstantaleApp.return_to_title": "loads.on(owner, ctx, (loads.TITLE,), ...)",
+    "__main__:AreaMoveManager.__init__": "arrivals.on(owner, ctx, (arrivals.AREA_SETUP,), ...)",
+    "__main__:QuestRetireManager.execute": "quest_ends.on_retire(owner, ctx, ...)",
+    "__main__:BattlePhaseManager.handle_battle_situation": "battles.on(owner, ctx, (battles.ACTION,), ...)",
+    "__main__:ShoppingStartManagerRemake.set_item_from_world_data":
+        "shopping.on(owner, ctx, (shopping.LAY,), ...)",
+    "__main__:VacationStartManager.__init__": i18n.mark("stays.on(owner, ctx, (stays.START,), ...)（月数と部屋は stays が控える）"),
+    "__main__:VacationRestManager.__init__": i18n.mark("stays.on(owner, ctx, (stays.REST,), ...)（月数と部屋は stays が控える）"),
+    "__main__:VacationRestManager.execute": "stays.on(owner, ctx, (stays.REST,), ...)",
+    "__main__:VacationEndManager.execute": "stays.on(owner, ctx, (stays.END,), ...)",
+    "__main__:ConversationPhaseManager.conversation_continued": "talks.on(owner, ctx, (talks.TURN,), ...)",
+    "__main__:ConversationInQuestPhase.conversation_continued":
+        "talks.on(owner, ctx, (talks.TURN_IN_QUEST,), ...)",
+    "scripts.hud.new_hud:InstanTaleHUD.update_button_texts": "hud.on(owner, ctx, (hud.BUTTONS,), ...)",
+    "scripts.hud.new_hud:InstanTaleHUD.toggle_character_sheet_visibility": "hud.on(owner, ctx, (hud.SHEET,), ...)",
+    "scripts.hud.new_hud:InstanTaleHUD.update_status_texts": "status_text.on(owner, ctx, ...)",
+    "scripts.hud.new_hud:InventoryItem.change_inventory": "twin_windows.on(owner, ctx, (twin_windows.MOVE,), ...)",
+    "__main__:InstantaleApp.close_shopping_window_process":
+        "twin_windows.on(owner, ctx, (twin_windows.CLOSE,), ...)",
+    "scripts.hud.new_hud:InstanTaleHUD.turnoff_window_visibility":
+        "twin_windows.on(owner, ctx, (twin_windows.BACKDROP,), ...)",
+    "__main__:InstantaleApp.generate_item_from_item_data": "items.on(owner, ctx, (items.FROM_ITEM_DATA,), ...)",
+    "__main__:InstantaleApp.generate_item_from_dict": "items.on(owner, ctx, (items.FROM_DICT,), ...)",
+    "__main__:InstantaleApp.generate_item_from_ready_made_data": "items.on(owner, ctx, (items.FROM_READY_MADE,), ...)",
+    "scripts.items:Item.__init__": "items.on(owner, ctx, (items.BUILD,), ...)",
+    "scripts.hud.new_hud:InstanTaleHUD.place_crafted_item": "items.on(owner, ctx, (items.PLACE_CRAFTED,), ...)",
+    "scripts.llm.llm_manager:master_ai_item_generate": "items.on(owner, ctx, (items.MASTER_ITEM,), ...)",
+    "__main__:InstantaleApp.toggle_center_inventory_window": "items.on(owner, ctx, (items.CENTER,), ...)",
+    "__main__:DisplayTalkChoice.execute": i18n.mark("choices.listing() / View.listing（一覧の種類の印）"),
+    "__main__:DisplayAdventurerTalkChoice.execute": i18n.mark("choices.listing() / View.listing（一覧の種類の印）"),
 }
+# 次の対象も窓口が包むが、窓口の前後の処理に載らない形の MOD（orig を止める・orig を呼び直す・引数を書き換える・
+# ほかの MOD より先に効かせる）や、取込済の MOD（106・316・406）が自分で包んでいるので、ここには載せない。
+# - `QuestEndManager.execute`（`quest_ends`）: 125 の評価の保ち方
+# - `InstantaleApp.add_text`（`text_filters`）: 306 の行の後ろへの足し方
+# - `BattleStartManager.__init__` / `start_battle`・`BattleEndManager` ほか2つの `end_phase`（`battles`）: 106・316
+# - `BattlePhaseManager.resolve_battle_effect`（`battles.EFFECT`）: 342 の vfx の書き換え
+# - `ShoppingStartManagerRemake.execute`（`shopping.ENTER`）: 331 の自分の建物での例外の握り
+# - `VacationStartManager.execute`（`stays.START`）: 330・331 の自分の建物での例外の握り
+# - `ConversationEndManager.execute` / `finish_conversation`（`talks`）: 125
+# - `InstanTaleHUD.update_display_text`（`hud.TEXT`）: 118 の打ち切り
+# - `InstantaleApp.toggle_twin_inventory_window`（`twin_windows.OPEN`）: 405 の検品
+# - `ItemDetailBox.update_content`（`items.DETAIL`）: 109・410 の測り方の層
+# - `llm_manager:conversation_starter`（`arrivals`）: 902
+# - 送信口の `send_request`（`llm.on_request`）: 406・921
 
 
 def check_gate_targets(path):
@@ -251,8 +308,8 @@ def check_gate_targets(path):
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and node.value in GATE_TARGETS:
             problems.append((path, "line {}".format(node.lineno),
-                             "{!r} を自分で包んでいる。ローダの窓口 {} に前後の処理を預ける"
-                             "（TECH.md §3.3.21）".format(node.value, GATE_TARGETS[node.value])))
+                             t("{target!r} を自分で包んでいる。ローダの窓口 {window} に前後の処理を預ける"
+                               "（TECH.md §3.3.21）", target=node.value, window=t(GATE_TARGETS[node.value]))))
     return problems
 
 
@@ -327,17 +384,17 @@ def check_manifest(name, manifest):
     try:
         data = json.load(io.open(path, encoding="utf-8"))
     except Exception as exc:
-        return [(path, MANIFEST_NAME, "読めない: {}".format(exc))], []
+        return [(path, MANIFEST_NAME, t("読めない: {error}", error=exc))], []
     if not isinstance(data, dict):
-        return [(path, MANIFEST_NAME, "オブジェクトではない")], []
+        return [(path, MANIFEST_NAME, t("オブジェクトではない"))], []
 
     entry = data.get("entry")
     entry_path = os.path.join(MODS_DIR, name, entry) if entry else None
     if not entry:
-        problems.append((path, MANIFEST_NAME, '"entry" が無い'))
+        problems.append((path, MANIFEST_NAME, t('"entry" が無い')))
     elif not os.path.isfile(entry_path):
         problems.append((path, MANIFEST_NAME,
-                         '"entry" が指す {!r} が無い'.format(entry)))
+                         t('"entry" が指す {entry!r} が無い', entry=entry)))
 
     # 同梱の設定画面（§3.12）。`gui.py` は「設定…」を押した瞬間まで欠落に気付けない。
     tool = data.get("tool")
@@ -345,7 +402,7 @@ def check_manifest(name, manifest):
         tool_path = os.path.join(MODS_DIR, name, tool["entry"])
         if not os.path.isfile(tool_path):
             problems.append((path, MANIFEST_NAME,
-                             '"tool.entry" が指す {!r} が無い'.format(tool["entry"])))
+                             t('"tool.entry" が指す {entry!r} が無い', entry=tool["entry"])))
 
     # 記録の置き場所（GUI の行の右クリック「state/ を開く」が開く先）。ローダは外へ出る宣言を黙って捨てるので、
     # 書いた意図と違って開けないことにここで気付く。名前の打ち間違いは、
@@ -355,30 +412,46 @@ def check_manifest(name, manifest):
         listed = [raw_state] if isinstance(raw_state, str) else raw_state
         if not isinstance(listed, list) or len(manifest.get("state") or []) != len(listed):
             problems.append((path, MANIFEST_NAME,
-                             '"state" は state/ の中の相対パスの並びで書く: {!r}'.format(raw_state)))
+                             t('"state" は state/ の中の相対パスの並びで書く: {value!r}', value=raw_state)))
         source = _mod_source(name)
         for rel in manifest.get("state") or []:
             missing = [seg for seg in rel.split("/")
                        if '"{}"'.format(seg) not in source and "'{}'".format(seg) not in source]
             if missing:
                 problems.append((path, MANIFEST_NAME,
-                                 '"state" の {!r} がソースに無い（{}）'.format(rel, ", ".join(missing))))
+                                 t('"state" の {rel!r} がソースに無い（{missing}）',
+                                   rel=rel, missing=", ".join(missing))))
+
+    # 記録の寿命（"save" は新しい主人公を始めたときに世界名だけの控えも退避する。TECH.md §3.11）。
+    # ローダは読めない項目を黙って捨てるので、退避されないまま前の周回が渡ることにここで気付く。
+    raw_lifetime = data.get("state_lifetime")
+    if raw_lifetime is not None:
+        if not isinstance(raw_lifetime, dict) \
+                or len(manifest.get("state_lifetime") or {}) != len(raw_lifetime):
+            problems.append((path, MANIFEST_NAME,
+                             t('"state_lifetime" は {{"state のパス": "{kinds}"}} の形で書く: {value!r}',
+                               kinds='" / "'.join(ml.STATE_LIFETIMES), value=raw_lifetime)))
+        for rel in manifest.get("state_lifetime") or {}:
+            if rel not in (manifest.get("state") or []):
+                problems.append((path, MANIFEST_NAME,
+                                 t('"state_lifetime" の {rel!r} が "state" に無い', rel=rel)))
 
     # ローダ API。
     # ここで撥ねられる mod は注入しても読み込まれない。
     verdict, reason = ml.api_status(manifest)
     if verdict:
         problems.append((path, MANIFEST_NAME,
-                         "{}: {}（このローダは API {}）".format(verdict, reason, ml.API)))
+                         t("{verdict}: {reason}（このローダは API {api}）",
+                           verdict=verdict, reason=reason, api=ml.API)))
     if "api" not in data:
         notes.append((path, MANIFEST_NAME,
-                      '"api" が無い（{} として扱う）'.format(ml.DEFAULT_API)))
+                      t('"api" が無い（{api} として扱う）', api=ml.DEFAULT_API)))
 
     # 表示用の項目。
     # 無くても動くので、報告はするが問題として数えない。
     for key in ("name", "description", "version", "author"):
         if not data.get(key):
-            notes.append((path, MANIFEST_NAME, "{!r} が空（表示だけの項目）".format(key)))
+            notes.append((path, MANIFEST_NAME, t("{key!r} が空（表示だけの項目）", key=key)))
 
     # 種別の名乗り（"kind"）。GUI の「種別」列がこれを読む。
     # 無いのは他の表示項目と同じく note（外部の mod が任意の項目で落ちない）。
@@ -387,18 +460,26 @@ def check_manifest(name, manifest):
     kind = data.get("kind")
     if kind is None:
         notes.append((path, MANIFEST_NAME,
-                      '"kind" が無い（種別の列に「-」が出る）'))
+                      t('"kind" が無い（種別の列に「-」が出る）')))
     elif str(kind).strip().lower() not in ml.KINDS:
         problems.append((path, MANIFEST_NAME,
-                         '"kind" が語彙に無い: {!r}（使えるのは {}）'
-                         .format(kind, " / ".join(ml.KINDS))))
+                         t('"kind" が語彙に無い: {kind!r}（使えるのは {kinds}）',
+                           kind=kind, kinds=" / ".join(ml.KINDS))))
+
+    # 原文の言語（"source_lang"。TECH.md §5.17）。書くなら空でない文字列。
+    # 文字列でない値は翻訳関数が黙って ja に戻すので、書いた意図と違う言語で表が引かれる。
+    if "source_lang" in data:
+        source = data.get("source_lang")
+        if not isinstance(source, str) or not source.strip():
+            problems.append((path, MANIFEST_NAME,
+                             t('"source_lang" は言語コードの文字列にする: {value!r}', value=source)))
 
     # 依存の宣言が自分自身を指していないか（循環は discover() が見る）
     for key in ("after", "before", "conflicts"):
         for other in manifest.get(key) or []:
             if other == name:
                 problems.append((path, MANIFEST_NAME,
-                                 '"{}" が自分自身を指している'.format(key)))
+                                 t('"{key}" が自分自身を指している', key=key)))
 
     # 文字列の中の制御文字。`"out\random.log"` のように `\` を1つで書くと、JSON は `\r` を復帰として
     # 黙って読み、設定画面の注記が崩れる（143 の注記で起きた）。改行（`\n`）は意図して使うので除く。
@@ -406,7 +487,8 @@ def check_manifest(name, manifest):
         bad = sorted({repr(ch) for ch in text if ch in CONTROL_CHARS})
         if bad:
             problems.append((path, MANIFEST_NAME,
-                             "{} に制御文字 {}（パスの \\ は \\\\ と書く）".format(where, ", ".join(bad))))
+                             t("{where} に制御文字 {chars}（パスの \\ は \\\\ と書く）",
+                               where=where, chars=", ".join(bad))))
 
     problems += check_settings(name, data, manifest, entry_path)
     return problems, notes
@@ -443,14 +525,14 @@ def check_settings(name, raw, manifest, entry_path):
     if declared_raw is None:
         return problems
     if not isinstance(declared_raw, dict):
-        return [(path, MANIFEST_NAME, '"settings" がオブジェクトではない')]
+        return [(path, MANIFEST_NAME, t('"settings" がオブジェクトではない'))]
 
     decls = manifest.get("settings") or {}
     # normalize_decls が落とした宣言＝書き方が壊れているもの。
     for key in declared_raw:
         if key not in decls:
             problems.append((path, MANIFEST_NAME,
-                             '設定 {!r} の宣言が読めない（type / values を確認）'.format(key)))
+                             t('設定 {key!r} の宣言が読めない（type / values を確認）', key=key)))
             continue
         # 選択肢に無い値への表示名は均すときに落ちる＝画面には値の綴りのまま出る。
         labels = (declared_raw[key] or {}).get("value_labels")
@@ -459,8 +541,8 @@ def check_settings(name, raw, manifest, entry_path):
             for value in labels:
                 if str(value) not in known:
                     problems.append((path, MANIFEST_NAME,
-                                     '設定 {!r} の value_labels に選択肢に無い値 {!r}'
-                                     .format(key, value)))
+                                     t('設定 {key!r} の value_labels に選択肢に無い値 {value!r}',
+                                       key=key, value=value)))
 
     if not entry_path or not os.path.isfile(entry_path):
         return problems      # 入口が無いことは既に報告済み
@@ -468,22 +550,22 @@ def check_settings(name, raw, manifest, entry_path):
     constants, names = _module_constants(entry_path)
     for key, decl in decls.items():
         # 宣言した既定値そのものが自分の宣言を満たしているか
-        ok, _value, why = C.coerce(decl, decl["default"])
+        # 理由の文は画面の言語で受ける（ログ用の原文は日本語のまま）
+        ok, _value, why = C.coerce(decl, decl["default"], shown=True)
         if not ok:
             problems.append((path, MANIFEST_NAME,
-                             '設定 {!r} の "default" が宣言に合わない（{}）'.format(key, why)))
+                             t('設定 {key!r} の "default" が宣言に合わない（{why}）', key=key, why=why)))
         if key not in names:
             # ローダは「宣言だけあってコードに無い名前」を作らない。
             # つまりこの設定は GUI に出るが**何も効かない**。
             problems.append((path, MANIFEST_NAME,
-                             '設定 {!r} に対応する定数が {} に無い'
-                             .format(key, os.path.basename(entry_path))))
+                             t('設定 {key!r} に対応する定数が {file} に無い',
+                               key=key, file=os.path.basename(entry_path))))
             continue
         if key in constants and constants[key] != decl["default"]:
             problems.append((path, MANIFEST_NAME,
-                             '設定 {!r} の既定値がコードとずれている'
-                             '（コード {!r} / mod.json {!r}）'
-                             .format(key, constants[key], decl["default"])))
+                             t('設定 {key!r} の既定値がコードとずれている（コード {code!r} / mod.json {declared!r}）',
+                               key=key, code=constants[key], declared=decl["default"])))
     return problems
 
 
@@ -539,7 +621,7 @@ def _module_names(path):
         if not (isinstance(node.value, ast.Constant)
                 and isinstance(node.value.value, str)):
             continue
-        names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        names = [target.id for target in node.targets if isinstance(target, ast.Name)]
         value = node.value.value
         wanted = value.startswith(NAMESPACE_PREFIXES) or any(
             n == NAMESPACE_SUFFIXES[0] or n.endswith(NAMESPACE_SUFFIXES[1])
@@ -587,15 +669,14 @@ def check_namespaces(found):
         holders = sorted(owners.get(value, ()))
         if len(holders) == 1:
             continue
-        where = ", ".join("{}（{}）".format(m, "/".join(sorted(set(c))))
+        where = ", ".join(t("{mod}（{consts}）", mod=m, consts="/".join(sorted(set(c))))
                           for m, c in sorted(mods.items()))
         if not holders:
-            message = ('名前 {!r} を持つ MOD が居ない（{}）。'
-                       '全部が "{}" で断っている'.format(value, where, SHARES_KEY))
+            message = t('名前 {value!r} を持つ MOD が居ない（{where}）。全部が "{key}" で断っている',
+                        value=value, where=where, key=SHARES_KEY)
         else:
-            message = ('名前 {!r} を {} 本が取り合っている（{}）。'
-                       '持ち主以外は mod.json の "{}" に書くこと'
-                       .format(value, len(holders), where, SHARES_KEY))
+            message = t('名前 {value!r} を {count} 本が取り合っている（{where}）。持ち主以外は mod.json の "{key}" に書くこと',
+                        value=value, count=len(holders), where=where, key=SHARES_KEY)
         entry = (os.path.join(MODS_DIR, holders[0] if holders else
                               sorted(mods)[0], MANIFEST_NAME),
                  MANIFEST_NAME, message)
@@ -626,7 +707,7 @@ def check_notice(found):
         with io.open(path, encoding="utf-8") as fh:
             body = fh.read()
     except OSError:
-        return [(path, name, "NOTICE が読めない")], []
+        return [(path, name, t("NOTICE が読めない"))], []
 
     shipped = [n for n in found["installed"] if not ml.is_wip(n)]
     rows = mods_meta.contributed(shipped, MODS_DIR)
@@ -640,18 +721,29 @@ def check_notice(found):
                 if who in mods_meta.PLACEHOLDER_AUTHORS]
         if left:
             notes.append((os.path.join(MODS_DIR, name, "mod.json"), "mod.json",
-                          '"author" が雛形のまま（{}）。'
-                          "誰の著作物かが決まらない".format(", ".join(left))))
+                          t('"author" が雛形のまま（{names}）。誰の著作物かが決まらない',
+                            names=", ".join(left))))
     for who in mods_meta.names_of(rows):
         if who in body:
             continue
         where = [folder for folder, names, _shared in rows if who in names]
         problems.append((path, name,
-                         '提供者 "{}" が NOTICE に載っていない（{}）。'
-                         "同梱物の一部が他者の著作物であることは"
-                         "配布物の中に書いてあること".format(
-                             who, ", ".join(where))))
+                         t('提供者 "{who}" が NOTICE に載っていない（{folders}）。'
+                           "同梱物の一部が他者の著作物であることは"
+                           "配布物の中に書いてあること", who=who, folders=", ".join(where))))
     return problems, notes
+
+
+def check_lang(folder):
+    """MOD（かローダ）の `lang/*.json` をソースの原文と突き合わせる。表が無ければ何も見ない。
+
+    JSON として読める・平らな str → str・ソースに無いキーが無い・ソースのキーが抜けていない・
+    空の訳が無い・原文と訳で埋め所（`{name}`）の集合が同じ。
+    翻訳関数の呼び方（印の無い定数・埋めた後やつないだ後の文・キーワードと埋め所の食い違い・
+    位置で埋める `{}`・`_ctx` の食い違い）も、表のある MOD では同じく問題に数える。
+    本体は `tools/i18n_extract.py` の `check_folder`（抽出の道具と同じ判定。TECH.md §5.17）。
+    """
+    return i18n_extract.check_folder(folder)
 
 
 def _only(argv):
@@ -670,6 +762,8 @@ def _only(argv):
 
 
 def main():
+    # 画面の言語を決める（IML_LANG → ゲームの config.json → ja）。import しただけでは決めない
+    modtool.use_game_language(root=_ROOT)
     strict = "--strict" in sys.argv
     only = _only(sys.argv[1:])
     # デバッグモードの設定に関わらず、入っている mod を全部見る。
@@ -689,7 +783,7 @@ def main():
     if only:
         mods = [name for name in mods if only in name]
         if not mods:
-            print("--only {!r} に当たる mod が無い。".format(only))
+            print(t("--only {value!r} に当たる mod が無い。", value=only))
             return 1
 
     problems, notes = [], []
@@ -704,6 +798,7 @@ def main():
                 mod_notes += check_choice_ways(path)
                 # ローダの関所が包む対象を自分で包むのも同じ扱い
                 mod_notes += check_gate_targets(path)
+        mod_problems += check_lang(os.path.join(MODS_DIR, name))
         # 開発中の mod（9xx。TECH.md §2.6）は**見るが、赤にはしない**。
         # 配布物にも `load_order.json` にも入らないものなので、
         # 書きかけの一本で CI が止まると、リリースする側の検査が使えなくなる。
@@ -722,6 +817,8 @@ def main():
         for filename in sorted(os.listdir(loader_dir)):
             if filename.endswith(".py"):
                 problems += check_flag_reads(os.path.join(loader_dir, filename))
+        # ローダ自身の訳の表（`runtime/instantale_modloader/lang/`）
+        problems += check_lang(loader_dir)
         # ここから下は**全体を見る検査**。`--only` のときは走らせない
         # （1本だけ見ても答えが出ない。`_only` の説明を参照）。
         for check in (check_order, check_notice, check_namespaces):
@@ -743,7 +840,7 @@ def main():
     show(problems, "MISMATCH")
     show(notes, "note    ")
     print("checked {} mod(s){}; problems: {}{}".format(
-        len(mods), "（--only {}。全体の検査は外れている）".format(only) if only else "",
+        len(mods), t("（--only {value}。全体の検査は外れている）", value=only) if only else "",
         len(problems),
         "; notes: {}".format(len(notes)) if notes else ""))
     return 1 if problems else 0

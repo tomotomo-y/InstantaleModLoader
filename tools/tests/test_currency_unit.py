@@ -3,7 +3,7 @@
 
     python tools/tests/test_currency_unit.py
 
-見ているのは5つ。
+見ているのは6つ。
 
   語彙     … `ui.set_currency` / `ui.rewrite_coins` / `ui.parse_coin`。
              **何度通しても伸びない**こと（伸びる表記は受け取らず素へ据え置く）
@@ -16,6 +16,8 @@
              送る本文の中の通貨が直ること
   噛み合い … 差し替えた後のラベル（`馬車(1000円)`）から、
              `314_` / `315_` が使う `ui.parse_coin` が額を読めること
+  既定値   … 設定画面が `UNIT_LONG` の既定値を英語の画面で `gold` と見せ、
+             保存は原文（`ゴールド`）のままであること
 
 ゲームの文言は実機のビルドから読み出したもの（GAME.md §2.29）。
 """
@@ -38,7 +40,7 @@ MODS_DIR = os.path.join(RUNTIME_DIR, "mods")
 if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
-from instantale_modloader import ui                     # noqa: E402
+from instantale_modloader import status_text, ui        # noqa: E402
 
 
 def find_mod(suffix):
@@ -130,6 +132,9 @@ def test_vocabulary():
               ui.parse_coin("馬車(1,000円)") == 1000
               and ui.parse_coin("馬車(1000G)") == 1000
               and ui.parse_coin("徒歩(3ヵ月)") is None)
+        check("単位の後ろに英数字が続くものは額と読まない",
+              ui.parse_coin("容量 8GB") is None and ui.parse_coin("3Gold") is None
+              and ui.parse_coin("宿(80G)") == 80)
 
         # 伸びる表記は受け取らない（素へ据え置き、戻り値で分かる）。
         check("伸びる長い形を拒む",
@@ -215,7 +220,7 @@ class FakeManager(object):
 
 #: 実機で観測した能力欄の形（`206_probe_quest_flow` の 40 文字＋ビルド内の定数）。
 STATUS_TEXT = ("Atk:432(+500)\nDef:0(+500)\nExp:1675/3237\n"
-               "Gold:1116472\nAge:31\nSta:88/100\nLocation:ヴェスティア")
+               "Gold:1116472\nAge:31\nSta:88/100\nLocation:世界H")
 
 
 class FakeLabel(object):
@@ -302,11 +307,20 @@ class FakeCtx(object):
 
     _mod = None
 
+    # 本物の `ctx.mod_name` は mod のフォルダ名。偽物は mod_dir から作る。
+    @property
+    def mod_name(self):
+        return os.path.basename(self.mod_dir)
+
     # ログは本物の `ctx.logger` をそのまま借りる。
     # ここを自前で書くと、検査だけが別のログ処理を通ることになる。
     def logger(self, name, **kw):
         import instantale_modloader as _ml
         return _ml.ModContext.logger(self, name, **kw)
+
+    def once(self, write, *args, **kw):
+        import instantale_modloader as _ml
+        return _ml.ModContext.once(self, write, *args, **kw)
 
     # 警告も本物の `ctx.warner` を借りる（1度しか出さない側の作りを検査に通すため）。
     def warner(self, tag):
@@ -352,11 +366,18 @@ class FakeCtx(object):
 
 
 def arm(out_dir, long_name="円", short_name="円", prompts=True,
-        hud_format=None, uses_value=True):
-    """素の偽物に `apply()` を当てて `(languages, client, manager, ctx)` を返す。"""
+        hud_format=None, uses_value=True, watcher=None):
+    """素の偽物に `apply()` を当てて `(languages, client, manager, ctx)` を返す。
+
+    `watcher` を渡すと、見張り（`update_status_texts`）をそれに差し替えてから当てる。
+    """
     revert_client()
     revert_hud()
+    # 能力欄の窓口の登録と包んだ印も素へ戻す（偽の見張りを素に戻したので、包み直させる）
+    status_text.reset()
     FakeHUD.USES_VALUE = uses_value
+    if watcher is not None:
+        FakeHUD.update_status_texts = watcher
     languages = types.SimpleNamespace(tr=plain_tr)
     client = FakeClient()
     manager = FakeManager()
@@ -510,6 +531,38 @@ def test_price_labels():
 
 
 # --------------------------------------------------------------------------
+# 設定画面の既定値（TECH.md §5.17）
+# --------------------------------------------------------------------------
+def test_settings_default():
+    """`UNIT_LONG` の既定値は英語の画面で `gold` と出て、保存は原文のまま。日本語の画面は原文。
+
+    既定値は「素の言い方のまま」の印（`ui.COIN_LONG`）なので、印の原文・宣言・語彙の3つが揃っていること。
+    """
+    tools_dir = os.path.join(ROOT, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import modtool
+    from instantale_modloader import i18n
+
+    with io.open(os.path.join(MOD_DIR, "mod.json"), encoding="utf-8") as fh:
+        decl = json.load(fh)["settings"]["UNIT_LONG"]
+    check("既定値: 印・宣言・素の言い方が同じ",
+          M.DEFAULT_UNIT_LONG == decl["default"] == ui.COIN_LONG,
+          (M.DEFAULT_UNIT_LONG, decl["default"], ui.COIN_LONG))
+    with i18n.override("en"):
+        shown = modtool.shown_default(decl, decl["default"], MOD_DIR)
+        check("英語の画面: 既定値は gold", shown == "gold", shown)
+        check("英語の画面: 欄の gold は原文で保存",
+              modtool.stored_default(decl, "gold", MOD_DIR) == ui.COIN_LONG)
+        check("英語の画面: 書き換えた字はそのまま",
+              modtool.shown_default(decl, "silver", MOD_DIR) == "silver"
+              and modtool.stored_default(decl, "silver", MOD_DIR) == "silver")
+    with i18n.override("ja"):
+        check("日本語の画面: 既定値は原文",
+              modtool.shown_default(decl, decl["default"], MOD_DIR) == ui.COIN_LONG)
+
+
+# --------------------------------------------------------------------------
 # 画面上部の所持金の欄
 # --------------------------------------------------------------------------
 def test_hud_format():
@@ -522,7 +575,7 @@ def test_hud_format():
         check("素の見出しは消える", "Gold:" not in fixed, repr(fixed))
         check("他の欄はそのまま",
               "Atk:432(+500)" in fixed and "Age:31" in fixed
-              and "Location:ヴェスティア" in fixed, repr(fixed))
+              and "Location:世界H" in fixed, repr(fixed))
 
         # 見出しの `Gold` は呼び名と同じもの。書式を触らなくても付け替わる。
         M.HUD_GOLD_FORMAT = M.GAME_HUD_GOLD
@@ -601,8 +654,23 @@ def test_hud_reread_build(tmp):
         check("読み直すビルドでも直る", "所持金:1,116,472円" in shown
               and "Gold:" not in shown, repr(shown))
         check("例外を出さない", not ctx.errors, ctx.errors)
+        # ラベルがゲームの元の文字列のままなら、窓口 `status_text` の保険が直に塗る
+        check("窓口の保険で効いた", "unpainted" in status_text._store()["said"],
+              status_text._store()["said"])
 
-        log = io.open(os.path.join(tmp, "hud_reread", M.LOG_BASENAME),
+        # ラベルが元の文字列と違うのに見出しが残ったときは、この MOD の保険（repaint）が直す
+        def decorating(self, instance, value):
+            self.status_label.text = self.status_texts + "\n"
+
+        _languages, _client, _manager, ctx = arm(
+            os.path.join(tmp, "hud_reread2"), hud_format="所持金:{money}{short}",
+            watcher=decorating)
+        hud = FakeHUD()
+        hud.set_status(STATUS_TEXT)
+        shown = hud.status_label.text
+        check("ラベルが元と違っても直る", "所持金:1,116,472円" in shown
+              and "Gold:" not in shown, repr(shown))
+        log = io.open(os.path.join(tmp, "hud_reread2", M.LOG_BASENAME),
                       encoding="utf-8").read()
         check("保険で効いたと残る", "hud repaint" in log, log[:300])
     finally:
@@ -667,6 +735,8 @@ def main():
         test_prompts_off(tmp)
         print("price labels")
         test_price_labels()
+        print("settings default")
+        test_settings_default()
         print("hud")
         test_hud_format()
         test_hud_value_build(tmp)

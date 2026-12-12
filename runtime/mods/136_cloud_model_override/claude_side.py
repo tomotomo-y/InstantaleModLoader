@@ -30,10 +30,12 @@ SDK が説明文へ書き移した `const` も、送る前に `enum` へ戻す�
 差し替えもキャッシュも切っていても、この3つは効かせる。
 """
 
-import json
+from instantale_modloader import frames, i18n
 
 from . import claude_bounds, claude_grammar
-from .prefix_cache import Prefixes
+from .prefix_cache import Prefixes, dump as _dump
+
+t = i18n.translator(__file__)
 
 #: SDK で、全リクエストが最後に通る1点。
 POST = "anthropic._base_client:SyncAPIClient.post"
@@ -56,10 +58,11 @@ TRAITS = (
     ("claude-sonnet-5-5", dict(STRICT, between_tools=True, off_upto_high=True)),
     ("claude-haiku-5-5", dict(STRICT, no_disable=False, off_upto_high=True,
                               no_forced=False)),
+    # Fable 5.2 は 5.1 と同じ面（思考を切れない・強制ツール指定を断る）。
+    # 表に無いと、前方一致で claude-fable-5 の行（強制ツール指定を通す）に当たっていた。
+    ("claude-fable-5-2", STRICT),
     ("claude-fable-5-1", STRICT),
-    ("claude-mythos-5-1", STRICT),
     ("claude-fable-5", dict(STRICT, no_forced=False)),
-    ("claude-mythos-5", dict(STRICT, no_forced=False)),
     ("claude-opus-5", dict(STRICT, no_disable=False, off_upto_high=True, no_forced=False)),
     ("claude-sonnet-5", dict(STRICT, no_disable=False, no_forced=False)),
     ("claude-opus-4-8", dict(STRICT, no_disable=False, no_forced=False)),
@@ -168,13 +171,6 @@ def fix(body, target, effort):
     return changed
 
 
-def _dump(value):
-    try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True)
-    except Exception:
-        return repr(value)
-
-
 def segments(body):
     """本文を、API が控えを組む順（tools → system → messages）の区切りの列にする。
 
@@ -264,16 +260,16 @@ GAME_EFFORT_LOW = ("claude-fable-5", "claude-fable-5-1", "claude-opus-5-5", "cla
 DEFAULT_MEDIUM = ("claude-opus-5-5", "claude-haiku-5-5")
 
 #: 推論量を送らず API の既定に任せるときの書き方（タイトル画面）。値の分からない名前は「既定」だけ。
-DEFAULT_TEXT = "既定"
-DEFAULT_MARK = "（既定）"
+DEFAULT_TEXT = i18n.mark("既定")
+DEFAULT_MARK = i18n.mark("（既定）")
 
 
 def default_effort(model):
     """推論量を送らないときに API が使う値（印つき）。表に無い名前は「既定」だけ。"""
     for prefix, _found in TRAITS:
         if model == prefix or model.startswith(prefix + "-"):
-            return ("medium" if prefix in DEFAULT_MEDIUM else "high") + DEFAULT_MARK
-    return DEFAULT_TEXT
+            return ("medium" if prefix in DEFAULT_MEDIUM else "high") + t(DEFAULT_MARK)
+    return t(DEFAULT_TEXT)
 
 
 def sent_effort(target, setting, game_model=None):
@@ -313,11 +309,13 @@ def install(ctx, target, effort, cache, log):
     loosened = {}
 
     @ctx.wrap(POST, required=False, safe=True, alias_scan=False)
-    def claude_post(orig, self, path=None, *args, **kwargs):
+    def claude_post(orig, self, *args, **kwargs):
+        # 並びは (self, path, *, cast_to, body, ...)。body はキーワードだけで来る。
+        path = frames.arg(args, kwargs, "path", 0)
         body = kwargs.get("body")
         if not (isinstance(body, dict) and body.get("model")
                 and str(path or "").rstrip("/").endswith("/messages")):
-            return orig(self, path, *args, **kwargs)
+            return orig(self, *args, **kwargs)
         source = body.get("model")
         sent_to = target or source
         body = dict(body)
@@ -345,11 +343,11 @@ def install(ctx, target, effort, cache, log):
         if source != sent_to or changed:
             log.swap("claude", source, sent_to, path, changed)
         try:
-            result = orig(self, path, *args, **dict(call_kwargs, body=body))
+            result = orig(self, *args, **dict(call_kwargs, body=body))
         except Exception as exc:
             if schema is None or known or not claude_grammar.too_large(exc):
                 raise
-            result = resend_loosened(orig, self, path, args, kwargs, body, schema, key, exc)
+            result = resend_loosened(orig, self, args, kwargs, body, schema, key, exc)
         if caching and log.wants("usage"):
             # 当たったかは応答の usage でしか分からない。
             # ここで投げると safe=True が素の送信をやり直し、同じ頼みを2回払うので握る。
@@ -368,7 +366,7 @@ def install(ctx, target, effort, cache, log):
         except Exception:
             pass
 
-    def resend_loosened(orig, self, path, args, kwargs, body, schema, key, first):
+    def resend_loosened(orig, self, args, kwargs, body, schema, key, first):
         """選択肢を深いものから1つずつ文字列の欄にして送り直す。通ったら覚える。"""
         paths = []
         last = first
@@ -376,7 +374,7 @@ def install(ctx, target, effort, cache, log):
             paths.append(place)
             narrow = claude_grammar.loosen(schema, paths)
             try:
-                result = orig(self, path, *args, **dict(
+                result = orig(self, *args, **dict(
                     claude_grammar.with_decoder(kwargs, narrow),
                     body=claude_grammar.with_schema(body, narrow)))
             except Exception as exc:

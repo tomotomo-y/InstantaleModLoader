@@ -357,6 +357,8 @@ class FakeCtx:
         self.hooks = {}
         self.errors = []
         self.logs = []
+        # 窓口に名乗る持ち主（本物は apply() の間だけ MOD のフォルダ名）
+        self.mod_name = os.path.basename(os.path.dirname(MOD))
 
     def out_path(self, *parts):
         path = os.path.join(self.out_dir, *parts)
@@ -452,6 +454,9 @@ def fresh_mod(restock_days=30, first_visit=False, keep_state=False,
     log_path = os.path.join(OUT_DIR, module.LOG_BASENAME)
     if os.path.exists(log_path):
         os.remove(log_path)
+    # 窓口（shopping / twin_windows）の関所は1つの世代に1枚なので、偽の ctx を作り直すたびに忘れさせる
+    from instantale_modloader import gates
+    gates.reset_all()
     ctx = FakeCtx(OUT_DIR, STATE_DIR)
     module.apply(ctx)
     return module, ctx
@@ -724,6 +729,59 @@ def main():
     check("新規生成: 終わったら解く", "busy off" in log, log)
     check("新規生成: 解いた後は操作を受け付ける",
           getattr(app, "is_button_enabled", True) is True, app.__dict__)
+    from instantale_modloader import i18n, llm as loader_llm
+    check("新規生成: 日本語の頼みは名前を日本語で頼み、出力の言語の指示を足さない",
+          "- item_name: 日本語で。" in prompt and "- description: 日本語で1〜2文。" in prompt
+          and loader_llm.language_rule("en") not in prompt, prompt)
+
+    # 英語の世界: 頼みは日本語のまま、名前と説明を英語で頼み、出力の言語の指示を足す。名前は英語の上限で切る
+    reset_state()
+    module, ctx = fresh_mod(new_stock=True)
+    app, owner, facility = make_world(
+        days=100, goods=("剣", "薬"), stock={"item_1": {"name": "剣"}, "item_2": {"name": "薬"}})
+    for entry, value in zip(facility.config["goods"], (30, 31)):
+        entry["value"] = value
+    manager = ShoppingStartManagerRemake(app)
+    long_name = "Lamp Oil Pressed for the Old Salt Road Caravans"
+    saved_reply, LLM.reply = LLM.reply, {"items": [
+        {"item_name": long_name, "description": "A clay jar of oil.", "item_type": "utility",
+         "item_sub_type": "tool", "value": 30, "item_appearance": "A clay jar.", "rarity": "common"}]}
+    try:
+        with i18n.override("en"):
+            shop(ctx, manager)
+            LLM.asked.clear()
+            app.world.days_elapsed = 200
+            shop(ctx, manager)
+    finally:
+        LLM.reply = saved_reply
+    prompt = LLM.asked[0][1][0]["content"] if LLM.asked else ""
+    check("英語: 名前と説明を英語で頼み、出力の言語の指示を1行足す",
+          "- item_name: 英語で。" in prompt and "- description: 英語で1〜2文。" in prompt
+          and prompt.endswith(loader_llm.language_rule("en")), prompt)
+    names = sorted(v.get("name") for v in owner.inventory.values())
+    check("英語: 日本語の上限（40 字）で名前を切らない", len(long_name) > 40 and long_name in names, names)
+
+    # 表に無い言語（繁体字のプロンプトのモジュール）も英語の上限（TECH.md §5.17。前の版は日本語の 40 字で切っていた）
+    reset_state()
+    module, ctx = fresh_mod(new_stock=True)
+    app, owner, facility = make_world(
+        days=100, goods=("剣", "薬"), stock={"item_1": {"name": "剣"}, "item_2": {"name": "薬"}})
+    for entry, value in zip(facility.config["goods"], (30, 31)):
+        entry["value"] = value
+    manager = ShoppingStartManagerRemake(app)
+    saved_reply, LLM.reply = LLM.reply, {"items": [
+        {"item_name": long_name, "description": "A clay jar of oil.", "item_type": "utility",
+         "item_sub_type": "tool", "value": 30, "item_appearance": "A clay jar.", "rarity": "common"}]}
+    try:
+        with i18n.override("zh-Hant"):
+            shop(ctx, manager)
+            LLM.asked.clear()
+            app.world.days_elapsed = 200
+            shop(ctx, manager)
+    finally:
+        LLM.reply = saved_reply
+    names = sorted(v.get("name") for v in owner.inventory.values())
+    check("表に無い言語: 日本語の上限（40 字）で名前を切らない", long_name in names, names)
 
     # LLM が返さなければ雛形から作り直す側に落ちる。
     reset_state()
@@ -779,6 +837,27 @@ def main():
     check("傾向: どこから聞いたかの記録", "lineup of inn from 340_shop_lineup" in read_log(module),
           read_log(module))
 
+    # 傾向の登録があるときも、足す文は傾向の後ろに1回だけ繋ぐ（窓口の lineup_of の返り値には入っていない）。
+    shop_lineup.add_note("350_body_augmentation", object(), lambda f: "体に組み込む部品も少し並べる。")
+    reset_state()
+    module, ctx = fresh_mod(new_stock=True)
+    app, owner, facility = make_world(
+        days=100, goods=("剣", "薬"),
+        stock={"item_1": {"name": "剣"}, "item_2": {"name": "薬"}})
+    facility.facility_type = "inn"
+    for entry, value in zip(facility.config["goods"], (30, 31)):
+        entry["value"] = value
+    manager = ShoppingStartManagerRemake(app, rebuilds=("薬",))
+    shop(ctx, manager)
+    LLM.asked.clear()
+    app.world.days_elapsed = 200
+    shop(ctx, manager)
+    prompt = LLM.asked[0][1][0]["content"] if LLM.asked else ""
+    check("足す文: 傾向の後ろに1回だけ入る",
+          "ここは宿なので料理が中心。体に組み込む部品も少し並べる。" in prompt
+          and prompt.count("体に組み込む部品も少し並べる。") == 1, prompt)
+    shop_lineup.withdraw_note("350_body_augmentation")
+
     # 窓口が口を出さない店の種類は、ゲームと同じく武器と防具を含めさせる。
     reset_state()
     module, ctx = fresh_mod(new_stock=True)
@@ -794,6 +873,25 @@ def main():
     shop(ctx, manager)
     prompt = LLM.asked[0][1][0]["content"] if LLM.asked else ""
     check("傾向: 口を出さない種類は既定の文", "武器と防具をそれぞれ1つ以上" in prompt, prompt)
+
+    # 傾向を決める MOD が居なくても、足す文（350_ の治療院の一文）は既定の文の後ろに繋ぐ。
+    shop_lineup.reset()
+    shop_lineup.add_note("350_body_augmentation", object(), lambda f: "体に組み込む部品も少し並べる。")
+    reset_state()
+    module, ctx = fresh_mod(new_stock=True)
+    app, owner, facility = make_world(
+        days=100, goods=("剣", "薬"),
+        stock={"item_1": {"name": "剣"}, "item_2": {"name": "薬"}})
+    for entry, value in zip(facility.config["goods"], (30, 31)):
+        entry["value"] = value
+    manager = ShoppingStartManagerRemake(app, rebuilds=("薬",))
+    shop(ctx, manager)
+    LLM.asked.clear()
+    app.world.days_elapsed = 200
+    shop(ctx, manager)
+    prompt = LLM.asked[0][1][0]["content"] if LLM.asked else ""
+    check("足す文: 傾向の登録が無くても既定の文の後ろに入る",
+          "武器と防具をそれぞれ1つ以上含める。体に組み込む部品も少し並べる。" in prompt, prompt)
 
     # 窓口が並べない種類を出したら（340 の MIXED_GEAR を切った宿屋）、頼みの語彙・返り・雛形の作り直しから外す。
     shop_lineup.reset()

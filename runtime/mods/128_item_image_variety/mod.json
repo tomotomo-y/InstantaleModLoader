@@ -7,10 +7,10 @@
     "ja": "アイテム画像の拡充"
   },
   "description": {
-    "en": "Spreads item icons across similar candidates instead of always the single best match, and adds weapon, armor, clothing, consumable and material images the stock assets lack. Per-category use and per-genre weights can be set for all worlds or per world, and event items are asked for English appearance text",
-    "ja": "アイテム画像を「最も似た1枚」固定でなく似た候補から散らして選び、素材に無い武器・防具・服・消耗品・素材の絵を足す。足した絵は同じ種類の元画像をまとめた分類で、使い方とジャンルの重みを一括とワールド個別で決められる。イベントで得る品の外見文を英語で頼む。"
+    "en": "Spreads item icons across similar candidates instead of always the single best match, and adds weapon, armor, clothing, consumable and material images the stock assets lack. Per-category use and per-genre weights can be set for all worlds or per world, event items are asked for English appearance text, and the stock images are shown as redrawn versions in the added images' style",
+    "ja": "アイテム画像を「最も似た1枚」固定でなく似た候補から散らして選び、素材に無い武器・防具・服・消耗品・素材の絵を足す。足した絵は同じ種類の元画像をまとめた分類で、使い方とジャンルの重みを一括とワールド個別で決められる。イベントで得る品の外見文を英語で頼む。素の絵は、足した絵の絵柄で描き直した絵で見せる。"
   },
-  "version": "11",
+  "version": "15",
   "author": "R01/Flossian",
   "state": ["item_image", "item_image_cross", "item_image_genres", "item_image_variety"],
   "settings": {
@@ -50,6 +50,42 @@
         "en": "How images are picked"
       }
     },
+    "SIM_GAP": {
+      "type": "float",
+      "default": 0.05,
+      "min": 0.0,
+      "max": 1.0,
+      "label": {
+        "ja": "候補にする類似度の差の上限",
+        "en": "Max similarity gap from top1"
+      },
+      "note": {
+        "ja": "いちばん似た絵からこれより離れた絵は候補にしない。小さいほど見た目に忠実、0 で下限の比だけで決める",
+        "en": "Images further than this from the best match are not candidates. Smaller = closer look, 0 = use only the floor ratio"
+      },
+      "group": {
+        "ja": "選び方",
+        "en": "How images are picked"
+      }
+    },
+    "TAG_PENALTY": {
+      "type": "float",
+      "default": 0.05,
+      "min": 0.0,
+      "max": 0.3,
+      "label": {
+        "ja": "色・材質が違う絵を下げる量",
+        "en": "Penalty for a different color or material"
+      },
+      "note": {
+        "ja": "外見文と絵の説明で色（材質）の語が食い違う絵の類似度から引く。色と材質の両方が違えば2回引く。0 で引かない。「素の絵を描き直しで見せる」を入れているときだけ効く",
+        "en": "Subtracted from the similarity of images whose color (or material) words contradict the appearance text; twice when both differ. 0 = off. Applies only while \"Show stock images as redrawn versions\" is on"
+      },
+      "group": {
+        "ja": "選び方",
+        "en": "How images are picked"
+      }
+    },
     "USE_EXTRA_DICT": {
       "type": "bool",
       "default": true,
@@ -66,6 +102,22 @@
         "en": "How images are picked"
       }
     },
+    "USE_REDRAW": {
+      "type": "bool",
+      "default": false,
+      "label": {
+        "ja": "素の絵を描き直しで見せる",
+        "en": "Show stock images as redrawn versions"
+      },
+      "note": {
+        "ja": "素の絵を、同じ物を足した絵の絵柄で描き直した絵で表示し、選ぶときもその絵の説明で比べる。セーブの絵は素の絵のままなので、切れば元に戻る",
+        "en": "Shows stock images as redrawn versions in the added images' style, and compares by the redrawn image's description. Saves keep the stock image, so turning this off restores it"
+      },
+      "group": {
+        "ja": "選び方",
+        "en": "How images are picked"
+      }
+    },
     "CROSS_SLOT": {
       "type": "bool",
       "default": true,
@@ -76,6 +128,22 @@
       "note": {
         "ja": "ゲームが付けた種類に合う絵が無い品（道具として来た包帯など）は、同じ大きさのほかの種類の絵も探す。装備品はまたがない",
         "en": "When no image of the item's kind fits (bandages sent as a tool, etc.), also search other 32x32 kinds. Equipment is never crossed"
+      },
+      "group": {
+        "ja": "選び方",
+        "en": "How images are picked"
+      }
+    },
+    "KIND_CHECK": {
+      "type": "bool",
+      "default": false,
+      "label": {
+        "ja": "物の種類を AI に確かめる",
+        "en": "Ask the AI to check the kind of object"
+      },
+      "note": {
+        "ja": "革のベルトに革の小袋、槍に剣のような、色や材質は合うが物が違う絵を候補から外す。初めて出た品1つにつき、AI への短い問い合わせが1回増える",
+        "en": "Drops images that match in colour or material but show another object (a leather pouch for a leather belt, a sword for a spear). Adds one short AI request per newly seen item"
       },
       "group": {
         "ja": "選び方",
@@ -536,8 +604,8 @@
         "en": "weapon_medieval"
       },
       "note": {
-        "ja": "252枚",
-        "en": "252 images"
+        "ja": "272枚",
+        "en": "272 images"
       }
     },
     "SET_WEAPON_MAGIC": {
@@ -562,8 +630,8 @@
         "en": "weapon_magic"
       },
       "note": {
-        "ja": "168枚",
-        "en": "168 images"
+        "ja": "178枚",
+        "en": "178 images"
       }
     },
     "SET_WEAPON_MAGIC_FUSION": {
@@ -588,8 +656,8 @@
         "en": "weapon_magic_fusion"
       },
       "note": {
-        "ja": "62枚",
-        "en": "62 images"
+        "ja": "72枚",
+        "en": "72 images"
       }
     },
     "SET_WEAPON_SF": {
@@ -614,8 +682,8 @@
         "en": "weapon_sf"
       },
       "note": {
-        "ja": "280枚",
-        "en": "280 images"
+        "ja": "300枚",
+        "en": "300 images"
       }
     },
     "SET_WEAPON_WA": {
@@ -666,8 +734,8 @@
         "en": "weapon_modern"
       },
       "note": {
-        "ja": "29枚",
-        "en": "29 images"
+        "ja": "39枚",
+        "en": "39 images"
       }
     },
     "SET_WEAPON_POSTAPOC": {
@@ -692,8 +760,60 @@
         "en": "weapon_postapoc"
       },
       "note": {
-        "ja": "30枚",
-        "en": "30 images"
+        "ja": "40枚",
+        "en": "40 images"
+      }
+    },
+    "SET_WEAPON_HIGHFANTASY": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "mix",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：武器",
+        "en": "Added images: Weapons (not guns)"
+      },
+      "label": {
+        "ja": "ハイファンタジー",
+        "en": "weapon_highfantasy"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
+      }
+    },
+    "SET_WEAPON_DARKFANTASY": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "mix",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：武器",
+        "en": "Added images: Weapons (not guns)"
+      },
+      "label": {
+        "ja": "ダークファンタジー",
+        "en": "weapon_darkfantasy"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
       }
     },
     "SET_WEAR_MEDIEVAL": {
@@ -718,8 +838,8 @@
         "en": "wear_medieval"
       },
       "note": {
-        "ja": "258枚",
-        "en": "258 images"
+        "ja": "290枚",
+        "en": "290 images"
       }
     },
     "SET_WEAR_FANTASY": {
@@ -744,8 +864,8 @@
         "en": "wear_fantasy"
       },
       "note": {
-        "ja": "140枚",
-        "en": "140 images"
+        "ja": "150枚",
+        "en": "150 images"
       }
     },
     "SET_WEAR_HIGHFANTASY": {
@@ -770,8 +890,8 @@
         "en": "wear_highfantasy"
       },
       "note": {
-        "ja": "130枚",
-        "en": "130 images"
+        "ja": "146枚",
+        "en": "146 images"
       }
     },
     "SET_WEAR_DARKFANTASY": {
@@ -874,8 +994,8 @@
         "en": "wear_accessory"
       },
       "note": {
-        "ja": "172枚",
-        "en": "172 images"
+        "ja": "182枚",
+        "en": "182 images"
       }
     },
     "SET_WEAR_SCHOOL": {
@@ -926,8 +1046,8 @@
         "en": "wear_modern"
       },
       "note": {
-        "ja": "307枚",
-        "en": "307 images"
+        "ja": "323枚",
+        "en": "323 images"
       }
     },
     "SET_WEAR_CYBER": {
@@ -952,8 +1072,8 @@
         "en": "wear_cyber"
       },
       "note": {
-        "ja": "255枚",
-        "en": "255 images"
+        "ja": "311枚",
+        "en": "311 images"
       }
     },
     "SET_WEAR_SF": {
@@ -978,8 +1098,8 @@
         "en": "wear_sf"
       },
       "note": {
-        "ja": "183枚",
-        "en": "183 images"
+        "ja": "193枚",
+        "en": "193 images"
       }
     },
     "SET_WEAR_STEAMPUNK": {
@@ -1004,8 +1124,8 @@
         "en": "wear_steampunk"
       },
       "note": {
-        "ja": "109枚",
-        "en": "109 images"
+        "ja": "125枚",
+        "en": "125 images"
       }
     },
     "SET_WEAR_POSTAPOC": {
@@ -1030,8 +1150,8 @@
         "en": "wear_postapoc"
       },
       "note": {
-        "ja": "135枚",
-        "en": "135 images"
+        "ja": "145枚",
+        "en": "145 images"
       }
     },
     "SET_WEAR_WESTERN": {
@@ -1056,8 +1176,8 @@
         "en": "wear_western"
       },
       "note": {
-        "ja": "102枚",
-        "en": "102 images"
+        "ja": "118枚",
+        "en": "118 images"
       }
     },
     "SET_WEAR_JAPANESE": {
@@ -1134,8 +1254,8 @@
         "en": "part_sf"
       },
       "note": {
-        "ja": "112枚",
-        "en": "112 images"
+        "ja": "172枚",
+        "en": "172 images"
       }
     },
     "SET_PART_STEAMPUNK": {
@@ -1186,8 +1306,8 @@
         "en": "part_magitech"
       },
       "note": {
-        "ja": "84枚",
-        "en": "84 images"
+        "ja": "144枚",
+        "en": "144 images"
       }
     },
     "SET_FOOD_RATION": {
@@ -1212,8 +1332,8 @@
         "en": "food_ration"
       },
       "note": {
-        "ja": "93枚",
-        "en": "93 images"
+        "ja": "113枚",
+        "en": "113 images"
       }
     },
     "SET_FOOD_BASIC": {
@@ -1238,8 +1358,8 @@
         "en": "food_basic"
       },
       "note": {
-        "ja": "264枚",
-        "en": "264 images"
+        "ja": "294枚",
+        "en": "294 images"
       }
     },
     "SET_FOOD_DISHES": {
@@ -1264,8 +1384,8 @@
         "en": "food_dishes"
       },
       "note": {
-        "ja": "462枚",
-        "en": "462 images"
+        "ja": "482枚",
+        "en": "482 images"
       }
     },
     "SET_FOOD_EARLYMODERN": {
@@ -1290,8 +1410,8 @@
         "en": "food_earlymodern"
       },
       "note": {
-        "ja": "24枚",
-        "en": "24 images"
+        "ja": "34枚",
+        "en": "34 images"
       }
     },
     "SET_MEDIC_FANTASY": {
@@ -1316,8 +1436,8 @@
         "en": "medic_fantasy"
       },
       "note": {
-        "ja": "146枚",
-        "en": "146 images"
+        "ja": "186枚",
+        "en": "186 images"
       }
     },
     "SET_MEDIC_MODERN": {
@@ -1342,8 +1462,34 @@
         "en": "medic_modern"
       },
       "note": {
-        "ja": "192枚",
-        "en": "192 images"
+        "ja": "252枚",
+        "en": "252 images"
+      }
+    },
+    "SET_MEDIC_EARLYMODERN": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "separate",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：医療品",
+        "en": "Added images: Medical supplies"
+      },
+      "label": {
+        "ja": "近世",
+        "en": "medic_earlymodern"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
       }
     },
     "SET_MATERIAL_MAGIC": {
@@ -1368,8 +1514,8 @@
         "en": "material_magic"
       },
       "note": {
-        "ja": "180枚",
-        "en": "180 images"
+        "ja": "200枚",
+        "en": "200 images"
       }
     },
     "SET_MATERIAL_CREATURE": {
@@ -1394,8 +1540,8 @@
         "en": "material_creature"
       },
       "note": {
-        "ja": "177枚",
-        "en": "177 images"
+        "ja": "237枚",
+        "en": "237 images"
       }
     },
     "SET_MATERIAL_MODERN": {
@@ -1420,8 +1566,8 @@
         "en": "material_modern"
       },
       "note": {
-        "ja": "93枚",
-        "en": "93 images"
+        "ja": "133枚",
+        "en": "133 images"
       }
     },
     "SET_TOOL_FANTASY": {
@@ -1446,8 +1592,8 @@
         "en": "tool_fantasy"
       },
       "note": {
-        "ja": "117枚",
-        "en": "117 images"
+        "ja": "217枚",
+        "en": "217 images"
       }
     },
     "SET_TOOL_GENRE": {
@@ -1472,8 +1618,8 @@
         "en": "tool_genre"
       },
       "note": {
-        "ja": "94枚",
-        "en": "94 images"
+        "ja": "114枚",
+        "en": "114 images"
       }
     },
     "SET_TOOL_JAPANESE": {
@@ -1498,8 +1644,8 @@
         "en": "tool_japanese"
       },
       "note": {
-        "ja": "84枚",
-        "en": "84 images"
+        "ja": "134枚",
+        "en": "134 images"
       }
     },
     "SET_TREASURE_FANTASY": {
@@ -1550,8 +1696,86 @@
         "en": "treasure_modern"
       },
       "note": {
-        "ja": "89枚",
-        "en": "89 images"
+        "ja": "99枚",
+        "en": "99 images"
+      }
+    },
+    "SET_TREASURE_HIGHFANTASY": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "mix",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：宝物",
+        "en": "Added images: Treasure"
+      },
+      "label": {
+        "ja": "ハイファンタジー",
+        "en": "treasure_highfantasy"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
+      }
+    },
+    "SET_TREASURE_DARKFANTASY": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "mix",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：宝物",
+        "en": "Added images: Treasure"
+      },
+      "label": {
+        "ja": "ダークファンタジー",
+        "en": "treasure_darkfantasy"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
+      }
+    },
+    "SET_TREASURE_EARLYMODERN": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "separate",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：宝物",
+        "en": "Added images: Treasure"
+      },
+      "label": {
+        "ja": "近世",
+        "en": "treasure_earlymodern"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
       }
     },
     "SET_DOCUMENT_MODERN": {
@@ -1578,6 +1802,58 @@
       "note": {
         "ja": "81枚",
         "en": "81 images"
+      }
+    },
+    "SET_DOCUMENT_FANTASY": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "mix",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：文書",
+        "en": "Added images: Documents"
+      },
+      "label": {
+        "ja": "中世とファンタジー",
+        "en": "document_fantasy"
+      },
+      "note": {
+        "ja": "50枚",
+        "en": "50 images"
+      }
+    },
+    "SET_DOCUMENT_EARLYMODERN": {
+      "type": "choice",
+      "values": [
+        "off",
+        "mix",
+        "separate"
+      ],
+      "default": "separate",
+      "value_labels": {
+        "off": "使わない",
+        "mix": "素の絵と混ぜる",
+        "separate": "似ているときだけ使う"
+      },
+      "group": {
+        "ja": "足した絵：文書",
+        "en": "Added images: Documents"
+      },
+      "label": {
+        "ja": "近世",
+        "en": "document_earlymodern"
+      },
+      "note": {
+        "ja": "10枚",
+        "en": "10 images"
       }
     }
   },

@@ -23,6 +23,7 @@ LLM を別に呼ばない。
   スキーマ文は `send_request` の中で型から作られるので（入口で4件、記録では5件）、足した項目もそこに出る
 - 返ってきたら判定の2項目を抜き、元の型に戻してゲームへ返す（要約の記録とセーブに判定を混ぜない）
 - 足した形で送って失敗したら、元の頼みのまま送り直す（要約を落とさないのが先）
+- 英語表示では英語の要約のプロンプトに英語の決まりの文を足す（`lang/en.json`。TECH.md §5.17）
 
 感情の文（`affinity_text`）はゲームが会話の始まりと終わり、依頼のクリアで好感度から作り直すので
 （GAME.md §2.25.1）、この MOD は好感度の数だけを書く。
@@ -43,10 +44,11 @@ LLM を別に呼ばない。
 - MOD の NPC（id が `mod:` で始まる。330 の管理人・331 の主人）は対象にしない
 """
 
-import sys
+from instantale_modloader import (frames, i18n, llm, modnpc, npcs, state as loader_state, talk_affinity,
+                                  talk_summary, ui)
 
-from instantale_modloader import frames, state as loader_state, talk_affinity, talk_summary, ui
-from instantale_modloader.npcs import npc_stores
+#: 要約に足す決まりの文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
 #      `tools/check_mods.py` が AST で突き合わせる）------------------------
@@ -69,7 +71,10 @@ AFFINITY_FLOOR = -100         # 好感度の下限（ゲームの段は -41 以�
 MOD_NPC_PREFIX = talk_summary.MOD_NPC_PREFIX
 TRIVIAL_ACTIONS = talk_summary.TRIVIAL_ACTIONS
 
-INSTRUCTION = """【追加の判定】
+#: 要約のプロンプトに足す決まりの文（埋める前の形）。ほかのプロンプトの言語の文は `lang/<言語>.json` から引く
+#: （表に無い言語は英語。TECH.md §5.17）。英語の見出しの形はゲームの英語のプロンプトの【…】に揃えてある。
+#: 前の版は英語の文を言語ごとの表に持ち、表に無い言語は日本語の原文だった。
+INSTRUCTION = i18n.mark("""【追加の判定】
 要約とは別に、この会話で{name}の{player}への好感がどう動いたかを判定し、
 affinity_change に -3〜+3 の整数で答えること。
 - 0: 変わらない。用件だけのやり取りや普通の雑談はほぼ 0
@@ -77,7 +82,11 @@ affinity_change に -3〜+3 の整数で答えること。
 - -1: 少し不快だった / -2: はっきり不快だった / -3: 強い怒りや屈辱を感じた
 {name}の性格・立場と、{player}に対する今の感情から判断すること。{player}がおだてたり媚びたりしただけでは上げないこと。
 affinity_reason には判定の理由を{name}の立場から1文で書くこと。
-summary にはこの判定のことを書かないこと。"""
+summary にはこの判定のことを書かないこと。""")
+
+#: ログに残す理由の字数の上限の言語ごとの表（英語は同じ1文が日本語のおよそ2.5倍の字数になる見積もり）。
+#: 行の無い言語は英語の値（TECH.md §5.17）。前の版は日本語の値だった。
+REASON_LIMITS = {"ja": REASON_CHARS, "en": 200}
 
 #: 窓口の `talk["status"]` を、ログの理由へ。
 STATUS_REASONS = {
@@ -91,26 +100,14 @@ STATUS_REASONS = {
 
 
 def _store():
-    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5）。"""
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"worlds": None}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5。ローダの `state.process_store`）。"""
+    return loader_state.process_store(STORE_ATTR, {"worlds": None})
 
 
 # ============================================================ 部品（ゲームに触らない）
 def clamp_step(value):
-    """LLM の答えを -3〜+3 の整数に均す。読めなければ None。"""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        value = value.strip().lstrip("+")
-    try:
-        number = int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return max(-STEP_LIMIT, min(STEP_LIMIT, number))
+    """LLM の答えを -3〜+3 の整数に均す。読めなければ None（ローダの `llm.whole`）。"""
+    return llm.whole(value, -STEP_LIMIT, STEP_LIMIT)
 
 
 def plan_change(before, step, *, gain_per_step, loss_per_step, ceiling, gained_today):
@@ -135,6 +132,16 @@ def plan_change(before, step, *, gain_per_step, loss_per_step, ceiling, gained_t
     return max(min(before, AFFINITY_FLOOR), before + step * max(0, int(loss_per_step))), "loss"
 
 
+def instruction(lang=None):
+    """プロンプトの言語 `lang`（省けば今のプロンプトの言語）の決まりの文（埋める前の形）。表に無い言語は英語の文。"""
+    return t(INSTRUCTION, _lang=lang or llm.prompt_language())
+
+
+def reason_limit(lang=None):
+    """ログに残す理由の字数の上限（プロンプトの言語 `lang` の値。省けば今のプロンプトの言語。行の無い言語は英語の値）。"""
+    return t.pick(REASON_LIMITS, _lang=lang or llm.prompt_language())
+
+
 action_of = talk_summary.action_of
 player_engaged = talk_summary.player_engaged
 with_instruction = talk_summary.with_instruction
@@ -153,43 +160,19 @@ def apply(ctx):
         store["worlds"] = loader_state.WorldStore(ctx, STATE_DIRNAME, write=write)
     worlds = store["worlds"].rebind(ctx, write)
 
-    def affinity_of(character):
-        relationship = getattr(character, "relationship", None)
-        row = relationship.get("player") if isinstance(relationship, dict) else None
-        value = row.get("affinity") if isinstance(row, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        return value
-
-    def write_affinity(app, npc_id, character, value):
-        """好感度を書く。実行時の人物と、素データの心当たり全部（`npcs.npc_stores`）。"""
-        targets = [character, ui.character_of(app, npc_id)]
-        for target in targets:
-            relationship = getattr(target, "relationship", None)
-            row = relationship.get("player") if isinstance(relationship, dict) else None
-            if isinstance(row, dict):
-                row["affinity"] = value
-        for where, holder in npc_stores(app):
-            if "characters" in where.rsplit(".", 1)[-1]:
-                continue                # 実行時の名簿。素データではない
-            data = holder.get(str(npc_id))
-            relationship = data.get("relationship") if isinstance(data, dict) else None
-            row = relationship.get("player") if isinstance(relationship, dict) else None
-            if isinstance(row, dict):
-                row["affinity"] = value
-
     def begin(talk):
         """この要約に判定を足すなら決まりの文、足さないなら None。"""
         npc_id, name, character = talk["npc_id"], talk["name"], talk["character"]
-        if not npc_id or npc_id.startswith(MOD_NPC_PREFIX) or npc_id == "player":
+        if not npc_id or modnpc.is_mod_npc(npc_id) or npc_id == "player":
             return None
-        if affinity_of(character) is None:
+        if npcs.affinity_value(character) is None:
             write("skip: {} ({}) has no affinity".format(name, npc_id))
             return None
         if not player_engaged(talk["messages"]):
             write("skip: {} ({}) the player only opened and closed the talk".format(name, npc_id))
             return None
-        return INSTRUCTION.format(name=name, player=talk["player"])
+        # 言語はローダが渡す要約のプロンプトの言語（`talk["lang"]`）。無ければ今のプロンプトの言語
+        return instruction(talk.get("lang")).format(name=name, player=talk["player"])
 
     def settle(talk, answer):
         """要約が返った後。判定を読んで好感度を書く。"""
@@ -201,13 +184,13 @@ def apply(ctx):
                 " ({})".format(talk["detail"]) if talk.get("detail") else ""))
             return
         step = clamp_step(answer.get(CHANGE_FIELD))
-        reason = frames.short(str(answer.get(REASON_FIELD) or "").strip(), REASON_CHARS)
+        reason = frames.short(str(answer.get(REASON_FIELD) or "").strip(), reason_limit(talk.get("lang")))
         if step is None:
             write("skip: {} ({}) unreadable change {!r}".format(
                 name, npc_id, answer.get(CHANGE_FIELD)))
             return
         # 要約を待つ間にゲームが足した分（依頼のクリアの +20 など）を消さないよう、足す元はここで読む。
-        before = affinity_of(character)
+        before = npcs.affinity_value(character)
         if before is None:
             return
         day = ui.game_day(app)
@@ -225,7 +208,7 @@ def apply(ctx):
             " [ceiling {} by {}]".format(ceiling, limited_by) if limited_by else ""))
         if after == before:
             return
-        write_affinity(app, npc_id, character, after)
+        npcs.set_affinity(app, npc_id, after, character=character)
         if why == "gain" and day is not None:
             with worlds.lock:
                 bucket = worlds.load(key)

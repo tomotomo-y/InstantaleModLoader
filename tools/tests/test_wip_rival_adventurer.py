@@ -32,6 +32,7 @@ import json
 import os
 import shutil
 import sys
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME_DIR = os.path.normpath(os.path.join(HERE, os.pardir, os.pardir, "runtime"))
@@ -43,7 +44,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 import instantale_modloader as ml                      # noqa: E402
-from instantale_modloader import modnpc, state, talk_affinity, ui  # noqa: E402
+from instantale_modloader import gates, i18n, modnpc, state, talk_affinity, ui  # noqa: E402
 from instantale_modloader import board as quest_board  # noqa: E402
 
 
@@ -280,6 +281,9 @@ def fresh_mod(roll=0.0, keep_state=False, **settings):
         setattr(module, name, value)
     module._store()["rng"] = FixedRng(roll)
     ctx = FakeCtx(OUT_DIR, STATE_DIR)
+    # 窓口（arrivals / durations / loads）の包みは1つの世代に1枚。偽の ctx を作り直すたびに忘れさせる
+    # （忘れさせないと2つ目の ctx には関所が包まれず、フックが無い）
+    gates.reset_all()
     module.apply(ctx)
     return module, ctx
 
@@ -552,6 +556,45 @@ def scene_intro():
         check("理由が本人に渡る",
               note and "理由は、噂ばかり先行する新顔に格の違いを見せつけたいから。" in note, note)
 
+        # 語りは物語欄と控えだけなので長くても捨てない。理由は全文を控え、会話に入れるときだけ切る。
+        long_intro = "掲示板の前で、冒険者11が鼻で笑った。" + "古びた外套の裾を払い、値踏みするように眺めた。" * 15
+        long_reason = "噂ばかり先行する新顔に、" + "この街で長く積み上げてきた" * 16 +"格の違いを見せつけたい"
+        module.llm.ask = lambda *a, **k: {"narration": long_intro, "reason": long_reason + "から"}
+        module, ctx = fresh_mod(INTRO_USE_LLM=True)
+        app = make_world()
+        use(app)
+        appear(ctx, module, app)
+        rival = bucket_of(module, app)["rival"]
+        check("300 字を超える語りも捨てずに出す",
+              len(long_intro) > 300 and rival.get("intro") == long_intro and long_intro in app.texts, len(long_intro))
+        check("80 字を超える理由も全文を控える",
+              len(long_reason) > 80 and rival.get("reason") == long_reason, rival.get("reason"))
+        note = notes_for(app, "11") or ""
+        check("会話に入れる理由は上限（80 字）で切る",
+              long_reason[:module.REASON_CHARS] + "…" in note and long_reason not in note, note)
+        with i18n.override("en"):
+            note = notes_for(app, "11") or ""
+            check("英語の会話では英語の上限（200 字）で切る",
+                  len(long_reason) > module.REASON_CHARS_BY_LANGUAGE["en"]
+                  and long_reason[:module.REASON_CHARS_BY_LANGUAGE["en"]] + "…" in note
+                  and long_reason not in note, note)
+        # 表に無い言語は英語の上限と英語のつなぎ（TECH.md §5.17。前の版は上限が日本語の 80 字だった）
+        with i18n.override("zh-Hant"):
+            note = notes_for(app, "11") or ""
+            check("表に無い言語の会話では英語の上限（200 字）で切る",
+                  long_reason[:module.REASON_CHARS_BY_LANGUAGE["en"]] + "…" in note, note)
+        check("つなぎの表: 日本語の空文字も引ける（t.pick の _empty）",
+              module.t.pick(module.NOTE_JOINERS, _lang="ja", _empty=True) == ""
+              and module.t.pick(module.NOTE_JOINERS, _lang="zh-Hant", _empty=True) == " "
+              and module.t.pick(module.ITEM_JOINERS, _lang="zh-Hant") == ", ")
+        module.llm.ask = lambda *a, **k: {"narration": "x" * (module.INTRO_RUNAWAY_CHARS + 1), "reason": "r"}
+        module, ctx = fresh_mod(INTRO_USE_LLM=True)
+        app = make_world()
+        use(app)
+        appear(ctx, module, app)
+        check("暴走した語りだけは文型に降りる", "値踏み" in bucket_of(module, app)["rival"].get("intro", ""),
+              bucket_of(module, app)["rival"].get("intro", "")[:80])
+
         module.llm.ask = lambda *a, **k: None
         module, ctx = fresh_mod(INTRO_USE_LLM=True)
         app = make_world()
@@ -581,6 +624,80 @@ def scene_aim():
     before = len(app.texts)
     open_board(ctx, app)
     check("知らせる文は1度だけ", len(app.texts) == before, app.texts[before:])
+    check("例外が無い", not ctx.errors, ctx.errors)
+
+
+def scene_english():
+    print("[英語の画面]")
+    with i18n.override("en"):
+        module, ctx, app = ready()
+        check("文型の語りが英語で出る",
+              any("is sizing up" in t and "rumors of 検査の主人公's exploits" in t for t in app.texts), app.texts)
+        reason = bucket_of(module, app)["rival"].get("reason") or ""
+        # 理由はライバル本人の会話（ゲームの英語のプロンプト）に渡るので、英語表示では英語の文（TECH.md §5.3）
+        check("本人に渡す理由は英語の文", reason == "you heard rumors of 検査の主人公's exploits and want to show who is better",
+              reason)
+        open_board(ctx, app)
+        texts = board_texts(app)
+        check("添え字が英語で付く（題名との間に空白）",
+              texts[0].startswith("古城（北）の亡霊 (冒険者11 is after it, "), texts)
+        redraw(ctx, app)
+        check("描き直しても英語の添え字は1つ", board_texts(app)[0].count("is after it") == 1, board_texts(app))
+        check("狙いを知らせる文が英語で出る",
+              any(t.startswith("The adventurer 冒険者11 seems to have set eyes on") for t in app.texts), app.texts)
+    redraw(ctx, app)
+    texts = board_texts(app)
+    check("日本語に戻すと英語の添え字を剥がして原文の添え字を付ける",
+          texts[0].startswith("古城（北）の亡霊（冒険者11が狙っている") and "is after it" not in texts[0], texts)
+    check("例外が無い", not ctx.errors, ctx.errors)
+
+
+def scene_english_prompts():
+    print("[英語のプロンプト（ゲームの英語の会話のプロンプトに入る文。TECH.md §5.3）]")
+    from instantale_modloader import arrivals
+    arrivals.reset()
+    guild = Facility("g0", "guild", "始まりの会館")
+    # 英語の世界のゲームは英語のモジュールの第一声の関数を呼ぶ。窓口はそちらにも包みを立て、`call.lang` に "en" を渡す
+    english_name = "scripts.llm.english.llm_manager"
+    english_module = types.ModuleType(english_name)
+    english_module.conversation_starter = lambda messages, *a, **k: "en"
+    sys.modules[english_name] = english_module
+    with i18n.override("en"):
+        try:
+            module, ctx, app = ready()
+        finally:
+            sys.modules.pop(english_name, None)
+        check("訳を引く印の原文が設定の既定値と同じ",
+              all(module.PROMPT_SETTING_DEFAULTS[name] == getattr(module, name) for name in module.PROMPT_SETTING_DEFAULTS))
+        chosen = arrive(ctx, app, guild)
+        line = opening(ctx, app, target=english_name + ":conversation_starter") if chosen else ""
+        check("英語: 第一声の状況と用件", line == (
+            "<Situation: You spotted 検査の主人公, who had just come into 始まりの会館, and called out to them first. "
+            "Your business: to introduce yourself to 検査の主人公 for the first time, as their rival. "
+            "Say the first line that stops them>"), line)
+        open_board(ctx, app)
+        note = notes_for(app, "11") or ""
+        check("英語: 本人に理由・勝敗・態度・狙いを英語の文で（空白でつなぐ）", note.startswith(
+            "As a fellow adventurer, you see 検査の主人公 as a rival. "
+            "Your reason: you heard rumors of 検査の主人公's exploits and want to show who is better. "
+            "In the race for quests so far, you have finished first 0 time(s), and 検査の主人公 0 time(s). "
+            "You look down on 検査の主人公 as beneath you")
+            and " You are currently after \"古城（北）の亡霊\" and intend to finish it within about " in note, note)
+        check("英語: 日本語の文は入らない", "あなた" not in note and "。" not in note, note)
+        elapse(ctx, app, 45)
+        note = notes_for(app, "11") or ""
+        check("英語: 最近の取り合い", "Recent races for quests: you finished \"古城（北）の亡霊\" first." in note, note)
+        rumor = notes_for(app, "10") or ""
+        check("英語: 住人の噂", rumor.startswith(
+            "In this land, there is a rumor that the adventurer 冒険者11 finished \"古城（北）の亡霊\" ("), rumor)
+        saved = module.RIVAL_NOTE
+        module.RIVAL_NOTE = "手で書いた{player}の文。"
+        try:
+            check("英語: 手で書いた設定の文は書いたまま", (notes_for(app, "11") or "").startswith("手で書いた検査の主人公の文。"))
+        finally:
+            module.RIVAL_NOTE = saved
+    note = notes_for(app, "11") or ""
+    check("日本語に戻すと日本語の文", note.startswith("あなたは同じ冒険者として検査の主人公を張り合う相手と見ている。"), note)
     check("例外が無い", not ctx.errors, ctx.errors)
 
 
@@ -963,23 +1080,30 @@ def scene_store():
 
 
 def arrive(ctx, app, facility, area="0", other=None):
-    """施設に着く。ローダの包みの番号送りは手で行う（検査の ctx の包みは最後の1つしか呼ばない）。"""
+    """施設に着く。番号送りはローダの到着の関所が行う。
+
+    `other` はほかの MOD の申し出 `(持ち主, 優先度)`。着いた最中に出す（関所は着くたびに申し出を空にする）。
+    """
     from instantale_modloader import arrivals
     app.player.location = facility
     app.player.current_area = app.world.areas[area]
     app.buttons = []
     app.chosen = []
-    arrivals._store()["serial"] += 1
     if other is not None:
-        arrivals.offer(app, other[0], other[1])
-    ctx.hook("__main__:MovePhaseManager.move_phase")(lambda self: None, Phase(app))
+        arrivals.on(other[0], ctx, (arrivals.FACILITY,),
+                    before=lambda call: arrivals.offer(call.app, other[0], other[1]))
+    try:
+        ctx.hook("__main__:MovePhaseManager.move_phase")(lambda self: None, Phase(app))
+    finally:
+        if other is not None:
+            arrivals.off(other[0], (arrivals.FACILITY,))
     return app.chosen
 
 
-def opening(ctx, app, npc_id="11"):
+def opening(ctx, app, npc_id="11", target="scripts.llm.llm_manager:conversation_starter"):
     """第一声の頼み文に渡る最後の1件。"""
     seen = {}
-    ctx.hook("scripts.llm.llm_manager:conversation_starter")(
+    ctx.hook(target)(
         lambda messages, *a, **k: seen.setdefault("messages", messages),
         [{"role": "user", "content": "<行動: 話しかける>"}], {}, app.player,
         app.world.characters[npc_id])
@@ -998,6 +1122,17 @@ def scene_approach():
     chosen = arrive(ctx, app, guild)
     check("ギルドに入ると声をかける", len(chosen) == 1 and chosen[0][0].character_id == "11"
           and chosen[0][1] == "冒険者11", chosen)
+    # 第一声の文の言語は窓口が渡すリクエストの言語（`call.lang`）で選ぶ（画面の言語ではない）。話題の文も同じ言語
+    reserved = arrivals._openings()[module.OWNER]["text"]
+    english_line = reserved(types.SimpleNamespace(app=app, lang="en"))
+    check("英語のプロンプトの第一声は英語の文と英語の話題（画面が日本語でも）",
+          english_line.startswith("<Situation: You spotted ")
+          and "Your business: to introduce yourself to " in english_line and "名乗り" not in english_line,
+          english_line)
+    with i18n.override("en"):
+        japanese_line = reserved(types.SimpleNamespace(app=app, lang="ja"))
+    check("日本語のプロンプトの第一声は日本語（画面が英語でも）",
+          "あなたの方から声をかけた" in japanese_line and "名乗りを上げに来た" in japanese_line, japanese_line)
     line = opening(ctx, app)
     check("第一声はライバルの方から", "あなたの方から声をかけた" in line and "名乗りを上げに来た" in line,
           line)
@@ -1044,7 +1179,8 @@ def scene_approach():
     arrive(ctx, app, guild)
     check("第一声の前は種を残す", [t["kind"] for t in bucket_of(module, app)["topics"]] == ["intro"],
           bucket_of(module, app)["topics"])
-    module._store()["approach"]["at"] -= module.APPROACH_TTL + 1
+    # 第一声の予約はローダの窓口 `arrivals.opening` が持つ。期限を過ぎたことにする
+    arrivals._openings()[module.OWNER]["at"] -= module.APPROACH_TTL + 1
     check("印が古ければ第一声は変えない", opening(ctx, app) == "<行動: 話しかける>")
     check("第一声を読み替えられなければ種は残る",
           [t["kind"] for t in bucket_of(module, app)["topics"]] == ["intro"],
@@ -1078,6 +1214,14 @@ def scene_tool():
     check("文と数の振り分けが重ならない", not set(tool.text_keys()) & set(tool.number_keys()))
     check("見本に仮の値が入る", tool.sample_of("{name}が{title}") == "リオが古城の亡霊")
     check("知らない変数は残す", tool.sample_of("{nope}") == "{nope}")
+    # 属性・添字つきの書き方（`{title.x}`）は AttributeError / TypeError になる。
+    # 設定の欄に何を書かれても、見本も本番の文も落とさない。
+    broken = ("{title.x}", "{nope.x}", "{title[x]}", "{days[0]}")
+    check("見本は書き崩した文型でも落ちない",
+          all(tool.sample_of(t) == "（{ } の対応が崩れています）" for t in broken),
+          [tool.sample_of(t) for t in broken])
+    check("本番の文型も書き崩した文型なら空にする",
+          all(tool.rivalry.format_text(t, title="古城の亡霊", days=3) == "" for t in broken))
     check("欄の改行を落とす", tool.one_line("一行目\n二行目\n") == "一行目二行目")
     check("ライバル前の様子", "まだ現れていない" in tool.describe({"rival": None}))
     module, ctx, app = ready(roll=0.99)
@@ -1088,7 +1232,7 @@ def scene_tool():
     check("様子に名前と態度", "冒険者11" in text and "1 一目置く" in text, text)
     check("様子に取り合いの記録", "しくじった後をプレイヤーが片付けた" in text, text)
     check("様子に話の種", "話の種: " in text and "尻拭いされた（「古城（北）の亡霊」）" in text, text)
-    files = tool.state_files(STATE_DIR)
+    files = tool.modtool.state_files(STATE_DIR, tool.STATE_DIRNAME)
     check("様子の控えの一覧", len(files) == 1 and files[0][1].endswith(".json"), files)
 
 
@@ -1107,7 +1251,7 @@ def scene_redraw():
     elapse(ctx, app, 45)
     check("片付けた状態", "1" in bucket_of(module, app).get("taken", {}))
     # 設定画面のボタンと同じ処理（ゲームは閉じている）
-    files = tool.state_files(STATE_DIR)
+    files = tool.modtool.state_files(STATE_DIR, tool.STATE_DIRNAME)
     bucket = tool.modtool.read_json(files[0][1])
     name = rivalry.decline_rival(bucket)
     tool.modtool.write_json("", files[0][1], rivalry.order_bucket(bucket))
@@ -1155,6 +1299,8 @@ def main():
     scene_draw()
     scene_intro()
     scene_aim()
+    scene_english()
+    scene_english_prompts()
     scene_urgent()
     scene_skip_conversation_quest()
     scene_kept_off()

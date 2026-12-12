@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.join(_ROOT, "runtime"))
 
 import instantale_modloader as ml                      # noqa: E402
 from instantale_modloader import modnpc                # noqa: E402
+from instantale_modloader import talks                 # noqa: E402
 
 MODS_DIR = os.path.join(_ROOT, "runtime", "mods")
 
@@ -75,6 +76,9 @@ def load_neighbour(suffix):
 
 
 MOD_PATH = find_mod("_npc_profile_memory")
+# 会話のプロンプトに足す英語の文は MOD の lang/en.json（原文がキー。TECH.md §5.17）。
+with io.open(os.path.join(os.path.dirname(MOD_PATH), "lang", "en.json"), encoding="utf-8") as _fh:
+    EN = json.load(_fh)
 
 FOUND = "北方の村で育った無口な傭兵。古い剣の話を好み、冒険者とギルドの件を調べる約束をしている。"
 GIBBERISH = "……（彼について新しく分かった事は特に無いように思われた）"
@@ -343,6 +347,8 @@ class Ctx(object):
         self.state_dir = os.path.join(out_dir, "state")
         self.hooks = {}
         self.errors = []
+        # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。
+        self.mod_name = os.path.basename(os.path.dirname(MOD_PATH))
 
     def out_path(self, *parts):
         return self._under(self.out_dir, parts)
@@ -406,6 +412,7 @@ MOD = load_mod()
 TURN = "__main__:ConversationPhaseManager.conversation_continued"
 FACILITATOR = "scripts.llm.llm_manager:conversation_facilitator"
 STARTER = "scripts.llm.llm_manager:conversation_starter"
+EN_MANAGER = "scripts.llm.english.llm_manager"
 
 # 筋書きごとに `apply` をやり直すので、**掛ける前に必ず素の実装へ戻す**。
 # 戻さないと前の筋書きのフック（既に消えた一時フォルダを指す控えを掴んでいる）が内側に残り、
@@ -473,6 +480,9 @@ def reset_mod_store():
         if hasattr(sys, attr):
             delattr(sys, attr)
     modnpc.registry().clear()
+    # 会話の1手の後はローダの窓口 `talks` が包む。偽の ctx は世代を持たないので、
+    # 包みの印と登録を忘れさせないと、次の筋書きの ctx に包みが渡らない。
+    talks.reset()
 
 
 class Run(object):
@@ -679,14 +689,15 @@ def test_extraction_runs_after_the_reply():
 def test_extraction_does_not_block_the_game_thread():
     """LLMが遅くても会話とClockは即座に戻る"""
     run = Run(answers=FOUND)
-    Llm.delay = 0.2
+    # 遅れと判定の間は広く取る（CI のランナーではメインスレッドも止められうる）
+    Llm.delay = 1.0
     phase = ConversationPhaseManager(run.app, "自由入力")
     started = time.monotonic()
     reply = phase.conversation_continued("お前の故郷はどこだ")
     Clock.pump()
     elapsed = time.monotonic() - started
     check(reply == Facilitator.reply, "会話の返答が返らない")
-    check(elapsed < 0.1, "メインスレッドを {:.3f}s 止めた".format(elapsed))
+    check(elapsed < 0.5, "メインスレッドを {:.3f}s 止めた".format(elapsed))
     check(run.profile() == "", "完了前に保存された: {!r}".format(run.profile()))
     check(run.app.texts[-1].startswith("傭兵ガロ: "),
           "抽出待ちで返答が出ていない: {}".format(run.app.texts))
@@ -861,6 +872,17 @@ def test_no_finished_quests_means_no_block():
     return run
 
 
+def test_finished_quest_titles_are_not_cut():
+    """片付いた依頼の題は抽出のプロンプトの材料なので切らない（英語の題が 60 字で欠けていた）"""
+    title = "Escort the salt caravan through the flooded marsh road before the toll bridge closes at dusk"
+    run = _with_quests(Run(answers=FOUND), [("5", title, "completed")])
+    run.turn()
+    prompt = Llm.last_prompt(MOD.MANAGER_EXTRACT)
+    check(len(title) > 60 and "- " + title + "\n" in prompt + "\n",
+          "60 字を超える題が切れた: {}".format(prompt[:600]))
+    return run
+
+
 def test_extractor_does_not_record_report_procedures():
     """依頼の報告や手続きのその場の話を事実にしない指示がある。ほかの決まりを書かせない指示にはしない"""
     run = Run(answers=FOUND)
@@ -900,15 +922,12 @@ def test_recalled_facts_are_capped_by_count():
           "並びが古い順でない: {}".format(kept[:3]))
 
 
-def test_recalled_facts_are_capped_by_chars():
-    """件数に収まっていても文字数で頭打ちにする"""
+def test_recalled_facts_are_not_capped_by_chars():
+    """件数に収まっていれば、長い事実も文字数では落とさない（版9）"""
     facts = _seeded_facts(10, pad="あ" * 400)
     kept = MOD.recent_facts({"facts": facts})
-    check(len(kept) < 10, "文字数の頭打ちが効かない: {}件".format(len(kept)))
-    total = sum(len(text) + 2 for text in kept)
-    check(total <= MOD.FACT_RECALL_CHARS,
-          "文字数の上限を超えた: {}字".format(total))
-    check(kept[-1] == facts[-1]["text"], "新しい方を優先していない")
+    check(kept == [f["text"] for f in facts], "長い事実が落ちた: {}件".format(len(kept)))
+    check(not hasattr(MOD, "FACT_RECALL_CHARS"), "文字数の上限が残っている")
 
 
 def test_recalled_facts_survive_a_broken_record():
@@ -987,6 +1006,81 @@ def test_elapsed_note_avoids_a_reunion():
     check("再会のようにも" in note, "久しぶり抑制が無い: {}".format(note))
     check(MOD.elapsed_note(None, "エリス") == "", "日数が無いのに書いた")
     check(MOD.elapsed_note(0, "エリス") == "", "0日で書いた")
+
+
+def test_elapsed_note_in_english():
+    """英語の会話のプロンプトには英語の但し書き（表に無い言語は英語。前の版は日本語だった）"""
+    note = MOD.elapsed_note(90, "Eris", "en")
+    check(note.startswith(EN[MOD.ELAPSED_HEADING].format(player="Eris")),
+          "英語の見出しでない: {}".format(note))
+    check("A few months ago." in note, "英語の経過の言い方が無い: {}".format(note))
+    check("90" not in note, "生の日数が漏れた: {}".format(note))
+    check(MOD.elapsed_span(5000, "en") == "Years ago", "英語の最後の段にならない")
+    check(MOD.elapsed_note(90, "エリス", "ru") == MOD.elapsed_note(90, "エリス", "en"),
+          "表に無い言語が英語にならない")
+
+
+def test_english_world_gets_english_notes():
+    """英語の世界では、足す控えの見出しと但し書きが英語で、抽出は英語で書かせ上限も英語の長さ
+
+    英語の世界のゲームは英語のモジュールの会話関数を呼ぶ。足す文の言語はローダが渡すリクエストの言語
+    （`info["lang"]`。包んだ関数のモジュールの言語）で決まるので、英語のモジュールを置いてそちらを呼ぶ。
+    """
+    english = types.ModuleType(EN_MANAGER)
+    english.conversation_facilitator = _conversation_facilitator
+    english.conversation_starter = _conversation_starter
+    sys.modules[EN_MANAGER] = english
+    try:
+        with ml.i18n.override("en"):
+            run = Run(answers=FOUND)
+            bind_function(run.ctx, EN_MANAGER + ":conversation_facilitator", english, "conversation_facilitator")
+            run.turn()
+            prompt = Llm.last_prompt(MOD.MANAGER_EXTRACT)
+            run.app.world.days_elapsed = 190
+            english.conversation_facilitator(
+                run.app.current_conversation_history, "人生ログの本文", run.app.player, run.npc,
+                "", "", "", "", [], [], "", None)
+        injected = Facilitator.calls[-1]["npc"].profile
+        run.facilitate()
+        check(MOD.PROFILE_HEADING in Facilitator.calls[-1]["npc"].profile,
+              "日本語用のモジュールの会話は日本語の見出し: {!r}".format(Facilitator.calls[-1]["npc"].profile))
+    finally:
+        sys.modules.pop(EN_MANAGER, None)
+    check(EN[MOD.PROFILE_HEADING] in injected, "英語の見出しが無い: {!r}".format(injected))
+    check(MOD.PROFILE_HEADING not in injected, "日本語の見出しが残った: {!r}".format(injected))
+    check("A few months ago." in injected, "英語の経過が無い: {!r}".format(injected))
+    chars = MOD.inject_chars("en")
+    check(chars == 3000, "英語の上限が 3000 字でない: {}".format(chars))
+    check("{}文字以内".format(chars) in prompt, "英語の上限が無い: {}".format(prompt[:400]))
+    check("{}文字以内".format(chars // MOD.ABOUT_PLAYER_RATIO) in prompt,
+          "英語のプレイヤーの記録の上限が無い: {}".format(prompt[:400]))
+    check(MOD.RECORD_LANGUAGE_RULE.format(language="英語") in prompt,
+          "記録の言語の決まりが無い: {}".format(prompt[:400]))
+    check(ml.llm.LANGUAGE_RULE.format(language="英語") in prompt,
+          "出力の言語の指示が無い: {}".format(prompt[-200:]))
+    return run
+
+
+def test_japanese_world_prompt_is_unchanged():
+    """日本語の世界の抽出のプロンプトには言語の指示を足さない"""
+    run = Run(answers=FOUND)
+    run.turn()
+    prompt = Llm.last_prompt(MOD.MANAGER_EXTRACT)
+    check("{}文字以内".format(MOD.INJECT_CHARS) in prompt, "上限が変わった: {}".format(prompt[:400]))
+    check(MOD.RECORD_LANGUAGE_RULE.split("{")[0] not in prompt, "日本語なのに記録の言語の決まりを足した")
+    check(ml.llm.LANGUAGE_RULE.split("{")[0] not in prompt, "日本語なのに出力の言語の指示を足した")
+    return run
+
+
+def test_english_empty_answers_change_nothing():
+    """英語の「新しいことは無い」は変更なし。長い人物像の中の言い回しでは捨てない"""
+    for answer in ("None", "No new information.", "Nothing new!", "There is no new information about Garo."):
+        check(MOD.parse_result(answer) == {}, "英語の空の答えで書いた: {!r}".format(answer))
+    long_profile = ("A quiet mercenary from the northern village who prefers old swords. " * 4
+                    + "He said there was nothing new at the guild.")
+    check(MOD.parse_result(long_profile) == {MOD.KEY_PROFILE: long_profile},
+          "長い人物像を捨てた: {!r}".format(MOD.parse_result(long_profile)))
+    check(MOD.parse_result("なし") == {}, "日本語の空の答えの判定が変わった")
 
 
 def test_the_day_is_recorded_and_injected_next_time():
@@ -1209,7 +1303,7 @@ def test_reapply_shares_one_worker_and_one_lock():
 
     second = getattr(sys, MOD.STATE_STORE_ATTR)
     check(second is first, "当て直しで控え一式が作り直された")
-    for key in ("state", "worlds", "worker", "log_lock"):
+    for key in ("state", "worlds", "worker"):
         check(second[key] is first[key], "{} が別物になった".format(key))
     # 中身も見る（`rebind` は ctx を差し替えるだけで、錠と待ち行列は据え置き）。
     check(second["worlds"].lock is first["worlds"].lock, "控えの錠が別物になった")
@@ -1299,8 +1393,8 @@ def test_structured_call_follows_the_house_rules():
     check(all(isinstance(item, dict) and "role" in item and "content" in item
               for item in call["message"]),
           "message の形が違う: {}".format(call["message"]))
-    check(call["timeout"] == MOD.EXTRACT_TIMEOUT,
-          "timeout を渡していない: {!r}".format(call["timeout"]))
+    check(call["timeout"] is None,
+          "timeout は送り口へ渡さない（llm.ask の目安。VERIFICATION.md §3.101）: {!r}".format(call["timeout"]))
     check(call["manager"].startswith("mod_"),
           "manager_name が mod_ で始まらない: {!r}".format(call["manager"]))
     # 空の `Literal[]` は pydantic が拒否してゲームごと落ちる（`203_` の実測）。
@@ -1347,6 +1441,47 @@ def test_changed_false_keeps_the_record():
     check(run.about_player() == "まだ値踏みしている。",
           "プレイヤーの記録が変わった: {!r}".format(run.about_player()))
     check(run.facts() == [], "変更なしなのに事実が増えた: {}".format(run.facts()))
+    return run
+
+
+def test_unchanged_profile_is_not_rewritten_without_player_memory():
+    """プレイヤーの記録を切っていて人物像が同じなら、以前の認識が残る控えを書き直さない"""
+    saved = MOD.RECORD_PLAYER_MEMORY
+    MOD.RECORD_PLAYER_MEMORY = False
+    try:
+        run = Run(seed_record={"name": "傭兵ガロ", "profile": "古い剣を好む。",
+                               "about_player": "まだ値踏みしている。",
+                               "updated": "2026-07-30T00:00:00"},
+                  structured={MOD.KEY_CHANGED: "true",
+                              MOD.KEY_PROFILE: "古い剣を好む。",
+                              MOD.KEY_ABOUT_PLAYER: "全く別の態度",
+                              MOD.KEY_NEW_FACTS: []})
+        run.turn()
+    finally:
+        MOD.RECORD_PLAYER_MEMORY = saved
+    check(run.record().get("updated") == "2026-07-30T00:00:00",
+          "変わっていないのに書き直した: {}".format(run.record()))
+    check("updated:" not in run.log(),
+          "変わっていないのに更新を記録した: {!r}".format(run.log()[-300:]))
+    check(run.about_player() == "まだ値踏みしている。",
+          "以前の認識が変わった: {!r}".format(run.about_player()))
+    return run
+
+
+def test_empty_about_does_not_rewrite_the_record():
+    """抽出が認識を空で返し人物像が同じなら、控えを書き直さない"""
+    run = Run(seed_record={"name": "傭兵ガロ", "profile": "古い剣を好む。",
+                           "about_player": "まだ値踏みしている。",
+                           "updated": "2026-07-30T00:00:00"},
+              structured={MOD.KEY_CHANGED: "true",
+                          MOD.KEY_PROFILE: "古い剣を好む。",
+                          MOD.KEY_ABOUT_PLAYER: "",
+                          MOD.KEY_NEW_FACTS: []})
+    run.turn()
+    check(run.record().get("updated") == "2026-07-30T00:00:00",
+          "変わっていないのに書き直した: {}".format(run.record()))
+    check(run.about_player() == "まだ値踏みしている。",
+          "以前の認識が変わった: {!r}".format(run.about_player()))
     return run
 
 
@@ -1679,6 +1814,7 @@ def test_group_extract_updates_all_participants():
 def main():
     for test in (test_extractor_is_told_the_finished_quests,
                  test_no_finished_quests_means_no_block,
+                 test_finished_quest_titles_are_not_cut,
                  test_extractor_does_not_record_report_procedures,
                  test_turn_updates_profile,
                  test_extraction_runs_after_the_reply,
@@ -1693,11 +1829,15 @@ def main():
                  test_recorded_facts_are_shown_to_the_extractor,
                  test_no_facts_means_no_block,
                  test_recalled_facts_are_capped_by_count,
-                 test_recalled_facts_are_capped_by_chars,
+                 test_recalled_facts_are_not_capped_by_chars,
                  test_recalled_facts_survive_a_broken_record,
                  test_v1_record_still_works,
                  test_elapsed_days_reads_the_world_day,
                  test_elapsed_note_avoids_a_reunion,
+                 test_elapsed_note_in_english,
+                 test_english_world_gets_english_notes,
+                 test_japanese_world_prompt_is_unchanged,
+                 test_english_empty_answers_change_nothing,
                  test_the_day_is_recorded_and_injected_next_time,
                  test_elapsed_days_can_be_turned_off,
                  test_the_extractor_is_told_the_gap,
@@ -1717,6 +1857,8 @@ def main():
                  test_structured_call_follows_the_house_rules,
                  test_structured_failure_falls_back_to_text,
                  test_changed_false_keeps_the_record,
+                 test_unchanged_profile_is_not_rewritten_without_player_memory,
+                 test_empty_about_does_not_rewrite_the_record,
                  test_json_in_plain_text_is_read,
                  test_broken_json_changes_nothing,
                  test_about_player_is_injected_under_its_own_heading,

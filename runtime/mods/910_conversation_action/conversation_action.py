@@ -36,11 +36,16 @@
 会話の1手ごとに控え（`pending`）を作り直すので、
 GM が `finished=false` で何度回っても同じ材料が載り、次の1手で消える。
 会話の終了とタイトルへの復帰でも消す。
+
+英語表示（TECH.md §5.3）では、英語のモジュールの同じ関数も `llm.wrap_prompt` で包む。
+本体の記法の見分けには英語の見出し（`GAME_LABELS_EN`）を足し、
+行動と所持品の1行は設定が既定のままなら訳の表（`lang/en.json`）の英語の文にする。
 """
 import re
 import typing
 
-from instantale_modloader import frames, llm, ui
+from instantale_modloader import frames, i18n, llm, loads, talks, ui
+from instantale_modloader.items import inventory_of
 
 # ---------------------------------------------------------------- 設定（mod.json と同じ既定値）
 
@@ -73,6 +78,20 @@ PAREN_CLOSE = ("）", ")")
 #: この語で始まり、続きがコロンか無しか `N%` なら本体の記法。
 GAME_LABELS = ("行動", "状況", "会話", "出来事の要約", "出来事", "要約", "結果", "確率")
 LABEL_TAIL = re.compile(r"^(?:[:：]|\d+\s*[%％])")
+#: 英語表示で見る見出し。ゲームの英語の記法（`<Action: Talk>` など。ゲームの訳の表の綴り）と、
+#: MOD が英語で書く `<Situation: ...>` を日本語の見出しに足す（TECH.md §5.3）。
+GAME_LABELS_EN = GAME_LABELS + (
+    "Action", "Situation", "Conversation", "Event", "Summary of the conversation so far", "Summary",
+    "Result", "System", "Quest Start", "Transaction", "Travel log", "Gambling", "Conclusion")
+#: 英語の記法のうち、見出しが後ろに来るもの（`<X's statement>`）。
+STATEMENT_TAIL_EN = re.compile(r"^.+'s statement$")
+
+#: 設定の既定値（`NOTE_ACTION` / `NOTE_INVENTORY` の mod.json の default と同じ文）。値がこれと同じときだけ、
+#: プロンプトの言語の訳（`lang/<言語>.json`。英語はゲームの英語の記法 `<System: ...>` の形）に替える。
+#: 設定画面も同じ表で既定値を画面の言語に引く。
+DEFAULT_NOTE_ACTION = i18n.mark("<システム: プレイヤーは会話の中で次の行動をとった。台詞ではなく行動として処理すること: {action}>")
+DEFAULT_NOTE_INVENTORY = i18n.mark("<システム: プレイヤーの所持品。move_item の item_id にはこの名前をそのまま使うこと: {items}>")
+t = i18n.translator(__file__)
 
 #: facilitator。3つとも第1引数が `messages`（targets.txt）。
 FACILITATORS = (
@@ -124,14 +143,26 @@ def extract_action(text, accept_paren=False):
     return inner
 
 
+def for_language(table, default):
+    """言語ごとの表から今のプロンプトの言語の値（`llm.for_language`）。その言語の行が無ければ `default`。"""
+    found = llm.for_language(table)
+    return default if found is None else found
+
+
 def is_game_notation(inner):
-    """`<行動: 話しかける>` のような本体の見出しか。"""
-    for label in GAME_LABELS:
+    """`<行動: 話しかける>` のような本体の見出しか。英語表示では英語の記法（`<Action: Talk>`）も見る。"""
+    english = for_language({"en": True}, False)
+    for label in (GAME_LABELS_EN if english else GAME_LABELS):
         if inner.startswith(label):
             rest = inner[len(label):].lstrip()
             if not rest or LABEL_TAIL.match(rest):
                 return True
-    return False
+    return bool(english and STATEMENT_TAIL_EN.match(inner))
+
+
+def note_text(value, default, lang=None):
+    """設定の1行。既定のままなら言語 `lang`（省けば今のプロンプトの言語）の訳、手で書いた文は書いたまま。"""
+    return t.lookup(value, lang or llm.prompt_language()) if value == default else value
 
 
 def last_player_input(messages):
@@ -147,26 +178,21 @@ def last_player_input(messages):
     return None
 
 
-def _get(obj, name, default=None):
-    """辞書でも属性でも読む。無ければ `default`。"""
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    value = frames.attr(obj, name, default)
-    if isinstance(value, str) and value.endswith(" while reading>"):
-        return default
-    return value
+#: 辞書でも属性でも読む。無ければ、または読むと投げる属性なら `default`（ローダの `frames.field`）。
+_get = frames.field
 
 
 # ---------------------------------------------------------------- 所持品
 
 def inventory_items(player, limit):
-    """`{名前: 説明}`。読めなければ空。並びは持ち物の辞書の順、`limit` で切る。"""
+    """`{名前: 説明}`。読めなければ空。並びは持ち物の辞書の順、`limit` で切る。
+
+    持ち物の辞書は入れ物（`ItemContainer`）の中まで降りて引く（ローダの `items.inventory_of`）。
+    """
     items = {}
     if player is None or limit <= 0:
         return items
-    inv = frames.attr(player, "inventory", None)
-    if not isinstance(inv, dict):
-        inv = frames.attr(inv, "inventory", None)
+    inv = inventory_of(player)
     if not isinstance(inv, dict):
         return items
     for item in inv.values():
@@ -182,11 +208,11 @@ def inventory_items(player, limit):
 
 def notes_for(action, player, show_inventory, limit):
     """会話ログへ足す行。行動の1行と、所持品があればその1行。"""
-    notes = [NOTE_ACTION.format(action=action)]
+    notes = [note_text(NOTE_ACTION, DEFAULT_NOTE_ACTION).format(action=action)]
     if show_inventory:
         items = inventory_items(player, limit)
         if items:
-            notes.append(NOTE_INVENTORY.format(items=repr(items)))
+            notes.append(note_text(NOTE_INVENTORY, DEFAULT_NOTE_INVENTORY).format(items=repr(items)))
     return notes
 
 
@@ -227,6 +253,11 @@ def apply(ctx):
         まず本体の応答の項目をそのまま書き換える（型が本体のまま残る）。
         書けない型（frozen）なら `404_` と同じく同じ項目の型を作って返す。
         """
+        # 辞書の応答は辞書のまま返す（`_get` が辞書も読むのと揃える）。
+        # setattr は辞書で必ず落ち、型を作り直すと受け取る側が想定しない形に変わる。
+        if isinstance(action_obj, dict):
+            action_obj["call_free_action"] = True
+            return result
         try:
             setattr(action_obj, "call_free_action", True)
             if _get(action_obj, "call_free_action") is True:
@@ -256,10 +287,11 @@ def apply(ctx):
                               statement=statement if isinstance(statement, str) else "",
                               call_free_action=True))
 
+    # 英語表示のモジュール（`scripts.llm.english.llm_manager`）の同じ関数にも当てる（`llm.wrap_prompt`。TECH.md §5.3）
     def make_facilitator(name):
-        @ctx.wrap("scripts.llm.llm_manager:{}".format(name), required=False, safe=True)
+        @llm.wrap_prompt(ctx, "scripts.llm.llm_manager:{}".format(name), required=False, safe=True)
         def facilitate(orig, *args, **kwargs):
-            messages = kwargs.get("messages", args[0] if args else None)
+            messages = frames.arg(args, kwargs, "messages", 0)
             action = extract_action(last_player_input(messages), ACCEPT_PAREN)
             # 新しい1手。前の手の控えはここで消える（retrieve → after_retrieval の
             # 2回目も同じ入力なので、読み直せば同じ値になる）。
@@ -290,7 +322,7 @@ def apply(ctx):
         return facilitate
 
     def make_gm(name, names):
-        @ctx.wrap("scripts.llm.llm_manager:{}".format(name), required=False, safe=True)
+        @llm.wrap_prompt(ctx, "scripts.llm.llm_manager:{}".format(name), required=False, safe=True)
         def facilitate(orig, *args, **kwargs):
             action = st.get("pending")
             if not action:
@@ -322,15 +354,11 @@ def apply(ctx):
             write("cleared ({})".format(reason))
         st["pending"] = None
 
-    @ctx.wrap("__main__:ConversationEndManager.execute", required=False, safe=True)
-    def end_conversation(orig, self, *args, **kwargs):
-        clear("conversation end")
-        return orig(self, *args, **kwargs)
-
-    @ctx.wrap("__main__:InstantaleApp.return_to_title", required=False, safe=True)
-    def return_to_title(orig, self, *args, **kwargs):
-        clear("return to title")
-        return orig(self, *args, **kwargs)
+    # 「会話を終了する」とタイトルへ戻るときの片付けは、ローダの窓口（`talks` の END・`loads` の TITLE）の
+    # 前の処理に預ける（自分で包まない。TECH.md §3.3.21）。
+    owner = ctx.mod_name or "910_conversation_action"
+    talks.on(owner, ctx, (talks.END,), before=lambda call: clear("conversation end"), write=write)
+    loads.on(owner, ctx, (loads.TITLE,), before=lambda call: clear("return to title"), write=write)
 
     ctx.log("910_conversation_action: installed (paren={}, inventory={}, max_items={})".format(
         ACCEPT_PAREN, SHOW_INVENTORY, MAX_ITEMS))

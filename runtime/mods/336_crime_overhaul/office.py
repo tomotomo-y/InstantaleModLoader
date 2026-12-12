@@ -14,11 +14,13 @@
 - 一覧は窓口の MOD だけの画面（`BOARD_SCREEN`）。下の事務所の選択肢は窓口が残すので、一覧で保存して読み直しても
   一覧に戻り、「やめる」で事務所の選択肢に戻る。依頼のボタンはゲームの `QuestChoiceManager` の写しで、押下はゲームへ流す
 """
-import time
 
-from instantale_modloader import board, choices, durations, frames, quest_clients, ui, wanted
+from instantale_modloader import (board, choices, durations, i18n, quest_clients, quest_ends, quest_generation, ui,
+                                  wanted)
 
 from . import common, theft, underworld
+
+t = i18n.translator(__file__)
 
 #: 裏の事務所（GAME.md §2.7 の `facility_type`）。
 OFFICE_FACILITY_TYPE = "underworld_office"
@@ -29,10 +31,11 @@ NOT_IMPLEMENTED_SPEC = "NotImplementedManager"
 #: （方針の例外。2026-10-05 に、選択肢が増えてきたので別のボタンをやめて枠を使う形にした）。
 #: 乗っ取りは印を付けるだけで、spec は公式の `NotImplementedManager` のまま（印が消えれば素のゲームのボタンに戻る）。
 #: 公式が実装したら（spec が未実装でなくなったら）触らない ＝ 二重にならない。
+#: ゲームのボタンと同じ字。画面にはゲームの訳の表で引いた字を出し、探すときは原文と訳の両方を受ける（`i18n.game`）。
 OFFICIAL_BOARD_LABEL = "裏の依頼掲示板"
 #: 一覧の中の、裏の仕事を作るボタン（素の掲示板の「クエストを探す」に当たる）。
-SEARCH_LABEL = "裏の仕事を探す"
-#: 一覧を閉じるボタン。素の掲示板と同じ文言（2026-08-26 の `206_` の記録）。
+SEARCH_LABEL = i18n.mark("裏の仕事を探す")
+#: 一覧を閉じるボタン。素の掲示板と同じ文言（2026-08-26 の `206_` の記録）。ゲームの訳の表で引く（`i18n.game`）。
 BACK_LABEL = "やめる"
 #: 一覧（窓口の MOD だけの画面）の名前。
 BOARD_SCREEN = "underworld board"
@@ -41,18 +44,20 @@ JOB_LABEL_HEAD = "裏の仕事："
 #: `QuestChoiceManager(app, quest_type, quest_id)` の `quest_type`。`world.quests` に通るのはこれだけ（GAME.md §2.9）。
 QUEST_TYPE = "settlement_quest"
 QUEST_CHOICE_SPEC = "QuestChoiceManager"
-#: 生成の頼み文へ差し込む印の寿命（秒）。`307_` と同じ。
-INJECT_TTL = 300.0
-
-# `random_quest_generator` の引数の並び（recon の signatures.json）。
-QUEST_GENERATOR_ARGS = ("world_overview", "settlement_name", "settlement_overview",
-                        "settlement_structure_description", "area_description", "quest_difficulty")
 #: 裏の仕事の受注期限（ゲームの日数）。作ってからこの日数が経つと、受けている最中でなければ取り下げる（2026-10-25。版4）。
 DEADLINE_DAYS = 30
-LOOKING_TEXT = "{broker}が帳面をめくり、回せる仕事を探している……"
-JOB_FOUND_TEXT = "「{name}の仕事だ。報酬は表の相場の{mult}倍。下手を打てば{town}には居られなくなる」{broker}が声を潜めた。"
-NO_JOB_TEXT = "「今は回せる仕事が無い」"
-JOB_DONE_TEXT = "{town}の官憲が、{name}の下手人を追い始めた。（手配度 {before} → {after}）"
+LOOKING_TEXT = i18n.mark("{broker}が帳面をめくり、回せる仕事を探している……")
+JOB_FOUND_TEXT = i18n.mark("「{name}の仕事だ。報酬は表の相場の{mult}倍。下手を打てば{town}には居られなくなる」{broker}が声を潜めた。")
+NO_JOB_TEXT = i18n.mark("「今は回せる仕事が無い」")
+JOB_DONE_TEXT = i18n.mark("{town}の官憲が、{name}の下手人を追い始めた。（手配度 {before} → {after}）")
+#: 掲示板の画面（窓口 `board`）へ渡す、片付けたときに下がる手配度の行。
+LOSS_LABEL = i18n.mark("{town}の手配度")
+#: 名前が引けないときの呼び名（画面に出す文にだけ入れる。生成のプロンプトに入る街の名前は原文のまま）。
+UNTITLED_JOB = i18n.mark("名も無い仕事")
+TOWN_FALLBACK = i18n.mark("この街")
+BROKER_FALLBACK = i18n.mark("事務所の主")
+#: 控えの種類が表に無いときの呼び名。
+UNKNOWN_KIND = i18n.mark("裏の仕事")
 #: セーブから復元された印の無い残骸を見分けるラベル（窓口の `labels`。前方一致）。
 #: 店で盗むの外した「盗みを働く」も施設の選択肢に焼かれていたので、ここで一緒に消す。
 OUR_LABELS = (theft.THEFT_LABEL, SEARCH_LABEL, JOB_LABEL_HEAD)
@@ -67,7 +72,6 @@ def install(env):
     # 呼び、その内側の `random_quest_generator` の頼み文へ種類ごとの指示を差し込む（`307_` と同じ形）。
     # 依頼の id と作った日は控え（`state\` の `underworld`）に持ち、依頼の辞書には鍵を足さない（GAME.md §2.9）。
     # ギルドの掲示板からは隠し、帰還のときに報酬へ倍率を掛け、依頼の街の手配度を下げる。
-    inject = env.quest_inject
     #: 公式の枠が実装されたことを1度だけ記録するための印。`board` は最後に記録した一覧の並び。
     office_notes = {}
 
@@ -82,10 +86,7 @@ def install(env):
 
     def job_open(app, quest_id):
         """まだ片付いていない依頼か（生きた一覧に在り、`status` が `incomplete`）。"""
-        quest = ui.quest_of(app, str(quest_id))
-        config = ui.quest_value(quest, "config", None) if quest is not None else None
-        status = config.get("status") if isinstance(config, dict) else None
-        return quest is not None and status == "incomplete"
+        return ui.quest_status(ui.quest_of(app, str(quest_id))) == ui.QUEST_INCOMPLETE
 
     def withdraw_stale(app):
         """作ってから `DEADLINE_DAYS` 日経った裏の仕事を取り下げる（`ui.remove_quest` で世界から片付ける）。
@@ -142,8 +143,7 @@ def install(env):
         facility = current_facility(app)
         if ui.facility_type_of(facility) != OFFICE_FACILITY_TYPE:
             return None
-        owner_id = getattr(facility, "owner", None)
-        broker = getattr(ui.character_of(app, str(owner_id)), "name", None) if owner_id else None
+        broker = getattr(ui.facility_owner(app, facility)[1], "name", None)
         return facility, broker if isinstance(broker, str) and broker else None
 
     def banned(app):
@@ -171,8 +171,9 @@ def install(env):
         """
         if not cfg.UNDERWORLD_ENABLED or office_of(app) is None:
             return None
+        heads = (OFFICIAL_BOARD_LABEL, i18n.game(OFFICIAL_BOARD_LABEL))
         found = next((entry for entry in buttons if isinstance(entry, dict)
-                      and str(entry.get("text") or "").startswith(OFFICIAL_BOARD_LABEL)), None)
+                      and str(entry.get("text") or "").startswith(heads)), None)
         if found is None:
             if not office_notes.get("no_board"):
                 office_notes["no_board"] = True
@@ -206,13 +207,13 @@ def install(env):
         out = []
         pending = open_jobs_here(app, area_id)
         for quest_id in pending:
-            title = ui.quest_value(ui.quest_of(app, quest_id), "quest_title", "") or "名も無い仕事"
+            title = ui.quest_value(ui.quest_of(app, quest_id), "quest_title", "") or t(UNTITLED_JOB)
             spec = screen.make_spec(QUEST_CHOICE_SPEC, (QUEST_TYPE, str(quest_id)))
             if spec is not None:
                 out.append(choices.Choice(title, base={"text": title, "spec": spec}))
         if len(pending) < cfg.UNDERWORLD_SEARCH_BELOW and unlocked_kinds(app):
-            out.append(choices.Choice(SEARCH_LABEL, on_press=press_search))
-        out.append(choices.Choice(BACK_LABEL, on_press=close_board))
+            out.append(choices.Choice(t(SEARCH_LABEL), on_press=press_search))
+        out.append(choices.Choice(i18n.game(BACK_LABEL), on_press=close_board))
         texts = [choice.text for choice in out]
         if office_notes.get("board") != texts:
             office_notes["board"] = texts
@@ -228,6 +229,30 @@ def install(env):
     def show_board(app):
         """一覧を開く（窓口が次のフレームで組み直して塗る）。開いているなら組み直すだけ。"""
         env.open_screen(app, BOARD_SCREEN, {})
+
+    def listing(app):
+        """いま裏の依頼掲示板の一覧を出しているか。掲示板を画面で見せる MOD のために、ローダの窓口 `board` に置く。"""
+        row = choices.opened(app)
+        if row is None or row.get("owner") != env.choices_owner or row.get("name") != BOARD_SCREEN \
+                or office_of(app) is None:
+            return None
+        return {"title": i18n.game(OFFICIAL_BOARD_LABEL), "search": t(SEARCH_LABEL)}
+
+    def quest_note(app, quest_id):
+        """裏の仕事の種類・報酬の倍率・取り下げまでの日数・下がる手配度。ローダの窓口 `board` に置く。"""
+        with worlds.lock:
+            job = dict(jobs_of(app)[1].get(str(quest_id)) or {})
+        if not job:
+            return None
+        kind = underworld.KIND_BY_KEY.get(job.get("kind")) or {"name": UNKNOWN_KIND}
+        day, made = ui.game_day(app), job.get("day")
+        loss = max(0, int(job.get("loss") or 0))
+        town = ui.area_name(app, str(job.get("area") or ""), fallback=t(TOWN_FALLBACK), limit=None)
+        return {"kind": t(kind["name"]), "mult": float(job.get("mult") or 1.0),
+                "days": max(0, made + DEADLINE_DAYS - day) if isinstance(made, int) and day is not None else None,
+                "summary": underworld.without_note(ui.quest_value(ui.quest_of(app, str(quest_id)),
+                                                                  "request_summary", "")),
+                "rows": [(t(LOSS_LABEL, town=town), "-{}".format(loss), "loss")] if loss else []}
 
     def close_board(app):
         write("underworld: closed the board")
@@ -268,29 +293,30 @@ def install(env):
         kind = cfg._RNG.choice(kinds)
         area = ui.current_area(app)
         area_id = ui.area_id_of(area)
-        town = getattr(area, "name", None) or "この街"
+        town = ui.area_name(app, area, fallback=TOWN_FALLBACK, limit=None)   # 生成のプロンプトにも入るので原文
         display_cls = ui.cls_of("DisplayQuestChoice")
         if display_cls is None:
             write("WARN underworld: DisplayQuestChoice is not available")
-            screen.say(app, NO_JOB_TEXT)
+            screen.say(app, t(NO_JOB_TEXT))
             screen.when_idle(app, lambda: show_board(app), proceed_on_timeout=True, tag="underworld board")
             return
-        inject.update(brief=underworld.brief(kind, town, broker), difficulty=None,
-                      at=time.monotonic(), tag="underworld")
+        # 生成に種類ごとの指示を足す（ローダの窓口。1回で使い切る。TECH.md §3.3.30）。
+        quest_generation.offer(env.owner, ctx, brief=underworld.brief(kind, town, broker),
+                               tag="underworld", write=write)
         screen.busy_on(app)
-        screen.say(app, LOOKING_TEXT.format(broker=broker or "事務所の主"))
+        screen.say(app, t(LOOKING_TEXT, broker=broker or t(BROKER_FALLBACK)))
         before = set(ui.quest_ids(app))
         try:
             display_cls(app).generate_random_quest()
         except Exception:
             ctx.log_exc("crime incentive: generate_random_quest failed")
         finally:
-            inject.update(brief=None, difficulty=None)
+            quest_generation.cancel(env.owner)
         added = sorted(set(ui.quest_ids(app)) - before, key=ui.id_sort_key)
         if not added:
             write("underworld: no quest was generated ({})".format(kind["name"]))
             screen.busy_off(app, restore=False)
-            screen.say(app, NO_JOB_TEXT)
+            screen.say(app, t(NO_JOB_TEXT))
             screen.when_idle(app, lambda: show_board(app), proceed_on_timeout=True, tag="underworld board")
             return
         quest_id = added[-1]
@@ -299,44 +325,25 @@ def install(env):
         with worlds.lock:
             playthrough, jobs = jobs_of(app)
             jobs[quest_id] = {"kind": kind["key"], "area": area_id, "mult": mult, "loss": loss,
-                              "client": str(getattr(_facility, "owner", "") or ""), "day": ui.game_day(app)}
+                              "client": ui.facility_owner(app, _facility)[0] or "", "day": ui.game_day(app)}
             worlds.save(playthrough)
         quest = ui.quest_of(app, quest_id)
         summary = ui.quest_value(quest, "request_summary", "") or ""
-        if isinstance(summary, str) and underworld.NOTE_MARK not in summary:
+        if isinstance(summary, str) and not underworld.has_note(summary):
             ui.set_quest_value(app, quest_id, "request_summary",
                                summary + underworld.note(kind, town, mult, loss, DEADLINE_DAYS))
         write("underworld: made job {} {!r} kind {} x{} loss {} (weight {})".format(
             quest_id, ui.quest_value(quest, "quest_title", ""), kind["name"], mult, loss,
             wanted.total_weight(player)))
         screen.busy_off(app, restore=False)
-        screen.say(app, JOB_FOUND_TEXT.format(name=kind["name"], mult=underworld.mult_text(mult),
-                                              town=town, broker=broker or "事務所の主"))
+        screen.say(app, t(JOB_FOUND_TEXT, name=t(kind["name"]), mult=underworld.mult_text(mult),
+                          town=t(TOWN_FALLBACK) if town == TOWN_FALLBACK else town,
+                          broker=broker or t(BROKER_FALLBACK)))
         # 探すのはフェーズの中（生成が重い）。塗るのはフェーズが終わって手が空いてから（前の受注画面の出し方と同じ）。
         screen.when_idle(app, lambda: show_board(app), proceed_on_timeout=True, tag="underworld board")
 
-    @ctx.wrap("scripts.llm.llm_manager_world_generate:random_quest_generator", required=False)
-    def random_quest_generator(orig, *args, **kwargs):
-        """裏の仕事・処刑場からの脱出を作る回だけ、`area_description` に指示を足す。印は1回で使い切る。
-
-        `328_`（街の描写を伏せる）より内側に居るので、伏せられた後の描写に足される。
-        難易度が置かれていれば `quest_difficulty` も差し替える（`307_` と同じ形。依頼の敵の強さはこの値で決まる）。
-        引数は受け取った形（位置かキーワード）のまま渡し、この2つだけを来た側に合わせて差し替える（TECH.md の規則の表）。
-        """
-        brief, at = inject.get("brief"), inject.get("at") or 0.0
-        difficulty, tag = inject.get("difficulty"), inject.get("tag") or "underworld"
-        inject.update(brief=None, difficulty=None)
-        if brief and time.monotonic() - at <= INJECT_TTL:
-            area_description = frames.arg(args, kwargs, "area_description", QUEST_GENERATOR_ARGS)
-            args, kwargs, _ = frames.replace_arg(args, kwargs, "area_description", QUEST_GENERATOR_ARGS,
-                                                 (area_description or "") + brief)
-            write("{}: injected the brief ({} chars)".format(tag, len(brief)))
-            if isinstance(difficulty, int) and not isinstance(difficulty, bool):
-                quest_difficulty = frames.arg(args, kwargs, "quest_difficulty", QUEST_GENERATOR_ARGS)
-                write("{}: quest difficulty {!r} -> {}".format(tag, quest_difficulty, difficulty))
-                args, kwargs, _ = frames.replace_arg(args, kwargs, "quest_difficulty",
-                                                     QUEST_GENERATOR_ARGS, difficulty)
-        return orig(*args, **kwargs)
+    # 生成への差し込みはローダの窓口が1枚だけ包む（裏の仕事と処刑場からの脱出が `offer` で置く。TECH.md §3.3.30）。
+    quest_generation.install(ctx, write)
 
     @ctx.wrap("__main__:DisplayQuestChoice.get_active_quest_count", required=False, safe=True)
     def active_quest_count(orig, self, *args, **kwargs):
@@ -366,39 +373,38 @@ def install(env):
 
     env.on_text(rewrite_reward)
 
-    @ctx.wrap("__main__:QuestEndManager.execute", required=False, safe=True)
-    def quest_end(orig, self, *args, **kwargs):
-        """裏の仕事を片付けた。報酬に倍率を掛け、依頼の街の手配度を下げ、控えを捨てる。
-
-        どの依頼が終わるのかは `orig` の前に読む（終わった後は片付いている。`318_` と同じ）。
-        """
-        app = getattr(self, "app", None) or ui.find_app()
-        quest_id = ui.current_quest_id(app) if app is not None else None
-        job = None
-        if cfg.UNDERWORLD_ENABLED and quest_id is not None:
-            with worlds.lock:
-                job = dict(jobs_of(app)[1].get(quest_id) or {}) or None
+    def quest_end_before(call):
+        """裏の仕事を片付ける前。終わる依頼が裏の仕事なら報酬の倍率を置く（`after` に控えを渡す）。"""
+        app, quest_id = call.app, call.quest_id
+        if not cfg.UNDERWORLD_ENABLED or quest_id is None or app is None:
+            return None
+        with worlds.lock:
+            job = dict(jobs_of(app)[1].get(quest_id) or {}) or None
         if job is None:
-            return orig(self, *args, **kwargs)
-        before_gold = ui.gold_of(app)
+            return None
+        memo = {"quest_id": quest_id, "job": job, "gold": ui.gold_of(app)}
         reward["pending"] = {"mult": float(job.get("mult") or 1.0), "base": None, "want": None}
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            pending, reward["pending"] = reward["pending"], None
-            try:
-                settle_job(app, quest_id, job, pending, before_gold)
-            except Exception:
-                ctx.log_exc("crime incentive: cannot settle the underworld job")
+        return memo
+
+    def quest_end_after(call):
+        """裏の仕事を片付けた。報酬に倍率を掛け、依頼の街の手配度を下げ、控えを捨てる（ローダの窓口 `quest_ends`。投げた回も）。"""
+        memo = call.memo
+        if memo is None:
+            return
+        pending, reward["pending"] = reward["pending"], None
+        settle_job(call.app, memo["quest_id"], memo["job"], pending, memo["gold"])
+
+    quest_ends.on(env.owner + ":underworld", ctx, before=quest_end_before, after=quest_end_after,
+                  always=True, write=write)
 
     def settle_job(app, quest_id, job, pending, before_gold):
-        kind = underworld.KIND_BY_KEY.get(job.get("kind")) or {"name": "裏の仕事"}
+        kind = underworld.KIND_BY_KEY.get(job.get("kind")) or {"name": UNKNOWN_KIND}
         after_gold = ui.gold_of(app)
         moved = (after_gold - before_gold) if isinstance(after_gold, int) and \
             isinstance(before_gold, int) else None
         want = pending.get("want") if pending else None
         if want is not None and moved is not None and moved > 0 and want != moved:
-            ui.add_gold(app, want - moved)
+            ui.add_gold(app, want - moved, refresh=True)
         write("underworld: job {} ({}) done; reward {} -> {} (x{}), the game paid {}".format(
             quest_id, kind["name"], pending.get("base") if pending else None, want,
             job.get("mult"), moved))
@@ -409,11 +415,10 @@ def install(env):
         loss = max(0, int(job.get("loss") or 0))
         lines = []
         if before is not None and loss and ui.set_lawfulness(entry, before - loss):
-            area = ui.world_areas(app).get(area_id)
-            town = getattr(area, "name", None) or "この街"
+            town = ui.area_name(app, area_id, fallback=t(TOWN_FALLBACK), limit=None)
             write("underworld: lawfulness of {} {} -> {}".format(area_id, before, before - loss))
-            lines.append(JOB_DONE_TEXT.format(town=town, name=kind["name"], before=before,
-                                              after=before - loss))
+            lines.append(t(JOB_DONE_TEXT, town=town, name=t(kind["name"]), before=before,
+                           after=before - loss))
         with worlds.lock:
             playthrough, jobs = jobs_of(app)
             jobs.pop(quest_id, None)
@@ -429,20 +434,6 @@ def install(env):
             screen.when_idle(app, lambda: [screen.say(app, line) for line in lines],
                              proceed_on_timeout=True, tag="underworld done")
 
-    class SearchPhase(object):
-        """自前のフェーズ。**`PhaseSpec` には決して載せない**。"""
-
-        def __init__(self, app):
-            self.app = app
-
-        def execute(self, choice_text):
-            try:
-                search_job(self.app)
-            except Exception:
-                ctx.log_exc("crime incentive: searching a job failed")
-                if screen.is_busy():
-                    screen.busy_off(self.app)
-
     def on_refresh(app, buttons):
         """事務所の外の一覧（ギルドの掲示板）から裏の仕事を隠す（ゲームの一覧の間引き）。"""
         if office_of(app) is None:
@@ -452,10 +443,14 @@ def install(env):
         """事務所の選択肢の、公式の「裏の依頼掲示板」の枠を同じ場所で差し替える。"""
         if not common.is_facility_screen(view.buttons):
             return None
+        if env.fence.get("broker"):
+            # 盗品の窓を開いている間は、`fence` が選択肢を「出る」「会話する」に絞っている（閉じたら戻す）。
+            # 絞った並びを見て「公式の枠が無い」と記録すると、1度きりの記録が本当に消えたときに出なくなった。
+            return None
         slot = board_slot(app, view.buttons)
         if slot is None:
             return None
-        return [choices.Choice(OFFICIAL_BOARD_LABEL, base=slot, replace=True, on_press=press_board)]
+        return [choices.Choice(i18n.game(OFFICIAL_BOARD_LABEL), base=slot, replace=True, on_press=press_board)]
 
     def press_board(app):
         write("pressed {!r}".format(OFFICIAL_BOARD_LABEL))
@@ -464,8 +459,8 @@ def install(env):
 
     def press_search(app):
         write("pressed {!r}".format(SEARCH_LABEL))
-        screen.start_phase(app, SearchPhase(app), SEARCH_LABEL,
-                           fallback=lambda: search_job(app))
+        # 使い捨てのフェーズはローダの `Screen.run_phase`（`PhaseSpec` には載せない）。投げたら待機表示を解く。
+        screen.run_phase(app, t(SEARCH_LABEL), search_job, label="searching a job", busy_off_on_error=True)
         return None
 
     def kept_off(app):
@@ -491,10 +486,10 @@ def install(env):
                 for facility in ui.facilities_of(node).values():
                     if ui.facility_type_of(facility) != OFFICE_FACILITY_TYPE:
                         continue
-                    owner_id = getattr(facility, "owner", None)
-                    name = getattr(ui.character_of(app, str(owner_id)), "name", None) if owner_id else None
-                    if isinstance(name, str) and name.strip():
-                        owners[name.strip()] = str(owner_id)
+                    owner_id, keeper = ui.facility_owner(app, facility)
+                    name = getattr(keeper, "name", None)
+                    if owner_id and isinstance(name, str) and name.strip():
+                        owners[name.strip()] = owner_id
         return owners
 
     def older_jobs(app, known):
@@ -512,8 +507,7 @@ def install(env):
             if str(quest_id) in known:
                 continue
             quest = ui.quest_of(app, quest_id)
-            config = ui.quest_value(quest, "config", None) if quest is not None else None
-            if not isinstance(config, dict) or config.get("status") != "completed":
+            if ui.quest_status(quest) != ui.QUEST_COMPLETED:
                 continue
             client = ui.quest_value(quest, "client_name", "")
             if isinstance(client, str) and client.strip() in owners:
@@ -559,6 +553,8 @@ def install(env):
 
     durations.on_days(env.owner + ":underworld", ctx, after=after_days, write=write)
     board.declare_kept_off(env.owner, ctx, kept_off)
+    board.declare_listing(env.owner, ctx, listing)
+    board.declare_notes(env.owner, ctx, quest_note)
     quest_clients.declare(env.owner, ctx, client_rows)
     env.underworld_banned = banned
     env.on_refresh(on_refresh)

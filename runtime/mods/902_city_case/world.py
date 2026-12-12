@@ -16,17 +16,14 @@
   立てても名簿からは外れない（読む側が飛ばす）
 """
 
-from instantale_modloader import frames, npcs as _npcs, ui
+from instantale_modloader import frames, modfacility, modnpc, npcs as _npcs, ui
 from instantale_modloader.npcs import npc_stores
 from instantale_modloader.npcs import make_npc as npcs_make_npc
 from instantale_modloader.state import UNKNOWN_WORLD, world_key
 
 # NPC の語彙はローダ（`instantale_modloader.npcs`）に在る。
 # `game.save_npcs(app)` や `world.NEW_NPC_TEMPLATE` の名前で引けるように再輸出する。
-CHARACTER_KWARGS = _npcs.CHARACTER_KWARGS
 NEW_NPC_TEMPLATE = _npcs.NEW_NPC_TEMPLATE
-NPC_FIELD_ORDER = _npcs.NPC_FIELD_ORDER
-character_ids = _npcs.character_ids
 save_npcs = _npcs.save_npcs
 
 
@@ -46,33 +43,9 @@ def world_name(app):
     return "" if key == UNKNOWN_WORLD else key
 
 
-def current_facility(app):
-    """いま居る施設。id で持っている場合も引き当てる。
-
-    `player.location` は施設のオブジェクトとは限らない。
-    セーブでは施設 id の文字列（`'106'`）で、遊んでいる最中にその施設へ入ると Facility そのものに置き換わる。
-
-    ロード直後は前者のままなので、`facility_type_of` が空文字を返し、**ギルドに立っているのにボタンが出なかった**（実機）。
-    「新しい世界では動くのに、セーブをロードすると動かない」の正体。
-
-    `ui.current_area` は同じ理由で既に両方を引き当てている（そちらの註）。
-    施設側にも同じ手当てが要った。
-    """
-    where = getattr(getattr(app, "player", None), "location", None)
-    if where is None or ui.facility_type_of(where):
-        return where                    # もうオブジェクト。そのまま使う
-    area = ui.current_area(app)
-    if area is None:
-        return where
-    try:
-        found, _node = ui.find_facility(area, ui.element_id(where))
-    except Exception:
-        return where
-    return found if found is not None else where
-
 
 def facility_type(app):
-    return ui.facility_type_of(current_facility(app))
+    return ui.facility_type_of(ui.current_facility(app))
 
 
 def area_id(app):
@@ -80,65 +53,100 @@ def area_id(app):
 
 
 def facility_name(app, limit=40):
-    return ui.facility_name(app, current_facility(app), limit=limit)
+    return ui.facility_name(app, ui.current_facility(app), limit=limit)
 
 
-def owner_ids(app, max_areas=40):
-    """施設の主を務めている character の id。この人たちは使わない。
+def node_id(app):
+    """主人公がいま居る区画の id。引けなければ空文字。
 
-    実測した世界では 35 人中 24 人が主だった（VERIFICATION_LOG.md §2.29）。
-    消すと店に話せる相手が居なくなるので、事件のキャストからは外す。
+    1つの土地が区画を何組も持つ世界がある（ローダの `modfacility.node_here`）。
+    区画どうしは繋がっていないので、事件はいま居る区画の中だけで組む。
+    外の区画に容疑者や話の持ち主を置くと、歩いて会いに行けない。
     """
-    owners = set()
     try:
-        areas = list(ui.world_areas(app).items())[:max_areas]
+        return modfacility.node_id_of(modfacility.node_here(app, ui.current_area(app)))
     except Exception:
-        return owners
-    for _area_id, area in areas:
-        for node in ui.nodes_of(area):
-            for _fid, facility in ui.facilities_of(node).items():
-                owner = frames.attr(facility, "owner")
-                if owner not in (None, frames.MISSING, ""):
-                    owners.add(ui.element_id(owner))
-    return owners
+        return ""
 
 
-def facility_types_in(app, target_area_id):
-    """その土地に実在する `facility_type` の集合。
+def _nodes(area, node=""):
+    """見る区画。`node`（区画の id）が引ければその1つ、空か引けなければ土地の全部。"""
+    nodes = ui.nodes_of(area)
+    if node:
+        here = [n for n in nodes if modfacility.node_id_of(n) == str(node)]
+        if here:
+            return here
+    return nodes
+
+
+def _owner_of(facility, app=None):
+    """施設の主の id。居なければ空文字。
+
+    読み方はローダの `ui.facility_owner`（空白だけ・真偽値・辞書の owner も主なしとみなす）。
+    `app` は主の人物を引くためだけに使うので、id だけ要るここでは無くてよい。
+    """
+    return ui.facility_owner(app, facility)[0] or ""
+
+
+def _spot(area, facility_type, node=""):
+    """その種類で手がかりを置く施設。主の居る最初のもの、居なければ最初のもの。
+
+    証言者（`owner_in`）と案内先（`place_name`）が同じ施設を指すよう、選び方をここ1か所に置く。
+    別々に「最初の1つ」を探すと、飛ばす条件の違いで別の施設を指しうる。
+    """
+    first = None
+    for part in _nodes(area, node):
+        for _fid, facility in ui.facilities_of(part).items():
+            if ui.facility_type_of(facility) != facility_type:
+                continue
+            if _owner_of(facility):
+                return facility
+            if first is None:
+                first = facility
+    return first
+
+
+def facility_types_in(app, target_area_id, node=""):
+    """その土地にある、主の居る施設の `facility_type` の集合。
 
     手がかりの置き場所はここから選ぶ。
     町の構成は世界ごとに違い、闇市や診療所が無い町もある。
     無い施設に手がかりを置くと、その事件は永久に解けなくなる。
+    主の居ない種類も外す。
+    証言者は施設の主なので（`owner_in`）、主が居なければ誰からも拾えない。
     """
     area = ui.world_areas(app).get(str(target_area_id))
     if area is None:
         return set()
     kinds = set()
-    for node in ui.nodes_of(area):
-        for _fid, facility in ui.facilities_of(node).items():
+    for part in _nodes(area, node):
+        for _fid, facility in ui.facilities_of(part).items():
             kind = ui.facility_type_of(facility)
-            if kind:
+            if kind and _owner_of(facility):
                 kinds.add(kind)
     return kinds
 
 
-def facilities_in(app, target_area_id):
+def facilities_in(app, target_area_id, node=""):
     """その土地の `(facility_id, facility_type)` の一覧。
 
     生成した NPC を町へ散らすのに使う。
     全員が同じ場所に立っていると、その施設だけ不自然に人が増える。
+    MOD が足した施設（主人公の家など。ローダの `modfacility`）は入れない。町の人が立つ場所ではない。
     """
     area = ui.world_areas(app).get(str(target_area_id))
     if area is None:
         return []
     out = []
-    for node in ui.nodes_of(area):
-        for facility_id, facility in ui.facilities_of(node).items():
+    for part in _nodes(area, node):
+        for facility_id, facility in ui.facilities_of(part).items():
+            if modfacility.is_mod_facility(facility_id):
+                continue
             out.append((str(facility_id), ui.facility_type_of(facility)))
     return out
 
 
-def owner_in(app, target_area_id, facility_type):
+def owner_in(app, target_area_id, facility_type, node=""):
     """その土地の、その種類の施設の主の id。無ければ空文字。
 
     手がかりの証言者はこの人物。
@@ -148,14 +156,8 @@ def owner_in(app, target_area_id, facility_type):
     area = ui.world_areas(app).get(str(target_area_id))
     if area is None:
         return ""
-    for node in ui.nodes_of(area):
-        for _fid, facility in ui.facilities_of(node).items():
-            if ui.facility_type_of(facility) != facility_type:
-                continue
-            owner = frames.attr(facility, "owner")
-            if owner not in (None, frames.MISSING, ""):
-                return ui.element_id(owner)
-    return ""
+    facility = _spot(area, facility_type, node)
+    return _owner_of(facility) if facility is not None else ""
 
 
 def _short(value, limit):
@@ -163,11 +165,12 @@ def _short(value, limit):
 
     渡ってくるのはセーブから読んだ値なので、`MISSING`・`None`・辞書・リストのどれでもありうる。
     ここで受け止めておかないと、頼み文を組む途中で落ちて事件が始まらなくなる（描写の都合で遊びが止まる）。
+    詰め方はローダの `frames.short(collapse=True)`（空白を畳み、切ったら「…」）。
+    文字列でないものを `str()` にせず空文字に倒すのはこちらの判断。
     """
     if not isinstance(value, str) or value == frames.MISSING:
         return ""
-    got = " ".join(value.split())
-    return got if len(got) <= limit else got[:limit] + "…"
+    return frames.short(value, limit, collapse=True)
 
 
 def area_name(app, target_area_id, limit=40):
@@ -175,29 +178,19 @@ def area_name(app, target_area_id, limit=40):
 
     以前は「町」として `place_name(..., 'guild')` を渡していた。
     それはギルドの名前で、実機の頼み文に `【町】鉄錆の徴収所` と出ていた。
-    町の名前は `Area.name` にある。
+    町の名前は `Area.name` にある（引き方はローダの `ui.area_name`）。
     """
-    area = ui.world_areas(app).get(str(target_area_id))
-    value = frames.attr(area, "name") if area is not None else None
-    return _short(value, limit)
+    return ui.area_name(app, target_area_id, fallback="", limit=limit)
 
 
 def area_notes(app, target_area_id, limit=240):
     """その町の説明。AI に「どこの話か」を教えるために渡す。
 
-    `Area.descriptions` は `overview` / `facilities` を持つ辞書（実セーブで確認）。
-    長いので頭だけ使う。
+    読み方はローダの `npcs.area_notes`。長いので頭だけ使う。
     事件の文章を書かせるのに要るのは「どういう町か」であって、町の全部ではない。
     """
     area = ui.world_areas(app).get(str(target_area_id))
-    notes = frames.attr(area, "descriptions") if area is not None else None
-    if isinstance(notes, dict):
-        for key in ("overview", "facilities", "description"):
-            got = _short(notes.get(key), limit)
-            if got:
-                return got
-        return ""
-    return _short(notes, limit)
+    return _short(_npcs.area_notes(area), limit) if area is not None else ""
 
 
 def world_notes(app, limit=240):
@@ -215,7 +208,7 @@ def world_notes(app, limit=240):
     return ""
 
 
-def facility_notes(app, target_area_id, limit=12):
+def facility_notes(app, target_area_id, limit=12, node=""):
     """その町に実在する施設の `(名前, 種類, 主の名前)`。
 
     実在の場所を渡すと「その町の事件」になる。
@@ -226,14 +219,12 @@ def facility_notes(app, target_area_id, limit=12):
     if area is None:
         return []
     out = []
-    for node in ui.nodes_of(area):
-        for _fid, facility in ui.facilities_of(node).items():
+    for part in _nodes(area, node):
+        for _fid, facility in ui.facilities_of(part).items():
             name = _short(frames.attr(facility, "name"), 40)
             if not name:
                 continue
-            owner = frames.attr(facility, "owner")
-            owner_id = (ui.element_id(owner)
-                        if owner not in (None, frames.MISSING, "") else "")
+            owner_id = _owner_of(facility, app)
             out.append((name, ui.facility_type_of(facility) or "",
                         name_of(app, owner_id) if owner_id else ""))
             if len(out) >= limit:
@@ -280,7 +271,7 @@ def resident_names(app, target_area_id, limit=12):
     return seen
 
 
-def place_name(app, target_area_id, facility_type, limit=40):
+def place_name(app, target_area_id, facility_type, limit=40, node=""):
     """その土地でその種類の施設の名前。無ければ None。
 
     案内に使う。
@@ -290,12 +281,14 @@ def place_name(app, target_area_id, facility_type, limit=40):
     area = ui.world_areas(app).get(str(target_area_id))
     if area is None:
         return None
-    for node in ui.nodes_of(area):
-        for _fid, facility in ui.facilities_of(node).items():
-            if ui.facility_type_of(facility) == facility_type:
-                name = ui.facility_name(app, facility, limit=limit)
-                if isinstance(name, str) and name.strip():
-                    return name
+    # 証言者の居る施設を指す（`_spot`）。
+    # 名前の無いときに別の施設の名前へ逃げると、案内先と証言者がずれる。
+    facility = _spot(area, facility_type, node)
+    if facility is None:
+        return None
+    name = ui.facility_name(app, facility, limit=limit)
+    if isinstance(name, str) and name.strip():
+        return name
     return None
 
 
@@ -307,38 +300,16 @@ def name_of(app, npc_id, limit=40):
     return ui.character_name(app, npc_id, limit=limit)
 
 
-def config_of(character):
-    config = frames.attr(character, "config")
-    return config if isinstance(config, dict) else None
-
-
-def is_dead(character):
-    config = config_of(character)
-    return bool(config.get("is_dead")) if config else False
-
-
-def set_dead(app, npc_id, value=True):
-    """退場させる。名簿からは外さない（外すと参照が切れる）。
-
-    実測（VERIFICATION_LOG.md §2.29 / §2.30）: 印を立てても施設の名簿には残り、それでもゲーム内では会話にも呼び出しにも出てこない。
-    読む側が飛ばしているので、こちらは印だけ立てればよい。
-    戻すこともできる。
-    """
-    character = character_of(app, npc_id)
-    config = config_of(character)
-    if config is None:
-        return False
-    config["is_dead"] = bool(value)
-    return True
-
-
 def remove_npc(app, npc_id, write=None):
-    """NPC を世界から完全に消す。`set_dead` と違い、痕跡を残さない。
+    """セーブに書かれた NPC を世界から完全に消す。痕跡を残さない。
 
-    ##### なぜ印を立てるだけでは足りないのか
+    いまの容疑者はローダの `modnpc` の人物で、ここは通らない（`drop_suspect`）。
+    使うのは、容疑者をセーブに書いていた前の形の置き去りの掃除だけ。
 
-    `set_dead` は名簿に残す（上）。
-    事件が1件で終わるならそれでよかったが、繰り返し遊ぶとセーブが太り続ける。
+    ##### なぜ死亡の印を立てるだけでは足りなかったのか
+
+    死亡の印は名簿に残す。
+    事件が1件で終わるならそれでよかったが、繰り返し遊ぶとセーブが太り続けた。
     実測:
 
     - 生成直後の NPC が約 1.4KB、ゲームが中身を埋めると 3〜8KB
@@ -423,12 +394,6 @@ def _drop_from_rosters(app, npc_id):
     return dropped
 
 
-# 所持金の読み書きはローダの語彙（`309_` / `129_`（旧 `901_`）と共有。TECH.md §3.2.3）。
-# ローダ版は `bool` も弾く。
-# `True` は `int` なので、素朴な判定だと `gold = True` を所持金 1 として通してしまう。
-gold_of = ui.gold_of
-
-
 def add_gold(app, amount):
     """報酬を渡す。DSL の `gold_add` ではなくこちらで払う。
 
@@ -436,28 +401,99 @@ def add_gold(app, amount):
     事件の報酬は一度きりの支払いなので、そこへは噛み合わない。
     `309_` が実証した経路で直接渡す。
     """
-    return ui.add_gold(app, amount)
+    return ui.add_gold(app, amount, refresh=True)
 
 
 # --------------------------------------------------------------------------
-# NPC を作る
+# 容疑者を出す・片付ける
 # --------------------------------------------------------------------------
-# 手順そのもの（素データの置き場所・採番・ひな型・組み立て・配置）は、
-# `320_` も同じものを要るようになった時点でローダへ移した
-# （写して回るものはローダの語彙。TECH.md §3.2.3）。
-# 実測の経緯は DOC.md §3 と `instantale_modloader/npcs.py` の docstring。
-# 上の import はこのファイルの既存の呼び名を保つためのもの。
+# 容疑者はローダの `modnpc` の人物にする。事件のあいだだけ居る人物なので、セーブの `npcs` には書かない
+# （採番も進めない）。控えは `state\modnpc\` にローダが持ち、会話の記憶もそこに残る。
+# 仲間には加えられない（ローダが断る）。
+
+#: `modnpc` に名乗る持ち主。人物の id は `mod:<持ち主>:<鍵>` になる。
+OWNER = "902_city_case"
 
 
-def make_npc(app, spec, area, facility, write=None):
-    """NPC を1体作って世界に入れる。作れたら id、作れなければ None。
+def suspect_id(token, index):
+    """事件ごとの印（`token`）と並びの番号から、容疑者の id。"""
+    return modnpc.make_id(OWNER, "{}-{}".format(token, index))
 
-    手順はローダ（`npcs.make_npc`）。
-    ここに残るのはこの MOD の判断だけ:
-    spec の推理用の項目（traits / tell）は NPC の項目に混ぜない。
-    `config` は既定（`npcs.DEFAULT_CONFIG`）の上に重ねる。
+
+def is_suspect_id(npc_id):
+    """この MOD が `modnpc` で出した人物の id か。前の形（セーブに書いた NPC）の id は整数。"""
+    return modnpc.is_mod_npc(npc_id) and modnpc.owner_of_id(npc_id) == OWNER
+
+
+def suspect_fields(spec):
+    """`modnpc.register` の `fields`。推理用の項目（traits / tell）は人物の項目に混ぜない。"""
+    return {key: value for key, value in spec.items() if key not in ("traits", "tell")}
+
+
+def register_suspect(npc_id, fields, write=None):
+    """層を積む。世界を読み直した後と注入し直した後にも呼ぶ（同じ持ち主の層は差し替わる）。"""
+    return modnpc.register(OWNER, npc_id=npc_id, fields=dict(fields or {}), write=write)
+
+
+def stands_at(app, npc_id, area, facility, world=None):
+    """その人物が、いまの世界のその施設の実体に立っているか。
+
+    記録ではなく実体の `.location` を見る。
+    世界を読み直すと施設は別のオブジェクトになる。
     """
-    fields = {key: value for key, value in spec.items()
-              if key not in ("traits", "tell", "config")}
-    return npcs_make_npc(app, fields, area, facility,
-                         config=spec.get("config"), write=write)
+    handle = modnpc.get(app, str(npc_id), world=world)
+    character = getattr(handle, "character", None) if handle is not None else None
+    spot = modnpc.facility_of(app, area, facility, world=world)
+    return character is not None and spot is not None and getattr(character, "location", None) is spot
+
+
+def stand_suspect(app, npc_id, area, facility, world=None, write=None):
+    """名簿に居なければ組み、その施設に立っていなければ置く。立っていれば True。
+
+    読み直しの最中は `app.world` がまだ前の世界なので、`world` を渡す。
+    """
+    npc_id = str(npc_id)
+    holder = world if world is not None else getattr(app, "world", None)
+    roster = getattr(holder, "characters", None)
+    if not (isinstance(roster, dict) and npc_id in roster):
+        if modnpc.spawn(app, npc_id, world=world, write=write) is None:
+            return False
+    if stands_at(app, npc_id, area, facility, world=world):
+        return True
+    return bool(modnpc.place(app, npc_id, area, facility, world=world, write=write))
+
+
+def drop_suspect(app, npc_id, write=None):
+    """世界から降ろし、ローダの控えからも消す。
+
+    層が積まれていない id（注入し直した後・作りかけで落ちた後）でも消せるよう、空の層を積んでから外す。
+    """
+    npc_id = str(npc_id)
+    if not is_suspect_id(npc_id):
+        return False
+    if not any(layer.get("owner") == OWNER for layer in modnpc.layers(npc_id)):
+        modnpc.register(OWNER, npc_id=npc_id)
+    modnpc.unregister(OWNER, npc_id, app=app, write=write)
+    return True
+
+
+def settle_down(app, npc_id, area, facility, write=None):
+    """事件の人物を、町に残る本物の住人に作り替える。新しい id、作れなければ None。
+
+    残る人物はセーブに書く（`npcs.make_npc`）。
+    中身は実体の写し（会話の記憶ごと）。先に降ろすのは、同じ名前が世界に2人居る間を作らないため。
+    """
+    handle = modnpc.get(app, str(npc_id))
+    character = getattr(handle, "character", None) if handle is not None else None
+    fields = modnpc.snapshot_of(character) if character is not None else None
+    if not isinstance(fields, dict) or not fields.get("name"):
+        fields = dict(modnpc.fields_of(str(npc_id)))
+    fields = {key: value for key, value in fields.items() if key != "id"}
+    config = fields.pop("config", None)
+    drop_suspect(app, npc_id, write=write)
+    return npcs_make_npc(app, fields, area, facility, config=config, write=write)
+
+
+def names_in_use(app):
+    """世界で使われている人名（人名は世界で1つ。集め方はローダの `modnpc.names_in_use`）。"""
+    return set(modnpc.names_in_use(app))

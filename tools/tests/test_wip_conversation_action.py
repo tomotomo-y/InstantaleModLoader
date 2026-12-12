@@ -29,6 +29,7 @@ if RUNTIME_DIR not in sys.path:
 
 import instantale_modloader as ml            # noqa: E402
 from instantale_modloader import llm         # noqa: E402
+from instantale_modloader import loads, talks  # noqa: E402
 
 
 def find_mod(suffix):
@@ -124,6 +125,8 @@ class Ctx(object):
         self.notes = []
 
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。偽物は mod_dir を持たないので None。
+    mod_name = None
 
     def out_path(self, *parts):
         return self._under(self.out_dir, parts)
@@ -211,6 +214,10 @@ llm.create_structure = lambda ctx, name, fields, label="llm": (
 def fresh():
     ctx = Ctx(tempfile.mkdtemp(prefix="conversation_action_test_"))
     main.APP = InstantaleApp()
+    # 会話の終了とタイトルへ戻るときの片付けはローダの窓口（talks / loads）が1つの世代に1枚だけ包む。
+    # 偽の ctx は世代を持たないので、当て直すたびに包みの印を忘れさせて、新しい ctx の上に包み直させる
+    talks.reset()
+    loads.reset()
     MOD.apply(ctx)
     return ctx
 
@@ -278,6 +285,13 @@ got = ctx.hooks[FAC_Q](lambda *a, **k: frozen, messages("<渡す>"))
 check("書けない型は作り直す", got is not frozen and got.action.call_free_action is True)
 check("作り直しても項目は写る", got.action.statement == "ふむ" and got.action.accepted is True
       and got.content_violation is False)
+
+as_dict = {"content_violation": False,
+           "action": {"type": "casual_response", "accepted": None, "statement": "おう",
+                      "call_free_action": False}}
+got = ctx.hooks[FAC](lambda *a, **k: as_dict, messages("<渡す>"))
+check("辞書の応答は辞書のまま書き換える", got is as_dict
+      and got["action"]["call_free_action"] is True, got)
 
 saved = llm.create_structure
 llm.create_structure = lambda ctx, name, fields, label="llm": None
@@ -392,6 +406,54 @@ ctx.hooks[GM](gm_orig, *gm_args(original_log, player))
 check("次の行動に置き換わる", "剣を抜く" in seen["args"][6][3] and "薬草" not in seen["args"][6][3])
 
 check("例外は記録されていない", not ctx.errors, ctx.errors)
+
+
+# ---------------------------------------------------------------- 英語表示（TECH.md §5.3）
+print("英語表示")
+from instantale_modloader import i18n  # noqa: E402
+
+ENGLISH_MANAGER = "scripts.llm.english.llm_manager"
+english_manager = types.ModuleType(ENGLISH_MANAGER)
+for name in MOD.FACILITATORS + tuple(MOD.GM_TARGETS):
+    setattr(english_manager, name, lambda *a, **k: "en")
+sys.modules[ENGLISH_MANAGER] = english_manager
+try:
+    ctx = fresh()
+finally:
+    sys.modules.pop(ENGLISH_MANAGER, None)
+check("英語のモジュールの facilitator と GM も包む（llm.wrap_prompt）",
+      all(ctx.hooks.get(ENGLISH_MANAGER + ":" + name) is ctx.hooks.get("scripts.llm.llm_manager:" + name)
+          for name in MOD.FACILITATORS + tuple(MOD.GM_TARGETS)), sorted(ctx.hooks))
+check("日本語表示では英語の見出しを行動とみなす（前と同じ）", ex("<Action: Talk>") == "Action: Talk"
+      and ex("<Alice's statement>") == "Alice's statement")
+with i18n.override("en"):
+    for text in ("<Action: Talk>", "<Action: End Conversation>", "<Situation: back from a quest>",
+                 "<Result: success>", "<System: noted>", "<Summary of the conversation so far>",
+                 "<Alice's statement>", "<Event>", "<行動: 話しかける>"):
+        check("英語: 除外 {}".format(text), ex(text) is None)
+    for text, want in (("<Hand over the herb>", "Hand over the herb"), ("<Actions speak louder>", "Actions speak louder"),
+                       ("<Pay 10 gold>", "Pay 10 gold")):
+        check("英語: 見出しで始まらない・続きが文なら行動 {}".format(text), ex(text) == want)
+    ctx.hooks[FAC](lambda *a, **k: reply(), messages("<Hand over the herb>"))
+    ctx.hooks[GM](gm_orig, *gm_args(original_log, player))
+    added = seen["args"][6][3:]
+    check("英語: 行動と所持品の1行は英語の記法", added == [
+        "<System: The player took the following action during the conversation. "
+        "Process it as an action, not as a line of dialogue: Hand over the herb>",
+        "<System: The player's inventory. Use these names exactly as the item_id of move_item: "
+        + repr({"薬草": "傷を癒す", "鉄の剣": "重い"}) + ">"], added)
+    saved_note = MOD.NOTE_ACTION
+    MOD.NOTE_ACTION = "<手で書いた: {action}>"
+    try:
+        ctx.hooks[FAC](lambda *a, **k: reply(), messages("<Hand over the herb>"))
+        ctx.hooks[GM](gm_orig, *gm_args(original_log, player))
+        check("英語: 手で書いた1行は書いたまま", seen["args"][6][3] == "<手で書いた: Hand over the herb>", seen["args"][6])
+    finally:
+        MOD.NOTE_ACTION = saved_note
+ctx.hooks[FAC](lambda *a, **k: reply(), messages("<薬草を渡す>"))
+ctx.hooks[GM](gm_orig, *gm_args(original_log, player))
+check("日本語に戻すと日本語の1行", seen["args"][6][3] == MOD.NOTE_ACTION.format(action="薬草を渡す"), seen["args"][6])
+check("英語の場面で例外は記録されていない", not ctx.errors, ctx.errors)
 
 print()
 if failures:

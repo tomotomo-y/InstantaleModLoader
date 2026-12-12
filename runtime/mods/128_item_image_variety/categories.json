@@ -391,6 +391,16 @@
     "sheet": "msw3",
     "source": "medieval_weapons/med_daggers_types.png",
     "name": "中世武器_短剣と小剣（型の違う剣）"
+   },
+   {
+    "sheet": "i86",
+    "source": "medieval_weapons/weapon_medieval_i86.png",
+    "name": "武器_投擲武器"
+   },
+   {
+    "sheet": "i87",
+    "source": "medieval_weapons/weapon_medieval_i87.png",
+    "name": "武器_近接武器のいろいろ"
    }
   ]
  },
@@ -445,6 +455,11 @@
     "sheet": "xsw2",
     "source": "magic_weapons/mag_greatswords_refined.png",
     "name": "魔法武器_魔法の大剣と伝説の剣"
+   },
+   {
+    "sheet": "i88",
+    "source": "magic_weapons/weapon_magic_i88.png",
+    "name": "武器_魔法の杖と剣"
    }
   ]
  },
@@ -484,6 +499,11 @@
     "sheet": "xsw3",
     "source": "magic_weapons/mag_katanas.png",
     "name": "魔法武器_魔法の刀"
+   },
+   {
+    "sheet": "i89",
+    "source": "magic_weapons/weapon_magic_fusion_i89.png",
+    "name": "武器_魔法と機械の武器"
    }
   ]
  },
@@ -568,6 +588,16 @@
     "sheet": "stw11",
     "source": "sf_weapons/sf_rugged_throw_fist.png",
     "name": "SF武器_無骨な投げる武器と拳の武器"
+   },
+   {
+    "sheet": "i134",
+    "source": "sf_weapons/weapon_sf_i134.png",
+    "name": "SF武器_切断機と電気の刃と投げる装置"
+   },
+   {
+    "sheet": "i138",
+    "source": "sf_weapons/weapon_sf_i138.png",
+    "name": "SF武器_警棒と刃"
    }
   ]
  },
@@ -631,6 +661,11 @@
     "sheet": "i21",
     "source": "modern_sf/modern_gear.png",
     "name": "現代とSF_小型武器"
+   },
+   {
+    "sheet": "i111",
+    "source": "modern_sf/weapon_modern_i111.png",
+    "name": "武器_道具とスポーツ用品（現代）"
    }
   ]
  },
@@ -655,6 +690,39 @@
     "sheet": "ipa3",
     "source": "modern_sf/wasteland_clubs.png",
     "name": "現代とSF_荒野の手製の棍棒と手斧（描き直し）"
+   },
+   {
+    "sheet": "i135",
+    "source": "modern_sf/weapon_postapoc_i135.png",
+    "name": "荒野の武器_台所道具と運動用品"
+   }
+  ]
+ },
+ {
+  "id": "weapon_highfantasy",
+  "setting": "SET_WEAPON_HIGHFANTASY",
+  "group": "武器",
+  "label": "武器_ハイファンタジー",
+  "default": "mix",
+  "sources": [
+   {
+    "sheet": "i105",
+    "source": "medieval_weapons/weapon_highfantasy_i105.png",
+    "name": "武器_白銀と金の武器"
+   }
+  ]
+ },
+ {
+  "id": "weapon_darkfantasy",
+  "setting": "SET_WEAPON_DARKFANTASY",
+  "group": "武器",
+  "label": "武器_ダークファンタジー",
+  "default": "mix",
+  "sources": [
+   {
+    "sheet": "i106",
+    "source": "medieval_weapons/weapon_darkfantasy_i106.png",
+    "name": "武器_黒鉄と骨の武器"
    }
   ]
  },
@@ -684,6 +752,16 @@
     "sheet": "wmd1",
     "source": "wear/wear_medical_medieval.png",
     "name": "防具類_中世とファンタジーの医療の装い"
+   },
+   {
+    "sheet": "wlv1",
+    "source": "wear/wear_leather_vest.png",
+    "name": "防具類_袖の無い革の胴"
+   },
+   {
+    "sheet": "wlc1",
+    "source": "wear/wear_leather_chest.png",
+    "name": "防具類_革の胸当て"
    }
   ]
  },
@@ -708,6 +786,11 @@
     "sheet": "wla2",
     "source": "wear/wear_light_magic_armor.png",
     "name": "防具類_魔法を帯びた軽い鎧"
+   },
+   {
+    "sheet": "i91",
+    "source": "wear/wear_fantasy_i91.png",
+    "name": "防具_i91"
    }
   ]
  },
@@ -727,6 +810,11 @@
     "sheet": "wla1",
     "source": "wear/wear_light_armor.png",
     "name": "防具類_軽い鎧"
+   },
+   {
+    "sheet": "wha1",
+    "source": "wear/wear_highfantasy_accessory.png",
+    "name": "防具類_ハイファンタジーの装身具"
    }
   ]
  },
@@ -798,6 +886,11 @@
     "sheet": "w01",
     "source": "wear/wear_accessory.png",
     "name": "防具類_アクセサリー"
+   },
+   {
+    "sheet": "i85",
+    "source": "wear/wear_accessory_i85.png",
+    "name": "防具_i85"
    }
   ]
  },
@@ -896,6 +989,11 @@
     "sheet": "wmd2",
     "source": "wear/wear_medical_modern.png",
     "name": "防具類_現代とSFの医療の装い"
+   },
+   {
+    "sheet": "wma1",
+    "source": "wear/wear_modern_accessory.png",
+    "name": "防具類_現代の装身具"
    }
   ]
  },
@@ -920,6 +1018,36 @@
     "sheet": "wch1",
     "source": "wear/wear_cyber_headgear_redo.png",
     "name": "防具類_サイバーパンクの頭（描き直し）"
+   },
+   {
+    "sheet": "wca1",
+    "source": "wear/wear_cyber_armor.png",
+    "name": "防具類_サイバーパンクの胴"
+   },
+   {
+    "sheet": "i120",
+    "source": "wear/wear_cyber_i120.png",
+    "name": "防具類_サイバーパンクの服と脚"
+   },
+   {
+    "sheet": "i121",
+    "source": "wear/wear_cyber_i121.png",
+    "name": "防具類_サイバーパンクの装身具と頭"
+   },
+   {
+    "sheet": "i129",
+    "source": "wear/wear_cyber_i129.png",
+    "name": "防具類_サイバーパンクの外套と頭と脚"
+   },
+   {
+    "sheet": "i129b",
+    "source": "wear/wear_cyber_i129b.png",
+    "name": "防具類_サイバーパンクの指なし手袋の描き直し"
+   },
+   {
+    "sheet": "i139",
+    "source": "wear/wear_cyber_i139.png",
+    "name": "防具類_サイバーパンクの胸当てと籠手と頭の装備"
    }
   ]
  },
@@ -944,6 +1072,11 @@
     "sheet": "w00",
     "source": "wear/wear_sf.png",
     "name": "防具類_SF"
+   },
+   {
+    "sheet": "i109",
+    "source": "wear/wear_sf_shield_i109.png",
+    "name": "防具類_SFの盾"
    }
   ]
  },
@@ -958,6 +1091,11 @@
     "sheet": "w04",
     "source": "wear/wear_steampunk.png",
     "name": "防具類_スチームパンク"
+   },
+   {
+    "sheet": "wsa1",
+    "source": "wear/wear_steampunk_armor_shields.png",
+    "name": "防具類_スチームパンクの胴と盾"
    }
   ]
  },
@@ -977,6 +1115,11 @@
     "sheet": "w08",
     "source": "wear/wear_postapoc.png",
     "name": "防具類_ポストアポカリプス"
+   },
+   {
+    "sheet": "i130",
+    "source": "wear/wear_postapoc_i130.png",
+    "name": "防具類_ポストアポカリプスの手近な物の盾"
    }
   ]
  },
@@ -996,6 +1139,11 @@
     "sheet": "w17",
     "source": "wear/wear_western.png",
     "name": "防具類_西部劇"
+   },
+   {
+    "sheet": "wwa1",
+    "source": "wear/wear_western_armor_hats.png",
+    "name": "防具類_西部劇の胴と帽子"
    }
   ]
  },
@@ -1058,6 +1206,36 @@
     "sheet": "i51",
     "source": "parts/part_sf_machines.png",
     "name": "機械部品_SFの機械の体と装置"
+   },
+   {
+    "sheet": "i112",
+    "source": "parts/part_sf_i112.png",
+    "name": "機械部品_人工の体の部品"
+   },
+   {
+    "sheet": "i113",
+    "source": "parts/part_sf_i113.png",
+    "name": "機械部品_チップとプラグと接続具"
+   },
+   {
+    "sheet": "i114",
+    "source": "parts/part_sf_i114.png",
+    "name": "機械部品_記憶媒体と電子部品"
+   },
+   {
+    "sheet": "i124",
+    "source": "parts/part_sf_i124.png",
+    "name": "機械部品_ボルトと板と回路の破片"
+   },
+   {
+    "sheet": "i125",
+    "source": "parts/part_sf_i125.png",
+    "name": "機械部品_光る部品と装置"
+   },
+   {
+    "sheet": "i140",
+    "source": "parts/part_sf_i140.png",
+    "name": "機械部品_機械の部品"
    }
   ]
  },
@@ -1116,6 +1294,36 @@
     "sheet": "i49",
     "source": "parts/part_magitech_devices.png",
     "name": "機械部品_小さな魔導の装置"
+   },
+   {
+    "sheet": "i75",
+    "source": "parts/part_magitech_i75.png",
+    "name": "機械部品_古代の光る機械（遺物）"
+   },
+   {
+    "sheet": "i76",
+    "source": "parts/part_magitech_i76.png",
+    "name": "機械部品_古代の光る機械（部品）"
+   },
+   {
+    "sheet": "i77",
+    "source": "parts/part_magitech_i77.png",
+    "name": "機械部品_古代の光る機械（欠片）"
+   },
+   {
+    "sheet": "i143",
+    "source": "parts/part_magitech_i143.png",
+    "name": "魔導機械_古代の施設の残骸（白い部品）"
+   },
+   {
+    "sheet": "i144",
+    "source": "parts/part_magitech_i144.png",
+    "name": "魔導機械_古代の施設の残骸（灰色の板と箱）"
+   },
+   {
+    "sheet": "i154",
+    "source": "parts/part_magitech_i154.png",
+    "name": "魔導機械_義肢と埋め込みの部品"
    }
   ]
  },
@@ -1130,6 +1338,16 @@
     "sheet": "i3",
     "source": "food/food_ration.png",
     "name": "食料_携行食"
+   },
+   {
+    "sheet": "i119",
+    "source": "food/food_ration_i119.png",
+    "name": "食料_パウチと缶"
+   },
+   {
+    "sheet": "i126",
+    "source": "food/food_ration_i126.png",
+    "name": "食料_携行食の包みと容器"
    }
   ]
  },
@@ -1219,6 +1437,21 @@
     "sheet": "i64",
     "source": "food/meal_medieval_table.png",
     "name": "食料_中世の食卓と焼き物"
+   },
+   {
+    "sheet": "i81",
+    "source": "food/food_basic_i81.png",
+    "name": "食料_穀物と保存食"
+   },
+   {
+    "sheet": "i82",
+    "source": "food/food_basic_i82.png",
+    "name": "食料_酒と飲み物"
+   },
+   {
+    "sheet": "i92",
+    "source": "food/drink_vials_mead.png",
+    "name": "食料_飲み物の小瓶と蜂蜜酒"
    }
   ]
  },
@@ -1253,6 +1486,16 @@
     "sheet": "i12",
     "source": "food/food_western.png",
     "name": "食料_西洋料理"
+   },
+   {
+    "sheet": "i127",
+    "source": "food/food_dishes_i127.png",
+    "name": "食料_サイバーパンクの街の飲み物"
+   },
+   {
+    "sheet": "i128",
+    "source": "food/food_dishes_i128.png",
+    "name": "食料_サイバーパンクの街の料理"
    }
   ]
  },
@@ -1272,6 +1515,11 @@
     "sheet": "i65",
     "source": "food/meal_earlymodern.png",
     "name": "食料_近世の食事"
+   },
+   {
+    "sheet": "i97",
+    "source": "food/food_earlymodern_i97.png",
+    "name": "食料_近世の保存食と飲み物"
    }
   ]
  },
@@ -1311,6 +1559,26 @@
     "sheet": "i57",
     "source": "medical/potion_containers.png",
     "name": "医療品_大きさや入れ物の違う薬"
+   },
+   {
+    "sheet": "i66",
+    "source": "medical/medic_fantasy_i66.png",
+    "name": "医療品_軟膏の壺と缶"
+   },
+   {
+    "sheet": "i67",
+    "source": "medical/medic_fantasy_i67.png",
+    "name": "医療品_包帯と薬瓶"
+   },
+   {
+    "sheet": "i68",
+    "source": "medical/medic_fantasy_i68.png",
+    "name": "医療品_薬草茶と光る袋"
+   },
+   {
+    "sheet": "i69",
+    "source": "medical/medic_fantasy_i69.png",
+    "name": "医療品_苔と雑品"
    }
   ]
  },
@@ -1335,6 +1603,50 @@
     "sheet": "i53",
     "source": "medical/medic_modern_devices.png",
     "name": "医療品_現代とSFの医療品と器具"
+   },
+   {
+    "sheet": "i115",
+    "source": "medical/medic_modern_i115.png",
+    "name": "医療品_スプレー缶"
+   },
+   {
+    "sheet": "i116",
+    "source": "medical/medic_modern_i116.png",
+    "name": "医療品_ジェルとチューブと貼り薬"
+   },
+   {
+    "sheet": "i117",
+    "source": "medical/medic_modern_i117.png",
+    "name": "医療品_カプセルと錠剤"
+   },
+   {
+    "sheet": "i118",
+    "source": "medical/medic_modern_i118.png",
+    "name": "医療品_医療と整備の小物"
+   },
+   {
+    "sheet": "i122",
+    "source": "medical/medic_modern_i122.png",
+    "name": "医療品_薬草の瓶と医療の小物"
+   },
+   {
+    "sheet": "i137",
+    "source": "medical/medic_modern_i137.png",
+    "name": "医療品_薬瓶とアンプル"
+   }
+  ]
+ },
+ {
+  "id": "medic_earlymodern",
+  "setting": "SET_MEDIC_EARLYMODERN",
+  "group": "医療品",
+  "label": "医療品_近世",
+  "default": "separate",
+  "sources": [
+   {
+    "sheet": "i98",
+    "source": "medical/medic_earlymodern_i98.png",
+    "name": "医療品_近世の薬と医療品"
    }
   ]
  },
@@ -1369,6 +1681,16 @@
     "sheet": "i39",
     "source": "magic_materials/magic_vessel.png",
     "name": "魔法素材_霧と粉と雫"
+   },
+   {
+    "sheet": "i80",
+    "source": "magic_materials/material_magic_i80.png",
+    "name": "素材_魔法の素材と古い欠片"
+   },
+   {
+    "sheet": "i152",
+    "source": "magic_materials/material_magic_i152.png",
+    "name": "素材_体に埋める魔術の部品"
    }
   ]
  },
@@ -1393,6 +1715,36 @@
     "sheet": "i42",
     "source": "monster_materials/creature_fang.png",
     "name": "魔物素材_牙と角と鱗"
+   },
+   {
+    "sheet": "i78",
+    "source": "monster_materials/material_creature_i78.png",
+    "name": "素材_鱗と殻"
+   },
+   {
+    "sheet": "i79",
+    "source": "monster_materials/material_creature_i79.png",
+    "name": "素材_牙・角・器官"
+   },
+   {
+    "sheet": "i101",
+    "source": "monster_materials/material_creature_i101.png",
+    "name": "素材_獣の皮と骨"
+   },
+   {
+    "sheet": "i148",
+    "source": "monster_materials/material_creature_i148.png",
+    "name": "魔物の素材_獣の皮と牙と油"
+   },
+   {
+    "sheet": "i150",
+    "source": "monster_materials/material_creature_i150.png",
+    "name": "魔物の素材_牙と殻"
+   },
+   {
+    "sheet": "i153",
+    "source": "monster_materials/material_creature_i153.png",
+    "name": "魔物の素材_寄生と呪いの移植"
    }
   ]
  },
@@ -1407,6 +1759,26 @@
     "sheet": "i25",
     "source": "modern_sf/modern_industrial.png",
     "name": "現代とSF_工業素材と金属"
+   },
+   {
+    "sheet": "i102",
+    "source": "modern_sf/material_modern_i102.png",
+    "name": "素材_異星の生体素材"
+   },
+   {
+    "sheet": "i103",
+    "source": "modern_sf/material_modern_i103.png",
+    "name": "素材_人工の結晶と鉱石"
+   },
+   {
+    "sheet": "i132",
+    "source": "modern_sf/material_modern_i132.png",
+    "name": "素材_現代とSFの雑品"
+   },
+   {
+    "sheet": "i142",
+    "source": "modern_sf/material_modern_i142.png",
+    "name": "素材_身の回りの小物"
    }
   ]
  },
@@ -1426,6 +1798,56 @@
     "sheet": "i31",
     "source": "tools/tool_oddities.png",
     "name": "道具_変わった品"
+   },
+   {
+    "sheet": "i70",
+    "source": "tools/tool_fantasy_i70.png",
+    "name": "道具_工房と計量の道具"
+   },
+   {
+    "sheet": "i71",
+    "source": "tools/tool_fantasy_i71.png",
+    "name": "道具_祈りと暮らしの小物"
+   },
+   {
+    "sheet": "i72",
+    "source": "tools/tool_fantasy_i72.png",
+    "name": "道具_真鍮の仕掛けと工房の素材"
+   },
+   {
+    "sheet": "i73",
+    "source": "tools/tool_fantasy_i73.png",
+    "name": "道具_鉄の金具と地金"
+   },
+   {
+    "sheet": "i74",
+    "source": "tools/tool_fantasy_i74.png",
+    "name": "道具_金属片と廃材"
+   },
+   {
+    "sheet": "i133",
+    "source": "tools/tool_fantasy_i133.png",
+    "name": "道具_食べ物と不思議な品"
+   },
+   {
+    "sheet": "i136",
+    "source": "tools/tool_fantasy_i136.png",
+    "name": "道具_台所の道具と日用品と本"
+   },
+   {
+    "sheet": "i147",
+    "source": "tools/tool_fantasy_i147.png",
+    "name": "道具_布と鞍と笛"
+   },
+   {
+    "sheet": "i149",
+    "source": "tools/tool_fantasy_i149.png",
+    "name": "道具_鑿と鐘の舌と袋"
+   },
+   {
+    "sheet": "i151",
+    "source": "tools/tool_fantasy_i151.png",
+    "name": "道具_義肢と義眼"
    }
   ]
  },
@@ -1470,6 +1892,16 @@
     "sheet": "i54b",
     "source": "modern_sf/documents_badges.png",
     "name": "道具_鉄道と通行の証（近世）"
+   },
+   {
+    "sheet": "i123",
+    "source": "tools/tool_genre_i123.png",
+    "name": "道具_工業の工具と装置"
+   },
+   {
+    "sheet": "i141",
+    "source": "tools/tool_genre_i141.png",
+    "name": "道具_サイバーパンクの道具と小さな機械"
    }
   ]
  },
@@ -1484,6 +1916,31 @@
     "sheet": "i20",
     "source": "japanese/wa_goods.png",
     "name": "和風_小物と素材"
+   },
+   {
+    "sheet": "i90",
+    "source": "japanese/tool_japanese_i90.png",
+    "name": "道具_和風の飲み物と道具"
+   },
+   {
+    "sheet": "i93",
+    "source": "japanese/tool_japanese_i93.png",
+    "name": "道具_和風の食べ物"
+   },
+   {
+    "sheet": "i94",
+    "source": "japanese/tool_japanese_i94.png",
+    "name": "道具_和風の薬"
+   },
+   {
+    "sheet": "i95",
+    "source": "japanese/tool_japanese_i95.png",
+    "name": "道具_和風の宝物と素材"
+   },
+   {
+    "sheet": "i96",
+    "source": "japanese/tool_japanese_i96.png",
+    "name": "道具_和風の文書"
    }
   ]
  },
@@ -1542,6 +1999,53 @@
     "sheet": "i24",
     "source": "modern_sf/modern_treasure.png",
     "name": "現代とSF_宝物"
+   },
+   {
+    "sheet": "i104",
+    "source": "modern_sf/treasure_modern_i104.png",
+    "name": "宝物_異星と旧文明の遺物"
+   }
+  ]
+ },
+ {
+  "id": "treasure_highfantasy",
+  "setting": "SET_TREASURE_HIGHFANTASY",
+  "group": "宝物",
+  "label": "宝物_ハイファンタジー",
+  "default": "mix",
+  "sources": [
+   {
+    "sheet": "i107",
+    "source": "treasure/treasure_highfantasy_i107.png",
+    "name": "宝物_聖堂と王家の宝物"
+   }
+  ]
+ },
+ {
+  "id": "treasure_darkfantasy",
+  "setting": "SET_TREASURE_DARKFANTASY",
+  "group": "宝物",
+  "label": "宝物_ダークファンタジー",
+  "default": "mix",
+  "sources": [
+   {
+    "sheet": "i108",
+    "source": "treasure/treasure_darkfantasy_i108.png",
+    "name": "宝物_呪われた王家の宝物"
+   }
+  ]
+ },
+ {
+  "id": "treasure_earlymodern",
+  "setting": "SET_TREASURE_EARLYMODERN",
+  "group": "宝物",
+  "label": "宝物_近世",
+  "default": "separate",
+  "sources": [
+   {
+    "sheet": "i99",
+    "source": "treasure/treasure_earlymodern_i99.png",
+    "name": "宝物_近世の宝飾品"
    }
   ]
  },
@@ -1561,6 +2065,54 @@
     "sheet": "i54",
     "source": "modern_sf/documents_badges.png",
     "name": "文書_書類と証書（現代）"
+   }
+  ]
+ },
+ {
+  "id": "document_fantasy",
+  "setting": "SET_DOCUMENT_FANTASY",
+  "group": "文書",
+  "label": "文書_中世とファンタジー",
+  "default": "mix",
+  "sources": [
+   {
+    "sheet": "i83",
+    "source": "documents/document_fantasy_i83.png",
+    "name": "文書_書状と記録（中世）"
+   },
+   {
+    "sheet": "i84",
+    "source": "documents/document_fantasy_i84.png",
+    "name": "文書_札と護符（中世）"
+   },
+   {
+    "sheet": "i110",
+    "source": "documents/document_fantasy_i110.png",
+    "name": "文書_本と地図と告知（中世）"
+   },
+   {
+    "sheet": "i145",
+    "source": "documents/document_fantasy_i145.png",
+    "name": "文書_書付と帳面"
+   },
+   {
+    "sheet": "i146",
+    "source": "documents/document_fantasy_i146.png",
+    "name": "文書_名札と形見"
+   }
+  ]
+ },
+ {
+  "id": "document_earlymodern",
+  "setting": "SET_DOCUMENT_EARLYMODERN",
+  "group": "文書",
+  "label": "文書_近世",
+  "default": "separate",
+  "sources": [
+   {
+    "sheet": "i100",
+    "source": "documents/document_earlymodern_i100.png",
+    "name": "文書_近世の書類と証書"
    }
   ]
  }

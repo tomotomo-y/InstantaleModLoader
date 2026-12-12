@@ -24,12 +24,14 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import threading
 import typing
 
-from instantale_modloader import equipment, frames, ids, items, jobs, llm, loads, npcs, state, ui
+from instantale_modloader import equipment, frames, i18n, ids, items, jobs, llm, loads, npcs, saving, state, ui
+
+#: 言語ごとの値を引く（`t.pick`。表に無い言語は英語。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 
 # ---- MOD固有の設定 ---------------------------------------------------------
@@ -38,7 +40,6 @@ LOG_BASENAME = "npc_starting_equipment.log"
 MANAGER_NAME = "mod_npc_starting_equipment"
 LLM_TIMEOUT = 120
 LLM_MAX_TOKENS = 1200
-MAX_TEXT = 600
 MAX_ITEM_RETRIES = 2
 
 # ``WorldStore`` は注入し直しを跨いで同じものを使う。
@@ -47,7 +48,8 @@ STATE_KEY_OVERRIDE = "__instantale_407_npc_starting_equipment_key__"
 RUNTIME_STORE = "__instantale_407_npc_starting_equipment_runtime__"
 WORLDS = state.SysWorldStore(STATE_STORE, STATE_DIRNAME, STATE_KEY_OVERRIDE)
 
-RARITIES = ("common", "rare", "magical", "epic", "legendary", "mythic")
+# レア度の6段はゲームのスキーマの定数（GAME.md §2.13.2）なのでローダの items に置いてある。
+RARITIES = items.RARITIES
 
 # generate_item_from_item_data へ渡す細分。ゲーム自身の品揃え生成のスキーマと同じ語彙で、
 # 312 と同じ組。武器はゲームが ``_weapon`` を足して item_detail にするので、
@@ -61,10 +63,20 @@ ITEM_TYPES = {
 EQUIP_TYPES = ("weapon", "wearable")
 FALLBACK_SUBTYPE = {"weapon": "medium", "wearable": "body_armor"}
 TYPE_LABELS = {"weapon": "武器", "wearable": "防具"}
+#: 品名と説明を切る字数（言語コード → 欄 → 字数）。日本語の値は前の版の値（返答の上限）。
+#: 英語の値は、1〜2文の英語が日本語のおよそ2〜3倍の字数になる見積もりで置いた。表に無い言語は英語の値。
+TEXT_LIMITS = {
+    "ja": {"item_name": 80, "description": 300},
+    "en": {"item_name": 120, "description": 600},
+}
 
 
-def _text(value, limit=MAX_TEXT):
-    """LLMへ渡す文章を短くする。ゲーム側のオブジェクトは渡さない。"""
+def _text(value, limit=None):
+    """文章を1本の文字列に整える。`limit` があればその字数で切る。ゲーム側のオブジェクトは渡さない。
+
+    LLM へ渡す人物の欄は版6 で切らなくした（ゲームの欄。VERIFICATION.md §3.95）。
+    名前・種別の切りは壊れた値への用心、品の欄の切りは返答の上限。
+    """
     if not isinstance(value, str):
         return ""
     return frames.short(value.strip(), limit)
@@ -165,8 +177,12 @@ def _structure(ctx):
     )
 
 
-def _messages(snapshot, types):
-    """頼み文はsystemへ置き、user側には人物6項目だけを渡す。"""
+def _messages(snapshot, types, lang=None):
+    """頼み文はsystemへ置き、user側には人物6項目だけを渡す。
+
+    プロンプトは日本語のまま、品名と説明を書かせる言語だけを今のプロンプトの言語にする（`lang` を省けば
+    `llm.prompt_language()`）。日本語でなければ出力の言語の指示を1行足す（TECH.md §5.3）。
+    """
     wanted = "と".join(TYPE_LABELS[t] for t in types)
     subtypes = "\n".join(
         "  - {}: {}".format(t, " / ".join(ITEM_TYPES[t])) for t in types)
@@ -178,8 +194,8 @@ def _messages(snapshot, types):
         "品は人物の職業、プロフィール、性格、外見に見合うものにする。\n"
         "【出力要素】（items の各要素）\n"
         "- item_type: {types}。\n"
-        "- item_name: 日本語の品名。\n"
-        "- description: 日本語で1〜2文の説明。由来や使い込まれ方など、"
+        "- item_name: {language}の品名。\n"
+        "- description: {language}で1〜2文の説明。由来や使い込まれ方など、"
         "持ち主らしさが分かるように書く。\n"
         "- item_sub_type: item_type ごとに次から1つ選ぶ。\n{subtypes}\n"
         "- rarity: {rarities} のどれか。レアリティ兼魔法的性質の度合で、"
@@ -188,7 +204,7 @@ def _messages(snapshot, types):
         "- item_appearance: 英語で短い一文。見た目を画像の手掛かりとして書く。"
         "(例: 'A rusted longsword with a chipped blade and worn leather grip.')"
     ).format(wanted=wanted, types=" / ".join(types), subtypes=subtypes,
-             rarities=" / ".join(RARITIES))
+             rarities=" / ".join(RARITIES), language=llm.language_name(lang))
     source = {
         key: snapshot.get(key, "")
         for key in ("name", "category", "job", "profile",
@@ -198,17 +214,23 @@ def _messages(snapshot, types):
         "以下のNPCの初期装備になる{}を1つずつ作成してください。\n".format(wanted) +
         json.dumps(source, ensure_ascii=False, indent=2)
     )
-    return [
+    return llm.add_language_rule([
         {"role": "system", "content": system},
         {"role": "user", "content": user},
-    ]
+    ], lang)
 
 
-def _normalise(raw, snapshot, types):
+def text_limits(lang=None):
+    """品名と説明を切る字数 `{"item_name": …, "description": …}`。`lang` を省けば今のプロンプトの言語。"""
+    return t.pick(TEXT_LIMITS, _lang=lang or llm.prompt_language())
+
+
+def _normalise(raw, snapshot, types, lang=None):
     """LLMの返答を、頼んだ種類ごとに1件ずつゲームの生成入口へ渡せる形へ絞る。"""
     rows = raw.get("items") if isinstance(raw, dict) else None
     if not isinstance(rows, (list, tuple)):
         return []
+    limits = text_limits(lang)
     value = _level_value(snapshot)
     found = {}
     for row in rows:
@@ -219,13 +241,13 @@ def _normalise(raw, snapshot, types):
         item_type = _text(row.get("item_type"), 40).casefold()
         if item_type not in types or item_type in found:
             continue
-        name = _text(row.get("item_name"), 80)
+        name = _text(row.get("item_name"), limits["item_name"])
         if not name:
             continue
         rarity = _text(row.get("rarity"), 30).casefold()
         found[item_type] = {
             "name": name,
-            "description": _text(row.get("description"), 300) or name,
+            "description": _text(row.get("description"), limits["description"]) or name,
             "item_type": item_type,
             "item_sub_type": (_subtype(item_type, row.get("item_sub_type"))
                               or FALLBACK_SUBTYPE[item_type]),
@@ -243,7 +265,12 @@ def _playthrough(app):
 
 
 def _worn_types(app, character):
-    """もう身に着けている種類。装備欄の MOD が答えればそちら、居なければ ``equipments`` から読む。"""
+    """もう身に着けている種類。装備欄の MOD が答えればそちら、居なければ ``equipments`` から読む。
+
+    ローダの ``equipment.worn`` は使わない。本体の枠では枠の名前（weapon / wearable）をそのまま種類として数え、
+    持ち物から引き当てられない id が入っていても「埋まっている」とみなして作らないため
+    （``worn`` は部位を "" にし、引けない id を数えない）。
+    """
     worn = equipment.gear(app, character)
     if worn is not None:
         return {getattr(item, "item_type", None) for _slot, item in worn} & set(EQUIP_TYPES)
@@ -288,12 +315,14 @@ def _make_item(ctx, app, character, spec, write):
         inventory = items.inventory_of(character)
         if not isinstance(inventory, dict):
             return None
+        # ゲームの入口は品を obtainer の持ち物へ入れる（GAME.md §2.13.1.5）。
         added = [key for key in inventory if key not in before]
         if added:
             return str(added[0])
         if item is None:
             continue
-        # ゲームの入口がオブジェクトだけ返す版にも対応する。
+        # 鍵が増えなかったときの予備。ゲームは採番した鍵が既に在っても上書きするので
+        # （ids.py）、品が取れて鍵が増えない場面は今のゲームでも起こりうる。
         item_key = ids.claim(app, "item", write=write)
         try:
             inventory[item_key] = item
@@ -345,6 +374,36 @@ def apply(ctx):
         given = record.get("given")
         return pending | ({str(t) for t in given} if isinstance(given, list) else set())
 
+    def equip_carried(app, key, npc_id, character, missing):
+        """持ち物にもうある武器・防具を装備させ、その種類を「渡した」として印を積む。まだ無い種類を返す。
+
+        ゲームは保存のたびに骨格（`world_data.json`）も書き、仲間の持ち物もそこへ入る（GAME.md §2.32）。
+        同じ世界で主人公を作り直すと、前の周回で渡した品が持ち物に装備されないまま残っている。
+        作ると古い品と新しい品が両方残るので、持っている品を使う。素の NPC が初めから持っている品も同じ扱い。
+        種類ごとに持ち物の最初の1品。装備欄の MOD が居なければ（`equip` が None）持ち物に渡すだけの形と
+        同じなので、持っていれば渡したとみなす。
+        """
+        inventory = items.inventory_of(character)
+        if not isinstance(inventory, dict) or not missing:
+            return missing
+        found = {}
+        for item_key, item in list(inventory.items()):
+            kind = getattr(item, "item_type", None)
+            if kind in missing and kind not in found:
+                found[kind] = (str(item_key), item)
+        if not found:
+            return missing
+        done = []
+        for kind, (item_key, item) in found.items():
+            answer = equipment.equip(app, character, item)
+            done.append("{}={}({}) -> {}".format(
+                kind, frames.short(getattr(item, "name", None), 60), item_key, answer or "inventory"))
+        with worlds.lock:
+            marks.setdefault(key, {}).setdefault(npc_id, set()).update(found)
+        write("starting equipment from the inventory: npc={} {}".format(npc_id, " ".join(done)))
+        save_soon(app, "starting equipment")
+        return [t for t in missing if t not in found]
+
     def in_party(app, npc_id):
         try:
             return npc_id in {str(member) for member in ui.party_member_ids(app)}
@@ -380,6 +439,9 @@ def apply(ctx):
         worn = _worn_types(app, character)
         missing = [t for t in EQUIP_TYPES
                    if t not in given and t not in worn and (types is None or t in types)]
+        # 持ち物にもうある種類も作らず、それを装備させる（DOC.md「持ち物にある品」）。
+        if attempt == 0:
+            missing = equip_carried(app, key, npc_id, character, missing)
         if not missing:
             return False
         if snapshot is None:
@@ -493,26 +555,32 @@ def apply(ctx):
 
     @ctx.wrap("__main__:InstantaleApp.add_party_member",
                required=False, safe=True)
-    def add_party_member(orig, self, character_id=None, *args, **kwargs):
+    def add_party_member(orig, self, *args, **kwargs):
         """本体の加入処理をそのまま通し、加入できたNPCの初期装備を頼む。"""
-        result = orig(self, character_id, *args, **kwargs)
+        result = orig(self, *args, **kwargs)
         try:
-            enqueue(self, character_id)
+            enqueue(self, frames.arg(args, kwargs, "character_id", 0))
         except Exception:
             ctx.log_exc("npc starting equipment: party join hook failed")
         return result
 
-    @ctx.wrap("__main__:InstantaleApp.save_game", required=False)
-    def save_game(orig, self, *args, **kwargs):
-        """ゲームの保存が通ったら、保存を待っている印を state へ書く。
+    def save_before(call):
+        """保存の間ずっと控えの錠を持つ（ローダの窓口 `saving`。放すのは `save_after`）。
 
-        錠は保存の間ずっと持つ。保存の途中で印が増えると、
-        セーブに入らなかった装備の印だけを確定してしまう。
-        ``orig`` が投げたら書かない（次の保存でまとめて書く）。
+        保存の途中で印が増えると、セーブに入らなかった装備の印だけを確定してしまう。
         """
-        with worlds.lock:
-            result = orig(self, *args, **kwargs)
-            try:
+        worlds.lock.acquire()
+        return True
+
+    def save_after(call):
+        """ゲームの保存が通ったら、保存を待っている印を state へ書いて錠を放す。
+
+        ``orig`` が投げたら書かない（次の保存でまとめて書く）。錠は投げた回も放す。
+        """
+        if not call.memo:
+            return
+        try:
+            if call.error is None:
                 for key in sorted(marks):
                     bucket = worlds.load(key)
                     records = bucket.setdefault("npcs", {})
@@ -530,12 +598,13 @@ def apply(ctx):
                     if worlds.save(key):
                         write("save: marked {} of {}".format(sorted(marks[key]), key))
                         del marks[key]
-            except Exception:
-                ctx.log_exc("npc starting equipment: cannot write the marks after the save")
-        return result
+        finally:
+            worlds.lock.release()
+
+    owner = ctx.mod_name or "407_npc_starting_equipment"
+    saving.on(owner, ctx, before=save_before, after=save_after, always=True, write=write)
 
     # ロード・新規開始・世界の組み立ての前後はローダの窓口 `loads` から呼ばれる（TECH.md §3.3.21）。
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "407_npc_starting_equipment"
 
     def world_init_begin(call):
         """ロードと新規開始。LLM待ちの仕事と、保存されなかった印を捨てる。"""

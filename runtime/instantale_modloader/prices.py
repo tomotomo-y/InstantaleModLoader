@@ -8,6 +8,7 @@ MOD どうしは import しない（TECH.md §3.2.3）ので、両者はここ�
 
     値段を変える側      prices.declare(prices.INN_ROOM, fn, owner="315_…")
     値段を知りたい側    price = prices.inn_room(app, quality)   # int か None
+    呼び名を知りたい側  name = prices.inn_room_name(app, quality)   # str か None
 
 **既定はゲーム自身の値**で、変える MOD が入っていなければそれが答えになる。
 置く側は「答えを返す関数」を置く（値ではない。設定で変わるうえ、
@@ -27,10 +28,15 @@ import threading
 import weakref
 
 from . import durations
+from . import frames as _frames
+from . import i18n
 from . import items as _items
 from . import loads
 from . import log_exc
 from . import state
+
+#: 画面の文の訳（ローダの表 `lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 
 #: 関所を立てた行を最後に書いた中身。同じなら繰り返さない。
@@ -50,6 +56,10 @@ INN_ROOM = "inn_room"
 #: GAME.md §2.17）。**観測できたものだけ置く**。
 GAME_ROOM_PRICES = {"kennel": 0, "bunk": 10, "private_room": 100,
                     "luxury_suite": 1000}
+#: 素のゲームの部屋の呼び名（`quality` の実値 → 名前。部屋選びのボタン。GAME.md §2.17）。
+#: MOD が読み、ゲームの名前との比較にも使うデータなので原文のまま持つ。訳は画面に出す所だけ（`_shown_room_name`）。
+GAME_ROOM_NAMES = {"kennel": i18n.mark("犬小屋"), "bunk": i18n.mark("簡易寝台"), "private_room": i18n.mark("個室"),
+                   "luxury_suite": i18n.mark("高級個室")}
 
 
 def declare(kind, fn, owner="", write=None):
@@ -83,6 +93,34 @@ def inn_room_base(app, quality, write=None):
                   "using the game's own value".format(source_of(INN_ROOM), price))
         return _game_price_of(quality)
     return max(0, int(price))
+
+
+def inn_room_name(app, quality, write=None, lang=None):
+    """宿屋の部屋の呼び名。**分からなければ None**。
+
+    `declare(INN_ROOM, …)` の答えの `"name"`（`315_vacation_custom` で変えた名前）か、無ければゲームの名前。
+    部屋の名前を文に書く MOD が、名前を変える MOD と食い違わないように読む口。
+
+    `lang` を省けば、ゲームの名前は日本語の原文（前と同じ）。言語コードを渡すと、ゲームの名前をその言語の形にする
+    （ローダの表 `lang/<言語>.json`。部屋のボタンと同じ綴り）。その言語の表に無ければ英語の形
+    （`t(原文, _lang=…)` と同じ落とし先。TECH.md §3.3.4・§5.17）。
+    `315_` などが付けた名前は、どの言語でも答えのまま返す。
+    """
+    answer = durations.ask(INN_ROOM, app, write=write, quality=quality)
+    name = answer.get("name") if isinstance(answer, dict) else None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    canon = canonical_quality(quality)
+    name = GAME_ROOM_NAMES.get(canon) if canon is not None else None
+    return _room_name_in(name, lang) if name is not None and lang else name
+
+
+def _room_name_in(name, lang):
+    """ゲームの部屋の名前（原文）の、言語 `lang` の形。ローダの表のその言語の行に無ければ英語の形、それも無ければ原文。
+
+    前の版は表に無い言語で日本語の原文を返していた。表に無い言語は英語に落とす決まり（TECH.md §5.17）に揃えた。
+    """
+    return t.lookup(name, lang)
 
 
 def inn_room(app, quality, write=None):
@@ -123,14 +161,15 @@ def inn_room(app, quality, write=None):
 # 表示も額も全部ゲームのまま（表示だけ変わる食い違いを作らない）。
 
 #: 素のゲームの部屋の呼び名（`quality` の実値 → 名前。実測。GAME.md §2.17）。
-GAME_ROOM_NAMES = {"kennel": "犬小屋", "bunk": "簡易寝台", "private_room": "個室",
-                   "luxury_suite": "高級個室"}
+GAME_ROOM_NAMES = {"kennel": i18n.mark("犬小屋"), "bunk": i18n.mark("簡易寝台"), "private_room": i18n.mark("個室"),
+                   "luxury_suite": i18n.mark("高級個室")}
 
 #: 部屋のボタンの既定の形（ゲーム自身の書式。通貨の表記は `ui.fill_template` が今のものへ直す）。
-ROOM_LABEL = "{name}({price}G)"
+#: 値は答えの `label` との比較にも使うので原文のまま。訳はボタンを書く所だけ（`_room_text`）。
+ROOM_LABEL = i18n.mark("{name}({price}G)")
 
 #: 手持ちが宿代に足りないときの一言（ゲーム画面の文。`315_` の版と同じ）。
-INN_REFUSE_TEXT = "（{name}の宿代{price}Gに足りない ― 手持ち{gold}G）"
+INN_REFUSE_TEXT = i18n.mark("（{name}の宿代{price}Gに足りない ― 手持ち{gold}G）")
 
 INN_START = "VacationStartManager"
 _INN_ATTR = "_instantale_inn_prices"
@@ -139,12 +178,8 @@ _INN_OWNER = "prices:inn"
 
 
 def _inn_store():
-    found = getattr(sys, _INN_ATTR, None)
-    if not isinstance(found, dict) or not isinstance(found.get("adjust"), list):
-        found = {"adjust": [], "observed": {}, "ours": set(), "unknown": set(),
-                 "write": None, "generation": None, "installed": False}
-        setattr(sys, _INN_ATTR, found)
-    return found
+    return state.process_store(_INN_ATTR, {"adjust": [], "observed": {}, "ours": set(), "unknown": set(),
+                                           "write": None, "generation": None, "installed": False})
 
 
 def adjust_inn(owner, fn, write=None):
@@ -249,7 +284,36 @@ def _room_answer(app, quality, write=None):
 
 
 def _game_label(ui, canon, price):
-    return ui.rewrite_coins("{}({}G)".format(GAME_ROOM_NAMES[canon], price))
+    """素のゲームの部屋のボタンの字（今の言語）。英語表示では、ゲームが自分で書くのと同じ訳の字にした。"""
+    return ui.rewrite_coins(i18n.game("{}({}G)".format(GAME_ROOM_NAMES[canon], price)))
+
+
+def _game_label_forms(ui, canon, price):
+    """ゲームの部屋のボタンの字の、原文とゲームの訳の全部（照合用）。英語表示ではボタンに訳した字が入っている。"""
+    raw = "{}({}G)".format(GAME_ROOM_NAMES[canon], price)
+    forms = set()
+    for form in (raw,) + tuple(i18n.game_forms(raw)):
+        forms.add(form)
+        forms.add(ui.rewrite_coins(form))
+    return forms
+
+
+def _shown_room_name(name):
+    """部屋の呼び名の画面の形。素のゲームの呼び名ならローダの表で引く（ゲームの英語の部屋の名前に揃えてある）。
+
+    MOD が付けた呼び名はそのまま出す。答えの `name` はゲームの名前との比較に使うので、ここでだけ訳す。
+    """
+    return t(name) if name in GAME_ROOM_NAMES.values() else name
+
+
+def _room_text(ui, answer):
+    """部屋のボタンに書く文言（今の言語）。既定の形（`ROOM_LABEL`）なら形も訳す。
+
+    ゲームの訳の表は素の額の4件（`簡易寝台(10G)` など）しか持たないので、額を変えたボタンはここで訳しておく。
+    """
+    label = answer["label"]
+    template = t(ROOM_LABEL) if label == ROOM_LABEL else label
+    return ui.fill_template(template, name=_shown_room_name(answer["name"]), price=answer["price"])
 
 
 def _relabel_room(ui, app, entry, write):
@@ -280,9 +344,8 @@ def _relabel_room(ui, app, entry, write):
         # （VERIFICATION.md §3.97「宿代」）。
         from . import choices as _choices
         answer = _room_answer(app, quality)
-        ours_now = answer is not None and old == ui.fill_template(
-            answer["label"], name=answer["name"], price=answer["price"])
-        if old == _game_label(ui, canon, price) and not ours_now \
+        ours_now = answer is not None and old == _room_text(ui, answer)
+        if old in _game_label_forms(ui, canon, price) and not ours_now \
                 and not _choices.from_save() \
                 and store["observed"].get(quality) != price:
             store["observed"][quality] = price
@@ -294,12 +357,12 @@ def _relabel_room(ui, app, entry, write):
     canon = canonical_quality(quality)
     if answer["price"] == answer["game_price"] and answer["name"] == answer["game_name"]:
         plain = _game_label(ui, canon, answer["game_price"])
-        if old != plain and ui.parse_coin(old) is not None:
+        if old not in _game_label_forms(ui, canon, answer["game_price"]) and ui.parse_coin(old) is not None:
             entry["text"] = plain
             if write:
                 write("label: {!r} -> {!r} ({}; back to the game's own)".format(old, plain, canon))
         return
-    new = ui.fill_template(answer["label"], name=answer["name"], price=answer["price"])
+    new = _room_text(ui, answer)
     if new != old:
         entry["text"] = new
         store["ours"].add(new)
@@ -347,7 +410,7 @@ def install_inn(ctx, write=None):
             gold = _ui.gold_of(app)
             if gold is not None and gold < answer["price"]:
                 log("refused: {} price {} > gold {}".format(argv[1], answer["price"], gold))
-                screen.say(app, _ui.fill_template(INN_REFUSE_TEXT, name=answer["name"],
+                screen.say(app, _ui.fill_template(t(INN_REFUSE_TEXT), name=_shown_room_name(answer["name"]),
                                                   price=answer["price"], gold=gold))
                 return True
         except Exception:
@@ -451,9 +514,21 @@ def install_inn(ctx, write=None):
 
 #: 値段の鍵。ゲームが持ち主に応じて付け替える（GAME.md §2.13.2）。
 #: **鍵は新設しない。** 既にある鍵の値だけを書き換える。
+#: 値は原文で、品の鍵は `items.attr_key` で品に在る綴り（英語の世界の `Buy Price` など）を引く（TECH.md §5.9）。
+#: 式・段・台帳・値切りの固定は原文の鍵で受け渡す。
 BUY = "買価"
 SELL = "売価"
 ITEM_PRICE_KEYS = (BUY, SELL)
+
+
+def _price_keys(attributes):
+    """品に在る値段の鍵 `[(原文の鍵, 品の綴り), ...]`（`ITEM_PRICE_KEYS` の順）。"""
+    found = []
+    for key in ITEM_PRICE_KEYS:
+        actual = _items.attr_key(attributes, key)
+        if actual is not None:
+            found.append((key, actual))
+    return found
 
 #: ゲームが1品の値段を書く地点。`orig` の**後**で通る（直後の額が素の額）。
 GAME_WRITE_TARGETS = (
@@ -603,7 +678,11 @@ class _Ledger:
 
 
 def _item_registry():
-    """`{"base": (持ち主, 関数, on_sight, write), "adjust": [...], "ledger": _Ledger}`。"""
+    """`{"base": (持ち主, 関数, on_sight, write), "adjust": [...], "ledger": _Ledger}`。
+
+    `state.process_store` にしないのは、前の世代の台帳の中身を引き継ぐ処理（下）を持つのと、
+    値段を引くたびに呼ばれるので、既定の台帳（弱参照の辞書）を毎回作りたくないため。
+    """
     found = getattr(sys, _ITEM_ATTR, None)
     if not isinstance(found, dict) or not isinstance(found.get("adjust"), list):
         found = {"base": None, "adjust": [], "ledger": _Ledger()}
@@ -646,7 +725,7 @@ def declare_base(owner, fn, on_sight=True, write=None):
     return before
 
 
-def adjust(owner, fn, temporary=False, write=None):
+def adjust(owner, fn, temporary=False, write=None, note=None):
     """組まれた額へ乗せる段を足す。**同じ持ち主は1枚まで**（再注入で重ねない）。
 
     `fn(item, key, price)` は新しい額か、**触らないなら None** を返す。
@@ -654,15 +733,25 @@ def adjust(owner, fn, temporary=False, write=None):
 
     `temporary` が真なら、保存の直前にこの段を外した額を書く
     （その土地でだけ効く倍率のように、セーブへ焼き付けてはいけない段）。
+
+    `note(item, key)` は、この段が動かした額を画面の内訳（`breakdown`）に出すときの
+    `(見出し, 理由)`。理由が無ければ空文字。画面の言語の文を返す。省けば持ち主の名前が出る（1.25.0）。
     """
     if not callable(fn):
         raise TypeError("adjust() needs a callable, got {!r}".format(type(fn)))
+    if note is not None and not callable(note):
+        raise TypeError("adjust() needs a callable note, got {!r}".format(type(note)))
     name = str(owner or "")
     with _LOCK:
         registry = _item_registry()
         layers = registry["adjust"]
         layers[:] = [layer for layer in layers if layer[0] != name]
         layers.append((name, fn, bool(temporary), write))
+        notes = registry.setdefault("notes", {})
+        if note is None:
+            notes.pop(name, None)
+        else:
+            notes[name] = note
     # apply のたびに段を置き直すので、同じ持ち主・同じ種類なら書かない（注入1回に1度）。
     if write and _adjust_written.get(name) != bool(temporary):
         _adjust_written[name] = bool(temporary)
@@ -693,6 +782,7 @@ def forget_item_prices(owner, write=None):
         if any(layer[0] == name for layer in layers):
             layers[:] = [layer for layer in layers if layer[0] != name]
             gone.append("item_price_adjust")
+        (registry.get("notes") or {}).pop(name, None)
     if write and gone:
         write("prices: {!r} no longer decides {}".format(name, gone))
     return gone
@@ -867,10 +957,10 @@ def _catch_haggle(item, attributes, known, events):
         return
     before = entry[1]
     written = (known or {}).get("written") or {}
-    for key in ITEM_PRICE_KEYS:
-        if key not in attributes or before.get(key) is None:
+    for key, actual in _price_keys(attributes):
+        if before.get(key) is None:
             continue
-        current = _price_number(attributes.get(key))
+        current = _price_number(attributes.get(actual))
         if current is None or abs(current - before[key]) < 0.5:
             continue
         mine = written.get(key)
@@ -892,14 +982,14 @@ def _pinned(item, attributes, events):
         return {}
     key = entry.get("key")
     price = _price_number(entry.get("price"))
-    current = (_price_number(attributes.get(key))
-               if key in ITEM_PRICE_KEYS and key in attributes else None)
+    actual = _items.attr_key(attributes, key) if key in ITEM_PRICE_KEYS else None
+    current = _price_number(attributes.get(actual)) if actual is not None else None
     if price is not None and current is not None and abs(current - price) < 0.5:
         return {key: price}
     items.pop(ident, None)
     pins["dirty"] = True
     events.append("prices: the haggled price of {} was released ({} is now {}; {})".format(
-        _name_of(item), key, attributes.get(key) if key in attributes else "gone", ident))
+        _name_of(item), key, attributes.get(actual) if actual is not None else "gone", ident))
     return {}
 
 
@@ -934,8 +1024,8 @@ def _haggle_begin(app):
             if id(item) in before:
                 continue
             _field, attributes = read_item(item)
-            values = {key: _price_number(attributes.get(key))
-                      for key in ITEM_PRICE_KEYS if key in attributes}
+            values = {key: _price_number(attributes.get(actual))
+                      for key, actual in _price_keys(attributes)}
             if values:
                 before[id(item)] = (item, values)
         registry["haggle"] = {"before": before, "app": app}
@@ -1012,17 +1102,15 @@ def _axis_prices(item, attributes, registry, ledger, from_game, write):
         if isinstance(built, dict):
             axis = built.get("axis")
             return ({key: _price_number(built.get(key))
-                     for key in ITEM_PRICE_KEYS if key in attributes},
+                     for key, _actual in _price_keys(attributes)},
                     axis if isinstance(axis, str) else "base")
 
     known = ledger.get(item)
     if not isinstance(known, dict):
         known = {"game": {}, "written": {}}
     game, written = known["game"], known["written"]
-    for key in ITEM_PRICE_KEYS:
-        if key not in attributes:
-            continue
-        current = _price_number(attributes.get(key))
+    for key, actual in _price_keys(attributes):
+        current = _price_number(attributes.get(actual))
         if current is None:
             continue
         mine = written.get(key)
@@ -1071,9 +1159,7 @@ def _apply_one(item, why, from_game, temporary=True):
         if not isinstance(known, dict):
             known = {"game": {}, "written": {}}
         changed = 0
-        for key in ITEM_PRICE_KEYS:
-            if key not in attributes:
-                continue
+        for key, actual in _price_keys(attributes):
             if key in pinned:
                 known["written"][key] = float(pinned[key])
                 continue
@@ -1094,13 +1180,13 @@ def _apply_one(item, why, from_game, temporary=True):
             if final < 0:
                 continue
             known["written"][key] = float(final)
-            current = _price_number(attributes.get(key))
+            current = _price_number(attributes.get(actual))
             if current is not None and abs(current - final) < 0.5:
                 continue
             notes.append("{} {} {}: {} -> {}  [{}{}]".format(
-                why, key, _name_of(item), attributes.get(key), final, axis,
+                why, actual, _name_of(item), attributes.get(actual), final, axis,
                 "".join(" +" + owner for owner in applied)))
-            attributes[key] = final
+            attributes[actual] = final
             changed += 1
         ledger.put(item, known, write=write)
     # 記録は錠を放してから。ログの書き込みで保存側を待たせない。
@@ -1147,6 +1233,60 @@ def refresh(why="refresh"):
     return _rewrite_touched(temporary=True, why=why)
 
 
+def breakdown(item, key):
+    """その品の額の内訳。売買の画面を作る MOD が読む（1.25.0）。額は書き換えない。
+
+        {"base": 段を乗せる前の額, "steps": [{"owner", "label", "detail", "before", "after"}, …],
+         "price": 今の額, "haggled": 値切りで決まった額か}
+
+    `steps` には額を動かした段だけが、通した順に入る。`label` / `detail` は `adjust(note=)` の答え
+    （無ければ持ち主の名前と空文字）。値切りで決まった額の品は段を通さないので `steps` は空。
+    品がその鍵の額を持たなければ None。
+    """
+    _field, attributes = read_item(item)
+    actual = _items.attr_key(attributes, key) if key in ITEM_PRICE_KEYS else None
+    current = _price_number(attributes.get(actual)) if actual is not None else None
+    if current is None:
+        return None
+    with _LOCK:
+        registry = _item_registry()
+        pin = _price_number(haggled(item).get(key))
+        if pin is not None and abs(pin - current) < 0.5:
+            return {"base": int(round(current)), "steps": [], "price": int(round(current)), "haggled": True}
+        if registry.get("base") is None and not registry["adjust"]:
+            return {"base": int(round(current)), "steps": [], "price": int(round(current)), "haggled": False}
+        axis, _name = _axis_prices(item, attributes, registry, registry["ledger"], False, None)
+        layers = _layers(registry, True)
+        notes = dict(registry.get("notes") or {})
+    price = axis.get(key)
+    if price is None:
+        price = current
+    out = {"base": int(round(price)), "steps": [], "price": int(round(current)), "haggled": False}
+    for owner, fn, _temp, _w in layers:
+        try:
+            got = _price_number(fn(item, key, price))
+        except Exception:
+            log_exc("prices: the adjust from {!r} failed".format(owner))
+            continue
+        if got is None or int(round(got)) == int(round(price)):
+            price = price if got is None else got
+            continue
+        label, detail = owner, ""
+        if owner in notes:
+            try:
+                said = notes[owner](item, key)
+                if isinstance(said, str):
+                    said = (said, "")
+                if said:
+                    label, detail = str(said[0] or owner), str(said[1] or "")
+            except Exception:
+                log_exc("prices: the note from {!r} failed".format(owner))
+        out["steps"].append({"owner": owner, "label": label, "detail": detail,
+                             "before": int(round(price)), "after": int(round(got))})
+        price = got
+    return out
+
+
 def item_gate():
     """関所の状態。`{"generation", "targets"}` か、立っていなければ None。"""
     done = getattr(sys, _ITEM_GATE_ATTR, None)
@@ -1178,7 +1318,17 @@ def install(ctx, write=None):
         with _LOCK:
             _load_pins(key)
 
+    def new_game_before(call):
+        """新しい主人公を始める前に、前の周回の固定を書かずに捨てる。
+
+        控えのファイルはローダが退避する（`state.retire_world`）。同じ名前で作り直すと周回の鍵が同じになり、
+        `_load_pins` はメモリの固定をそのまま使い、次の保存で前の周回の値を書き戻す作りになっていた。
+        """
+        with _LOCK:
+            _item_registry()["pins"] = {"key": None, "bucket": None, "items": {}, "dirty": False}
+
     loads.on(_HAGGLE_OWNER, ctx, (loads.WORLD,), before=world_before, write=write)
+    loads.on(_HAGGLE_OWNER + ":new_game", ctx, (loads.NEW_GAME,), before=new_game_before, write=write)
     generation = getattr(ctx, "generation", None)
     done = item_gate()
     if done is not None and done.get("generation") == generation:
@@ -1211,7 +1361,9 @@ def install(ctx, write=None):
 
     for target, why in TRADE_TARGETS:
         def traded(orig, self, *args, _why=why, **kwargs):
-            item = args[0] if args else next(iter(kwargs.values()), None)
+            # 品は名前で引く（署名は `buy_item(self, item_instance)`。out/recon/targets.txt）。
+            # キーワードの並びで品でない引数を拾わない
+            item = _frames.arg(args, kwargs, "item_instance", 0)
             result = orig(self, *args, **kwargs)
             _apply_one(item, _why, from_game=True)
             return result

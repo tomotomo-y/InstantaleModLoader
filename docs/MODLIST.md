@@ -8,9 +8,9 @@
 手で書き換えても次の生成で消える。
 直す先は各 MOD の `mod.json` か MODS.md の見出し。
 
-同梱 156 本（基盤 2 / 修正 56 / 追加 52 / 計測 46）。
+同梱 175 本（基盤 2 / 修正 59 / 追加 62 / 計測 52）。
 うち 22 本は外部の MOD 作者からの提供（下の「提供を受けた MOD」）。
-ほかに 3 本は自作だが、外部からの提案を取り込んでいる（下の「提案を取り込んだ MOD」）。
+ほかに 4 本は自作だが、外部からの提案を取り込んでいる（下の「提案を取り込んだ MOD」）。
 
 並びはフォルダ名順。
 適用順はこれとは別で、GUI の `順` 列（`load_order.json`）が持つ。
@@ -37,7 +37,7 @@
 
 ---
 
-## 修正（56本）
+## 修正（59本）
 
 ゲームのバグ・不便を直す。
 
@@ -74,21 +74,20 @@
 | [`123_fix_new_character_level`](MODS.md#123_fix_new_character_level-新規キャラがレベル60で始まるのを直す) | 新規キャラをレベル1で始める | 新規キャラがレベル60で始まるのを直す | 1 | 取込済 main_025 |
 | [`124_ui_craft_window_fit`](MODS.md#124_ui_craft_window_fit-クラフト画面の枠の重なりを直す) | クラフト画面の枠の重なりを直す | クラフト画面の枠の重なりを直す | 3 |  |
 | [`125_balance_charisma_impression`](MODS.md#125_balance_charisma_impression-魅力だけで全員に好かれるのを直す) | 魅力だけで全員に好かれるのを直す | 魅力だけで全員に好かれるのを直す | 3 |  |
-| [`126_ui_title_version`](MODS.md#126_ui_title_version-タイトル画面にローダの版を出す) | タイトル画面にローダの版を出す | タイトル画面にローダの版を出す | 4 |  |
 | [`127_llm_response_speed`](MODS.md#127_llm_response_speed-ローカル-llm-の応答を速くする) | ローカルLLMの応答を速くする | ローカル LLM の応答を速くする | 6 |  |
-| [`128_item_image_variety`](MODS.md#128_item_image_variety-アイテム画像を似た候補から散らして選び素材に無い武器防具服消耗品の絵を足す) | アイテム画像の拡充 | アイテム画像を似た候補から散らして選び、素材に無い武器・防具・服・消耗品の絵を足す | 65 |  |
+| [`128_item_image_variety`](MODS.md#128_item_image_variety-アイテム画像を似た候補から散らして選び素材に無い武器防具服消耗品の絵を足し素の絵を描き直した絵で見せる) | アイテム画像の拡充 | アイテム画像を似た候補から散らして選び、素材に無い武器・防具・服・消耗品の絵を足し、素の絵を描き直した絵で見せる | 77 |  |
 | [`129_balance_item_price`](MODS.md#129_balance_item_price-アイテムの値段を付け直す) | アイテムの値付けの調整 | アイテムの値段を付け直す | 19 |  |
 | [`130_currency_unit`](MODS.md#130_currency_unit-通貨の呼び名と所持金の表示を変える) | 通貨の表記を変更する | 通貨の呼び名と所持金の表示を変える | 4 |  |
-| [`131_sharp_portrait`](MODS.md#131_sharp_portrait-立ち絵敵背景の縮小と減色を通さず背景抜きと顔の検出を確かにする) | 立ち絵・敵・背景の高画質化、背景抜きと顔認識の精度向上 | 立ち絵・敵・背景の縮小と減色を通さず、背景抜きと顔の検出を確かにする | 8 |  |
+| [`131_sharp_portrait`](MODS.md#131_sharp_portrait-立ち絵敵背景の縮小と減色を通さず背景抜きと顔の検出を確かにする) | 立ち絵・敵・背景の高画質化、背景抜きと顔認識の精度向上 | 立ち絵・敵・背景の縮小と減色を通さず、背景抜きと顔の検出を確かにする | 10 |  |
 | [`132_npc_variety`](MODS.md#132_npc_variety-npc-の外見性格経歴に種を渡す) | NPC の外見・性格・経歴の多様化 | NPC の外見・性格・経歴に種を渡す | 7 |  |
 | [`133_ui_area_difficulty`](MODS.md#133_ui_area_difficulty-移動先に適正レベル帯を出す) | 移動先の適正レベル帯の表示 | 移動先に適正レベル帯を出す | 9 |  |
 | [`134_balance_item_effects`](MODS.md#134_balance_item_effects-アイテムの効果を分類ごとに作り直す) | アイテム効果の調整 | アイテムの効果を分類ごとに作り直す | 18 |  |
 | [`135_fix_inn_button_order`](MODS.md#135_fix_inn_button_order-宿屋の選択肢を他の施設と同じ順にする) | 宿屋の選択肢を他の施設と同じ順にする | 宿屋の選択肢を他の施設と同じ順にする | - |  |
-| [`136_cloud_model_override`](MODS.md#136_cloud_model_override-クラウドのモデルを差し替える) | クラウドモデルの差し替え | クラウドのモデルを差し替える | 10 |  |
+| [`136_cloud_model_override`](MODS.md#136_cloud_model_override-クラウドのモデルを差し替える) | クラウドモデルの差し替え | クラウドのモデルを差し替える | 14 |  |
 | [`137_fix_npc_skill_uses`](MODS.md#137_fix_npc_skill_uses-仲間と敵は使い切ったスキルと効果中の強化弱体を使わず宿で休むと回数が戻る) | 仲間と敵は使い切ったスキルと効果中の強化・弱体を使わず、宿で休むと回数が戻る | 仲間と敵は使い切ったスキルと効果中の強化・弱体を使わず、宿で休むと回数が戻る | - |  |
 | [`138_fix_character_image_refresh`](MODS.md#138_fix_character_image_refresh-再生成した立ち絵と顔がその場で表示に反映される) | 再生成した立ち絵と顔がその場で表示に反映される | 再生成した立ち絵と顔がその場で表示に反映される | - |  |
 | [`139_fix_quest_generation_runaway`](MODS.md#139_fix_quest_generation_runaway-依頼の生成が終わらずに失敗するのを直す) | 依頼の生成で敵が増え続ける件の修正 | 依頼の生成が終わらずに失敗するのを直す | 1 |  |
-| [`140_fix_busy_dots_speed`](MODS.md#140_fix_busy_dots_speed-待機表示のを普段の速さで流す) | 待機表示の「…」を普段の速さで流す | 待機表示の「…」を普段の速さで流す | - |  |
+| [`140_fix_busy_dots_speed`](MODS.md#140_fix_busy_dots_speed-待機表示のを普段の速さで流す) | 待機表示の「…」を普段の速さで流す | 待機表示の「…」を普段の速さで流す | - | 取込済 152_fix_small_bugs |
 | [`141_ui_free_input_echo`](MODS.md#141_ui_free_input_echo-会話の外で送った文も本文に残す) | 会話の外で送った文も本文に残す | 会話の外で送った文も本文に残す | - |  |
 | [`142_balance_quest_stamina`](MODS.md#142_balance_quest_stamina-依頼のクリアで減るスタミナを難易度と被弾で変える) | 依頼のクリアで減るスタミナを難易度と被弾で変える | 依頼のクリアで減るスタミナを難易度と被弾で変える | 7 |  |
 | [`143_fix_random_character`](MODS.md#143_fix_random_character-ランダムで作るキャラを世界観に合わせ作りもばらつかせる) | ランダムで作るキャラを世界観に合わせ、作りもばらつかせる | ランダムで作るキャラを世界観に合わせ、作りもばらつかせる | 6 |  |
@@ -96,13 +95,17 @@
 | [`145_fix_world_overview`](MODS.md#145_fix_world_overview-入力した世界の概要をそのまま使う) | 入力した世界の概要をそのまま使う | 入力した世界の概要をそのまま使う | 1 |  |
 | [`146_fix_save_only_entities`](MODS.md#146_fix_save_only_entities-セーブにしか無い施設人物で落ちるのを直す) | セーブにしか無い施設・人物で落ちるのを直す | セーブにしか無い施設・人物で落ちるのを直す | 1 |  |
 | [`147_fix_party_flee`](MODS.md#147_fix_party_flee-主人公が逃げると仲間も一緒に戦闘から逃げる) | 主人公が逃げると仲間も一緒に戦闘から逃げる | 主人公が逃げると仲間も一緒に戦闘から逃げる | - |  |
-| [`148_fix_enemy_panel_crash`](MODS.md#148_fix_enemy_panel_crash-戦闘中に持ち物を開いてもゲームが落ちない) | 戦闘中に持ち物を開いてもゲームが落ちない | 戦闘中に持ち物を開いてもゲームが落ちない | - |  |
-| [`406_user_role_fix`](MODS.md#406_user_role_fix-クラウド-api-の-geminiclaude-でuser-role-の無い依頼が返らない断られるのを防ぐ) | Gemini・Claudeの無応答の防止 | クラウド API の Gemini・Claude で、user role の無い依頼が返らない・断られるのを防ぐ | - |  |
+| [`148_fix_enemy_panel_crash`](MODS.md#148_fix_enemy_panel_crash-戦闘中に持ち物を開いてもゲームが落ちない) | 戦闘中に持ち物を開いてもゲームが落ちない | 戦闘中に持ち物を開いてもゲームが落ちない | - | 取込済 152_fix_small_bugs |
+| [`149_fix_injury_after_load`](MODS.md#149_fix_injury_after_load-セーブを読み込んだ後も怪我が能力値に効き続ける) | セーブを読み込んだ後も怪我が能力値に効き続ける | セーブを読み込んだ後も怪我が能力値に効き続ける | - | 取込済 152_fix_small_bugs |
+| [`150_fix_companion_relationship`](MODS.md#150_fix_companion_relationship-好感度50以上の同行者は宿で交流すると仲間になる) | 好感度50以上の同行者は宿で交流すると仲間になる | 好感度50以上の同行者は宿で交流すると仲間になる | - |  |
+| [`151_fix_language_gaps`](MODS.md#151_fix_language_gaps-外国語表示の不具合と翻訳漏れの修正) | 外国語表示の不具合と翻訳漏れの修正 | 外国語表示の不具合と翻訳漏れの修正 | - |  |
+| [`152_fix_small_bugs`](MODS.md#152_fix_small_bugs-ゲーム本体の細かい不具合をまとめて直す) | ゲーム本体の細かい不具合をまとめて直す | ゲーム本体の細かい不具合をまとめて直す | - |  |
+| [`406_user_role_fix`](MODS.md#406_user_role_fix-クラウド-api-の-geminiclaude-でuser-role-の無い依頼が返らない断られるのを防ぐ) | Gemini・Claudeの無応答の防止 | クラウド API の Gemini・Claude で、user role の無い依頼が返らない・断られるのを防ぐ | - | 取込済 136_cloud_model_override |
 | [`409_fix_crafted_item_type`](MODS.md#409_fix_crafted_item_type-右クリックに消費が出ない飲食物薬を使えるようにする) | 右クリックに「消費」が出ない飲食物・薬を使えるようにする | 右クリックに「消費」が出ない飲食物・薬を使えるようにする | 1 |  |
 
 ---
 
-## 追加（52本）
+## 追加（62本）
 
 ゲームに無かった遊びを足す。
 
@@ -110,25 +113,25 @@
 |---|---|---|---|---|
 | [`1308_companion_travel`](MODS.md#1308_companion_travel-npcを連れて歩ける) | NPCを連れて歩く | NPCを連れて歩ける | 5 |  |
 | [`300_event_facility_arrival`](MODS.md#300_event_facility_arrival-施設でnpcから話しかけてくる) | 施設でNPCが話しかける | 施設でNPCから話しかけてくる | 13 |  |
-| [`301_quest_from_conversation`](MODS.md#301_quest_from_conversation-会話から依頼を受けられる) | 会話から依頼を受ける | 会話から依頼を受けられる | 12 |  |
-| [`302_leave_party_in_conversation`](MODS.md#302_leave_party_in_conversation-会話から仲間と別れられる) | 会話で仲間と別れる | 会話から仲間と別れられる | 1 |  |
-| [`303_quest_end_party_to_guild`](MODS.md#303_quest_end_party_to_guild-解散した仲間を町のギルドに残す) | 解散した仲間をいまの町に残す | 解散した仲間を町のギルドに残す | 2 |  |
-| [`304_quest_end_keep_party`](MODS.md#304_quest_end_keep_party-クエストをクリアしても解散しない) | クエスト後も解散しない | クエストをクリアしても解散しない | 2 |  |
+| [`301_quest_from_conversation`](MODS.md#301_quest_from_conversation-会話から依頼を受けられる) | 会話から依頼を受ける | 会話から依頼を受けられる | 11 |  |
+| [`302_leave_party_in_conversation`](MODS.md#302_leave_party_in_conversation-会話から仲間と別れられる) | 会話で仲間と別れる | 会話から仲間と別れられる | 1 | 取込済 348_party_departure |
+| [`303_quest_end_party_to_guild`](MODS.md#303_quest_end_party_to_guild-解散した仲間を町のギルドに残す) | 解散した仲間をいまの町に残す | 解散した仲間を町のギルドに残す | 2 | 取込済 348_party_departure |
+| [`304_quest_end_keep_party`](MODS.md#304_quest_end_keep_party-クエストをクリアしても解散しない) | クエスト後も解散しない | クエストをクリアしても解散しない | 2 | 取込済 348_party_departure |
 | [`306_party_train_exp`](MODS.md#306_party_train_exp-宿屋の訓練で仲間も育つ) | 仲間も訓練で育つ | 宿屋の訓練で仲間も育つ | 6 |  |
 | [`307_area_move_dungeon`](MODS.md#307_area_move_dungeon-第3の移動手段危険な道を行くを足す) | ダンジョン経由のエリア移動 | 第3の移動手段「危険な道を行く」を足す | 8 |  |
 | [`308_battle_damage_display`](MODS.md#308_battle_damage_display-戦闘のダメージ表示) | 戦闘のダメージ表示 | 戦闘のダメージ表示 | 8 |  |
-| [`309_office_pardon`](MODS.md#309_office_pardon-役場で罰金を納めて手配を解く) | 役場で手配を解く | 役場で罰金を納めて手配を解く | 4 |  |
+| [`309_office_pardon`](MODS.md#309_office_pardon-役場で罰金を納めて手配を解く) | 役場で手配を解く | 役場で罰金を納めて手配を解く | 4 | 取込済 336_crime_overhaul |
 | [`311_npc_profile_memory`](MODS.md#311_npc_profile_memory-npcが会話の内容を覚える) | NPCが会話を覚える | NPCが会話の内容を覚える | 5 |  |
 | [`312_shop_restock`](MODS.md#312_shop_restock-日数経過で店の在庫を更新) | 店の品揃えの入れ替え | 日数経過で店の在庫を更新 | 4 |  |
 | [`313_event_ability_check`](MODS.md#313_event_ability_check-行動の成否判定に能力値を効かせる) | 行動判定に能力値を効かせる | 行動の成否判定に能力値を効かせる | 9 |  |
 | [`314_area_move_custom`](MODS.md#314_area_move_custom-エリア移動の日数料金文言を変える) | 街移動のカスタマイズ | エリア移動の日数・料金・文言を変える | 16 |  |
 | [`315_vacation_custom`](MODS.md#315_vacation_custom-宿の宿泊期間部屋宿代を変える) | 宿泊のカスタマイズ | 宿の宿泊期間・部屋・宿代を変える | 14 |  |
-| [`316_bounty_hunter`](MODS.md#316_bounty_hunter-手配されていると追手が来る) | 賞金稼ぎが襲ってくる | 手配されていると追手が来る | 17 |  |
-| [`317_reputation`](MODS.md#317_reputation-評判と二つ名) | 評判と二つ名 | 評判と二つ名 | 12 |  |
-| [`318_area_difficulty_growth`](MODS.md#318_area_difficulty_growth-土地が育つ依頼の難易度が上がる) | 依頼クリアで難易度上昇 | 土地が育つ（依頼の難易度が上がる） | 7 |  |
+| [`316_bounty_hunter`](MODS.md#316_bounty_hunter-手配されていると追手が来る) | 賞金稼ぎが襲ってくる | 手配されていると追手が来る | 17 | 取込済 336_crime_overhaul |
+| [`317_reputation`](MODS.md#317_reputation-評判と二つ名) | 評判と二つ名 | 評判と二つ名 | 11 |  |
+| [`318_area_difficulty_growth`](MODS.md#318_area_difficulty_growth-街ごとに依頼の難易度の範囲を決め片付けるたびに上げる) | 街ごとの依頼の難易度と上昇 | 街ごとに依頼の難易度の範囲を決め、片付けるたびに上げる | 8 |  |
 | [`319_battle_tactics`](MODS.md#319_battle_tactics-戦闘を複数手の駆け引きにする) | 戦闘の数値とバフ・デバフの作り直し | 戦闘を複数手の駆け引きにする | 18 |  |
 | [`320_guild_adventurer_recruit`](MODS.md#320_guild_adventurer_recruit-ギルドの冒険者の補充) | ギルドの冒険者の補充 | ギルドの冒険者の補充 | 2 |  |
-| [`321_area_chronicle`](MODS.md#321_area_chronicle-エリアの状況を更新依頼クリアで案内文が変わる) | 功績による土地の案内文の書き換え | エリアの状況を更新（依頼クリアで案内文が変わる） | 4 |  |
+| [`321_area_chronicle`](MODS.md#321_area_chronicle-エリアの状況を更新依頼クリアで案内文が変わる) | 功績による土地の案内文の書き換え | エリアの状況を更新（依頼クリアで案内文が変わる） | 3 |  |
 | [`322_battle_bgm`](MODS.md#322_battle_bgm-戦闘bgmを置いた曲から選んで鳴らす) | 戦闘BGMの選曲 | 戦闘BGMを置いた曲から選んで鳴らす | 2 |  |
 | [`323_npc_carryover`](MODS.md#323_npc_carryover-別の世界のnpcを連れてくる) | 別の世界のNPCを連れてくる | 別の世界のNPCを連れてくる | 4 |  |
 | [`324_place_bgm`](MODS.md#324_place_bgm-施設と土地のbgmを置いた曲から選んで鳴らす) | 街・施設BGMの選曲 | 施設と土地のBGMを置いた曲から選んで鳴らす | 4 |  |
@@ -143,14 +146,24 @@
 | [`333_equipment_slots`](MODS.md#333_equipment_slots-インベントリに装備枠を追加) | インベントリに装備枠を追加 | インベントリに装備枠を追加 | 4 |  |
 | [`334_colosseum_custom`](MODS.md#334_colosseum_custom-闘技場の相手の強さと懸賞金を決める) | 闘技場のカスタマイズ | 闘技場の相手の強さと懸賞金を決める | 13 |  |
 | [`335_player_portrait_regenerate`](MODS.md#335_player_portrait_regenerate-人物欄から主人公の立ち絵を描き直せる) | 人物欄から主人公の立ち絵を描き直せる | 人物欄から主人公の立ち絵を描き直せる | - |  |
-| [`336_crime_overhaul`](MODS.md#336_crime_overhaul-犯罪まわりの全面改修) | 犯罪まわりの全面改修 | 犯罪まわりの全面改修 | 80 |  |
+| [`336_crime_overhaul`](MODS.md#336_crime_overhaul-犯罪まわりの全面改修) | 犯罪まわりの全面改修 | 犯罪まわりの全面改修 | 103 |  |
 | [`337_conversation_affinity`](MODS.md#337_conversation_affinity-会話による好感度の変動) | 会話による好感度の変動 | 会話による好感度の変動 | 4 |  |
 | [`338_town_incidents`](MODS.md#338_town_incidents-街に盗賊や疫病などの困り事や祝祭や豊作などの良い出来事が起き日を追って移り変わる) | 街の出来事 | 街に盗賊や疫病などの困り事や、祝祭や豊作などの良い出来事が起き、日を追って移り変わる | 18 |  |
 | [`339_town_factions`](MODS.md#339_town_factions-勢力ごとに主人公の見られ方が変わりその勢力の-npc-の態度に表れる) | 街の勢力 | 勢力ごとに主人公の見られ方が変わり、その勢力の NPC の態度に表れる | 22 |  |
 | [`340_shop_lineup`](MODS.md#340_shop_lineup-宿屋と鍛冶屋でも売買でき店の種類ごとに品揃えの傾向が付く) | 宿屋と鍛冶屋でも売買でき、店の種類ごとに品揃えの傾向が付く | 宿屋と鍛冶屋でも売買でき、店の種類ごとに品揃えの傾向が付く | 1 |  |
 | [`341_shopkeeper_attitude`](MODS.md#341_shopkeeper_attitude-店主の人柄と主人公との関係で売買の値段が変わる) | 店主の人柄と主人公との関係で売買の値段が変わる | 店主の人柄と主人公との関係で売買の値段が変わる | 6 |  |
 | [`342_attack_animations`](MODS.md#342_attack_animations-攻撃の演出が武器と属性に合ったものになる) | 攻撃の演出が武器と属性に合ったものになる | 攻撃の演出が武器と属性に合ったものになる | 1 |  |
-| [`343_stable_diffusion`](MODS.md#343_stable_diffusion-stable-diffusion-の解像度サンプラーモデルプロンプトを差し替える) | Stable Diffusionの各種差し替え | Stable Diffusion の解像度・サンプラー・モデル・プロンプトを差し替える | 51 |  |
+| [`343_stable_diffusion`](MODS.md#343_stable_diffusion-stable-diffusion-の解像度サンプラーモデルプロンプトを差し替える) | Stable Diffusionの各種差し替え | Stable Diffusion の解像度・サンプラー・モデル・プロンプトを差し替える | 63 |  |
+| [`344_quest_return_days`](MODS.md#344_quest_return_days-依頼から帰還すると日付が進む) | 依頼から帰還すると日付が進む | 依頼から帰還すると日付が進む | 2 |  |
+| [`345_date_display`](MODS.md#345_date_display-現在地の下に日付を表示する) | 現在地の下に日付を表示する | 現在地の下に日付を表示する | 3 |  |
+| [`346_player_trait_effects`](MODS.md#346_player_trait_effects-主人公の特質を能力値戦闘店の値段に効かせる) | 主人公の特質を能力値・戦闘・店の値段に効かせる | 主人公の特質を能力値・戦闘・店の値段に効かせる | 8 |  |
+| [`347_conversation_expressions`](MODS.md#347_conversation_expressions-会話の相手の表情が台詞に合わせて変わる) | 会話の相手の表情が、台詞に合わせて変わる | 会話の相手の表情が、台詞に合わせて変わる | - |  |
+| [`348_party_departure`](MODS.md#348_party_departure-依頼後も仲間が残り会話で別れられる) | 依頼後も仲間が残り、会話で別れられる | 依頼後も仲間が残り、会話で別れられる | 6 |  |
+| [`349_labor_overhaul`](MODS.md#349_labor_overhaul-労働まわりの全面改修) | 労働まわりの全面改修 | 労働まわりの全面改修 | 66 |  |
+| [`350_body_augmentation`](MODS.md#350_body_augmentation-素材を体に組み込む人体改造) | 素材を体に組み込む人体改造 | 素材を体に組み込む人体改造 | 16 |  |
+| [`351_blacksmith_overhaul`](MODS.md#351_blacksmith_overhaul-鍛冶オーバーホール) | 鍛冶オーバーホール | 鍛冶オーバーホール | 10 |  |
+| [`352_craft_overhaul`](MODS.md#352_craft_overhaul-クラフトオーバーホール) | クラフトオーバーホール | クラフトオーバーホール | 4 |  |
+| [`353_unarmed_combat`](MODS.md#353_unarmed_combat-素手戦闘の拡張) | 素手戦闘の拡張 | 素手戦闘の拡張 | 2 |  |
 | [`401_battle_character_context`](MODS.md#401_battle_character_context-戦闘の審判へ同行者の人物と装備を見せる) | 戦闘の審判への仲間の情報補完 | 戦闘の審判へ同行者の人物と装備を見せる | - |  |
 | [`402_party_inventory_transfer`](MODS.md#402_party_inventory_transfer-仲間とアイテムを受け渡しできる) | 仲間とのアイテム受け渡し | 仲間とアイテムを受け渡しできる | - |  |
 | [`403_npc_social_memory`](MODS.md#403_npc_social_memory-npc同士がお互いを認知し関係を覚える) | NPC同士の認知と関係記憶 | NPC同士がお互いを認知し、関係を覚える | 5 |  |
@@ -163,7 +176,7 @@
 
 ---
 
-## 計測（46本）
+## 計測（52本）
 
 ゲームは変えない。`out\` にログを残すだけ。デバッグモードのときだけ読み込まれる。
 
@@ -172,49 +185,55 @@
 | `200_probe_bug_sites` | 未解決のクラッシュ地点を、失敗時だけでなく毎回計測する |
 | `201_probe_missing_attr` | `FreeInputStart` の欠落属性を読んでいる箇所を特定する |
 | `202_probe_summarizers` | サマライザ／ファシリテータの引数を測り、空 `Literal[]` の発生源を追う |
-| `203_probe_create_model` | pydantic モデル生成の瞬間に空 `Literal[]` を捕らえ、呼び出し元まで記録する |
-| `204_probe_prompt_bloat` | EVENTLOG / DEDUP / サイドカー起動という3つのプロンプト肥大化挙動と、ローカル LLM の頼みごとの頼みと出力のトークン数・窓あふれを測る |
+| `203_probe_create_model` | pydantic モデル生成の瞬間に空 `Literal[]` を検出し、呼び出し元まで記録する |
+| `204_probe_prompt_bloat` | EVENTLOG / DEDUP / サイドカー起動という3つのプロンプト肥大化挙動と、ローカル LLM のリクエストごとのプロンプトと出力のトークン数・コンテキスト長あふれを測る |
 | `205_probe_player_events` | プレイヤーの行動をトリガーにしたイベントの差し込み場所を特定する |
 | `206_probe_quest_flow` | クエストの受注経路と、選択肢ボタンの登録方法を特定する |
-| `207_probe_battle_bgm` | BGM を鳴らす・止める呼び出しと、鳴っているミキサーの本数（うち曲の本数）を見張る（戦闘BGMの直しが退行していないかの見張り） |
-| `208_probe_item_detail` | アイテム説明欄の opacity の上げ下げを見張り、閉じた後も残る原因を測る（寸法は最初の数品だけ写す） |
-| `209_probe_free_facility` | シーン記述エンジンの中身（ステップ・フラグのスコープ・プログラムの出どころ）を写し取り、MOD から使えるかを測る |
-| `210_probe_character_state` | NPC の死亡の印を特定し、誰がその NPC を参照しているかを数えて、印だけで安全に退場させられるかを測る |
+| `207_probe_battle_bgm` | BGM を鳴らす・止める呼び出しと、鳴っているミキサーの本数（うち曲の本数）を監視する（戦闘BGMの直しが退行していないかの監視） |
+| `208_probe_item_detail` | アイテム説明欄の opacity の上げ下げを監視し、閉じた後も残る原因を測る（寸法は最初の数品だけ記録する） |
+| `209_probe_free_facility` | シーン記述エンジンの中身（ステップ・フラグのスコープ・プログラムの出所）を記録し、MOD から使えるかを測る |
+| `210_probe_character_state` | NPC の死亡のフラグを特定し、誰がその NPC を参照しているかを数えて、フラグだけで安全に退場させられるかを測る |
 | `211_probe_text_speed` | 本文の1文字ごとの間隔・`app.text_speed`・フレームレート・ラベルのテクスチャ作り直しの重さを測る |
-| `212_probe_character_sheet` | プレイヤーの人物欄の実寸と組み立てを写し取り、載せられる値（手配度・スキル・特性）の在り処を確かめる |
+| `212_probe_character_sheet` | プレイヤーの人物欄の実寸と組み立てを記録し、載せられる値（手配度・スキル・特性）の在り処を確かめる |
 | `213_probe_npc_memory` | ゲーム自身が NPC ごとに覚えるもの（`memory`・`life_log`・`relationship`・`knowledge`）の実体を測る |
-| `214_probe_new_character` | 新規作成したキャラクタが経験値0のままレベル60で始まる経路を写す |
-| `215_probe_event_roll` | クエスト中のミニイベントの成否判定を写す |
+| `214_probe_new_character` | 新規作成したキャラクタが経験値0のままレベル60で始まる経路を調べる |
+| `215_probe_event_roll` | クエスト中のミニイベントの成否判定を記録する |
 | `216_probe_llm_overlap` | LLM リクエストの多重送信をプロセス内で数える（`127_` の `--parallel 1` によるキュー待ちが実プレイでどれだけ起こるか） |
 | `217_probe_area_move` | エリア移動の未実測部分を録る |
 | `218_probe_vacation` | 宿の宿泊の未実測部分を録る |
-| `219_probe_crash_log` | 本体のクラッシュ記録が壊れる退行を見張る |
+| `219_probe_crash_log` | 本体のクラッシュ記録が壊れる退行を監視する |
 | `220_probe_bounty_hunter` | 手配度に応じて追手を出す MOD（`316_`）を書くための下調べ |
 | `221_probe_item_level` | 品物のレベルを誰が決めているかを録る |
 | `222_probe_battle_mechanics` | 戦闘の数の作られ方を録る |
-| `223_probe_party_equipment` | 本体のアイテム popup と `ItemEquipManager` / `ItemUnequipManager` の入口を観測し、素のゲームが実際に誰の `equipments` を書き換えるかを測る |
+| `223_probe_party_equipment` | 本体のアイテム popup と `ItemEquipManager` / `ItemUnequipManager` の入口を観測し、MOD なしのゲームが実際に誰の `equipments` を書き換えるかを測る |
 | `224_probe_npc_carryover` | ロードのどの地点から世界へ NPC を入れられるかを測る |
-| `225_probe_area_quest_difficulty` | 街を初めて訪ねたとき、依頼の難易度を誰がどう決めるかを録る |
+| `225_probe_area_quest_difficulty` | 街を初めて訪ねたとき、依頼の難易度を誰がどう決めるかを記録する |
 | `226_probe_item_consume` | 回復アイテムを使ったとき、何が誰にどれだけ効くかを録る |
 | `227_probe_shop_stock` | 買った品が店の棚へ戻るのはどこかを録る |
 | `228_probe_area_move_reject` | エリア移動の拒否（`area_move_rejector`）が、同行者の何を読んで決めているかを録る |
 | `229_probe_mod_npc` | ローダの `modnpc`（MOD だけが持つ NPC と、正規 NPC への被せ）を実機に通す |
-| `230_probe_image_generation` | 画像生成のバックエンドと出口を録る |
+| `230_probe_image_generation` | 画像生成のバックエンドと出口を記録する |
 | `231_probe_training` | 施設での訓練の暦を録る |
 | `232_probe_facility_choices` | 宿屋だけ `出る` が先頭に並ぶ原因を測る |
 | `233_probe_colosseum` | 闘技場の試合を録る |
 | `234_probe_busy_display` | 待機表示（選択肢の枠の「…」）を録る |
-| `235_probe_sound_effects` | 効果音を録る |
-| `236_probe_enemy_stats` | 敵と味方の強さの出どころを録る |
+| `235_probe_sound_effects` | 効果音を記録する |
+| `236_probe_enemy_stats` | 敵と味方の強さの出所を録る |
 | `237_probe_affinity` | NPC のプレイヤーへの好感度（`relationship.player.affinity`）がいつ・どれだけ動くかを録る |
 | `238_probe_prison` | 逮捕・裁判・服役・釈放の流れを録る |
-| `239_probe_game_flags` | ゲームの「〜の最中」の旗 7 つ（`in_battle` / `in_boss_battle` / `in_colosseum_battle` / `in_conversation` / `in_free_input` / `in_action_in_conversation` / `in_shopping`）を録る |
-| `240_probe_stamina` | 主人公と同行者のスタミナ（`physical_integrity` / `max_physical_integrity`）と疲労の旗（`exhausted`）が変わるたびに、呼び出し元の連鎖と、依頼や戦闘の最中かを録る |
-| `241_probe_world_bulk` | 世界の一括生成（main_026 から、世界→一括生成）で、残りの仕事の種類ごとの件数、仕事1件の時間と、そのうち絵を描いた時間（GPU）・CPU・待ち（主に LLM）を録る |
-| `242_probe_world_reads` | 遊んでいる最中にゲームが世界の素データ（`app.world_dict` |
+| `239_probe_game_flags` | ゲームの「〜の最中」のフラグ 7 つ（`in_battle` / `in_boss_battle` / `in_colosseum_battle` / `in_conversation` / `in_free_input` / `in_action_in_conversation` / `in_shopping`）を録る |
+| `240_probe_stamina` | 主人公と同行者のスタミナ（`physical_integrity` / `max_physical_integrity`）と疲労のフラグ（`exhausted`）が変わるたびに、呼び出し元の連鎖と、依頼や戦闘の最中かを記録する |
+| `241_probe_world_bulk` | 世界の一括生成（main_026 から、世界→一括生成）で、残りの仕事の種類ごとの件数、仕事1件の時間と、そのうち画像を描いた時間（GPU）・CPU・待ち（主に LLM）を録る |
+| `242_probe_world_reads` | 遊んでいる最中にゲームが世界の生データ（`app.world_dict` |
 | `243_probe_value_curves` | 難易度と品の価値から数を作るゲームの関数が、76 を超えたときにどう振る舞うかを録る |
 | `244_probe_ability_reads` | ゲームが能力値をどこで読み、そこから作る値（攻撃力・魔力・防御・最大 HP）をいつ組み直すかを録る |
-| `245_probe_shop_negotiation` | 店の売買の窓で値切ったとき、決まった額が品のどこに書かれ、いつまで残るかを録る |
+| `245_probe_shop_negotiation` | 店の売買の画面で値切ったとき、決まった額が品のどこに書かれ、いつまで残るかを録る |
+| `246_probe_charamake_traits` | キャラ作成画面が特質をどこに持ち、特質のウィンドウが何でできているかを録る |
+| `247_probe_labor` | 役場の労働と裏の事務所の闇労働の流れを録る |
+| `248_probe_medical` | 医療施設の治療で何が起きるかを録る |
+| `249_probe_reinforcement` | 鍛冶屋の装備の強化で何が起きるかを録る |
+| `250_probe_craft` | クラフトで何が起きるかを録る |
+| `251_probe_language` | MOD のフックに何語の文が届くかを録る |
 
 ---
 
@@ -260,7 +279,7 @@
 
 ## 提案を取り込んだ MOD
 
-MOD 自体はこちらの著作物で、機能の一部を外部からの提案（PR）で取り込んだ 3 本。
+MOD 自体はこちらの著作物で、機能の一部を外部からの提案（PR）で取り込んだ 4 本。
 上の「提供を受けた MOD」とは分けてある（出どころが違う）。
 
 権利の所在は [NOTICE](../NOTICE) が持つ。
@@ -268,5 +287,6 @@ MOD 自体はこちらの著作物で、機能の一部を外部からの提案�
 | フォルダ | 提案 |
 |---|---|
 | [`130_currency_unit`](MODS.md#130_currency_unit-通貨の呼び名と所持金の表示を変える) | MoririnJP 様 |
+| [`136_cloud_model_override`](MODS.md#136_cloud_model_override-クラウドのモデルを差し替える) | MoririnJP 様 |
 | [`314_area_move_custom`](MODS.md#314_area_move_custom-エリア移動の日数料金文言を変える) | MoririnJP 様 |
 | [`335_player_portrait_regenerate`](MODS.md#335_player_portrait_regenerate-人物欄から主人公の立ち絵を描き直せる) | MoririnJP 様 |

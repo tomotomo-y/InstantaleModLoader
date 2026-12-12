@@ -37,13 +37,11 @@
 
     out\\quest_stamina.log    1件のクリアごとに、差・基本・被弾・引いた量・前後のスタミナ
 """
-import sys
 import threading
 
-from instantale_modloader import frames, ui
+from instantale_modloader import board, frames, quest_ends, saving, ui
 
 LOG_BASENAME = "quest_stamina.log"
-INSTALLED_MARK = "_instantale_balance_quest_stamina_installed"
 
 #: 適正（難易度＝レベル）の依頼で引く割合（上限に対する %）。
 FAIR_PERCENT = 33
@@ -71,20 +69,12 @@ PARTY_TOO = True
 GAME_PERCENT = 50
 
 QUEST_START = "__main__:QuestStartManager.start_quest"
-QUEST_END = "__main__:QuestEndManager.execute"
-SAVE_GAME = "__main__:InstantaleApp.save_game"
+QUEST_END = quest_ends.TARGET   # ローダの窓口 `quest_ends` が1枚だけ包む
+SAVE_GAME = saving.TARGET   # ローダの窓口 `saving` が1枚だけ包む
 
 
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return value
-    try:
-        number = float(str(value).strip())
-    except Exception:
-        return None
-    return int(number) if number.is_integer() else number
+# 数か数の文字列を数に（整数の値の文字列は int。ローダの frames.to_number。TECH.md §3.2.3）
+_number = frames.to_number
 
 
 def is_game_rule():
@@ -124,8 +114,12 @@ def spend_of(max_pi, gap, loss_share):
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME)
     lock = threading.Lock()
-    #: 依頼の間の被弾。`{"quest": id, "people": {人: {"last", "loss", "max_hp"}}}`。
-    track = {"quest": None, "people": {}}
+    # 置き直したスタミナは、ゲームが依頼の終わりの中で保存を済ませていればメモリの中だけに残る。
+    # 少し後にゲーム自身の保存を1回呼んでセーブへ載せる（何もせず閉じても緩和が残る）
+    save_soon = ui.saver(ctx, write, "quest stamina")
+    #: 依頼の間の被弾。`{"quest": id, "people": {人: {"last", "loss", "max_hp"}}, "clean": bool}`。
+    #: `clean` は依頼を受けた時点から数えているか（取りこぼしが無いか）。
+    track = {"quest": None, "people": {}, "clean": False}
 
     if is_game_rule():
         write("settings match the game (all {}%, damage 0); not touching the quest clear".format(
@@ -152,6 +146,7 @@ def apply(ctx):
             if track["quest"] != quest_id:
                 track["quest"] = quest_id
                 track["people"] = {}
+                track["clean"] = False          # 途中（ロードの後の保存など）から数え始めた
             for person, character in participants(app):
                 hp = _number(frames.attr(character, "current_hp", None))
                 if hp is None:
@@ -176,70 +171,91 @@ def apply(ctx):
                 with lock:
                     track["quest"] = None       # 同じ依頼を受け直したときも数え直す
                 sample(app, quest_id)
+                with lock:
+                    track["clean"] = True       # 受けた時点から数えている
         except Exception:
             ctx.log_exc("quest stamina: cannot start counting the damage")
         return result
 
-    @ctx.wrap(SAVE_GAME, required=False, safe=True)
-    def saved(orig, self, *args, **kwargs):
-        try:
-            quest_id = ui.current_quest_id(self)
-            if quest_id is not None:
-                sample(self, quest_id)
-        except Exception:
-            ctx.log_exc("quest stamina: cannot count the damage at a save")
-        return orig(self, *args, **kwargs)
+    def save_before(call):
+        """保存のたびに、依頼の最中なら受けた傷を数える（ローダの窓口 `saving`）。"""
+        quest_id = ui.current_quest_id(call.app)
+        if quest_id is not None:
+            sample(call.app, quest_id)
 
-    @ctx.wrap(QUEST_END, required=False, safe=True)
-    def quest_ended(orig, self, *args, **kwargs):
-        app, before, quest = None, [], {}
-        try:
-            app = frames.attr(self, "app", None) or ui.find_app()
-            data = frames.attr(app, "current_quest_data", None)
-            quest_id = ui.current_quest_id(app)
-            if data is not None and quest_id is not None:
-                sample(app, quest_id)
-                with lock:
-                    hits = {k: dict(v) for k, v in track["people"].items()}
-                quest = {"id": quest_id,
-                         "difficulty": _number(ui.quest_value(data, "difficulty"))}
-                for person, character in participants(app):
-                    pi = _number(frames.attr(character, "physical_integrity", None))
-                    max_pi = _number(frames.attr(character, "max_physical_integrity", None))
-                    if pi is None or not max_pi:
-                        continue
-                    hp = _number(frames.attr(character, "current_hp", None))
-                    max_hp = _number(frames.attr(character, "max_hp", None))
-                    row = hits.get(person) or {}
-                    base_hp = row.get("max_hp") or max_hp
-                    loss = row.get("loss") or 0
-                    if hp is not None and max_hp:
-                        loss = max(loss, max_hp - hp)      # ロードをまたいだ被弾の取りこぼしを補う
-                    before.append({
-                        "who": person, "character": character, "pi": pi, "max_pi": max_pi,
-                        "level": _number(frames.attr(character, "experience_level", None)),
-                        "share": (loss / float(base_hp)) if base_hp else 0.0, "loss": loss})
-        except Exception:
-            ctx.log_exc("quest stamina: cannot read the party before the quest clear")
-            before = []
-        result = orig(self, *args, **kwargs)
-        if before:
-            try:
-                settle(quest, before)
-            except Exception:
-                ctx.log_exc("quest stamina: cannot settle the stamina after the quest clear")
+    saving.on("142_balance_quest_stamina", ctx, before=save_before)
+
+    def quest_end_before(call):
+        """依頼を片付ける前に、仲間の今の体力と、依頼の間に受けた傷を読む（ローダの窓口 `quest_ends`）。"""
+        app, data, quest_id = call.app, call.quest, call.quest_id
+        before, quest = [], {}
+        if data is None or quest_id is None:
+            return app, quest, before
+        sample(app, quest_id)
         with lock:
-            track["quest"] = None
-            track["people"] = {}
-        return result
+            hits = {k: dict(v) for k, v in track["people"].items()}
+            clean = bool(track.get("clean"))
+        quest = {"id": quest_id,
+                 "difficulty": _number(ui.quest_value(data, "difficulty"))}
+        for person, character in participants(app):
+            pi = _number(frames.attr(character, "physical_integrity", None))
+            max_pi = _number(frames.attr(character, "max_physical_integrity", None))
+            if pi is None or not max_pi:
+                continue
+            hp = _number(frames.attr(character, "current_hp", None))
+            max_hp = _number(frames.attr(character, "max_hp", None))
+            row = hits.get(person) or {}
+            base_hp = row.get("max_hp") or max_hp
+            loss = row.get("loss") or 0
+            if hp is not None and max_hp and not clean:
+                # ロードをまたいで途中から数え始めた回だけ、取りこぼしを補う。
+                # 受けた時点から数えた回で補うと、依頼の前から減っていた体力まで被弾に数える
+                loss = max(loss, max_hp - hp)
+            before.append({
+                "who": person, "character": character, "pi": pi, "max_pi": max_pi,
+                "level": _number(frames.attr(character, "experience_level", None)),
+                "share": (loss / float(base_hp)) if base_hp else 0.0, "loss": loss})
+        return app, quest, before
+
+    def quest_end_after(call):
+        """依頼を片付けた。スタミナの上限を清算し、数えていた傷を捨てる。"""
+        app, quest, before = call.memo or (call.app, {}, [])
+        try:
+            if before and settle(quest, before) and app is not None:
+                save_soon(app, "quest stamina")
+        finally:
+            with lock:
+                track["quest"] = None
+                track["people"] = {}
+                track["clean"] = False
+
+    quest_ends.on("142_balance_quest_stamina", ctx, before=quest_end_before, after=quest_end_after)
+
+    def note_of(app, quest):
+        """掲示板の画面へ渡す、片付けたときに減るスタミナ（被弾の上乗せを除く。残りより多くは減らない）。ローダの窓口 `board`。"""
+        player = frames.attr(app, "player", None)
+        difficulty = _number(ui.quest_value(quest, "difficulty"))
+        level = _number(frames.attr(player, "experience_level", None))
+        max_pi = _number(frames.attr(player, "max_physical_integrity", None))
+        if difficulty is None or level is None or not max_pi:
+            return None
+        spend, now = spend_of(max_pi, difficulty - level, 0.0)[0], _number(frames.attr(player, "physical_integrity", None))
+        return {"stamina": spend if now is None else min(spend, max(0, now))}
+
+    board.declare_notes("142_balance_quest_stamina", ctx, lambda app, quest_id: note_of(app, ui.quest_of(app, quest_id)))
+    board.declare_notes("142_balance_quest_stamina", ctx,
+                        lambda app, quest_id: note_of(app, ui.story_quest_of(app, quest_id)), story=True)
 
     def settle(quest, before):
+        """依頼のクリアで引かれたスタミナを決め直す。決め直した人数を返す。"""
         difficulty = quest.get("difficulty")
+        changed = 0
         for row in before:
             character = row["character"]
             now = _number(frames.attr(character, "physical_integrity", None))
             if now is None or now == row["pi"]:
                 continue        # ゲームが引かなかった人には触らない
+            changed += 1
             level = row["level"]
             gap = (difficulty - level) if difficulty is not None and level is not None else 0
             spend, percent = spend_of(row["max_pi"], gap, row["share"])
@@ -257,10 +273,11 @@ def apply(ctx):
                       quest.get("id"), difficulty, row["who"], level, gap, base_percent(gap),
                       row["loss"], row["share"], damage_scale(row["share"]), spend, percent,
                       row["max_pi"], row["pi"], value, now))
+        return changed
 
-    if getattr(sys, INSTALLED_MARK, False):
-        return
-    setattr(sys, INSTALLED_MARK, True)
-    write("installed: easy {}% / fair {}% / hard {}% over {} level(s), damage +{}% at {}% hp lost, "
-          "party {}".format(EASY_PERCENT, FAIR_PERCENT, HARD_PERCENT, LEVEL_GAP, DAMAGE_PERCENT,
-                            DAMAGE_FULL_AT, PARTY_TOO))
+    # 設定の行は、この注入の中で前に書いた中身と違うときだけ書く（遅れて当て直す boot で同じ行を並べない。
+    # 注入し直すと新しいログの頭にもう一度書く）。覚えはローダの ctx.logger の span="injection"
+    note = ctx.logger(LOG_BASENAME, span="injection", unrepeated=True)
+    note("installed: easy {}% / fair {}% / hard {}% over {} level(s), damage +{}% at {}% hp lost, "
+         "party {}".format(EASY_PERCENT, FAIR_PERCENT, HARD_PERCENT, LEVEL_GAP, DAMAGE_PERCENT,
+                           DAMAGE_FULL_AT, PARTY_TOO))

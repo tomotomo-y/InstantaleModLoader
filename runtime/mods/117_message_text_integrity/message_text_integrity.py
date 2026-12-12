@@ -4,15 +4,16 @@
 ゲームが溜める本文（`hud.display_text`）は切られずに伸び続け、数十万文字になる。
 表示ラベルは長すぎると何も描かれなくなる（下の `DISPLAY_CHARS`）。
 保持している本文（display_text / 履歴 / セーブ）は触らない。
-画面の `hud.text_display` だけを、省略通知付きで末尾 DISPLAY_CHARS 文字へ載せ直す。
-
-版1は「ゲームが本文を早く切るので広げる」と説明していたが、働きは逆だった
-（版2で題と説明を直した。測った値は VERIFICATION.md §3.29）。
+画面の `hud.text_display` だけを、省略通知付きで末尾 DISPLAY_CHARS 文字（英語表示はその倍）へ載せ直す。
 """
 
 import weakref
 
-from instantale_modloader import frames
+from instantale_modloader import frames, i18n
+# `hud` は下で HUD の引数名に使っているので別名で読む。
+from instantale_modloader import hud as hud_window
+
+t = i18n.translator(__file__)
 
 # 表示ラベルに載せる末尾の文字数。
 # 上げすぎると何も描かれなくなる。
@@ -23,8 +24,20 @@ from instantale_modloader import frames
 # `mod.json` の上限（10000）まで上げたうえに高解像度で書体が大きいと、
 # 理屈のうえでは届きうる。
 # 本文が丸ごと消えたらまずここを下げること。
+# 設定（`mod.json` の DISPLAY_CHARS）は日本語の字数で数え、ほかの言語は下の倍率を掛ける。
 DISPLAY_CHARS = 1000
-TRUNCATED_NOTICE = "［表示負荷を抑えるため、前の本文は省略］\n"
+# 画面の言語ごとの倍率。上限はテクスチャの px で決まるので、字の幅が狭い言語ほど多く載せられる。
+# 英語の英数字は全角の約半分の幅なので倍（既定で 2000 字）。
+# 表に無い言語は日本語と同じ字数（漢字の言語は全角なので、ほかの言語も狭い側には倒さない）。
+DISPLAY_SCALE_BY_LANGUAGE = {"ja": 1, "en": 2}
+TRUNCATED_NOTICE = i18n.mark("［表示負荷を抑えるため、前の本文は省略］\n")
+
+
+def display_chars(lang=None):
+    """画面の言語 `lang`（省けば今の画面の言語）で表示ラベルに載せる末尾の字数（DISPLAY_CHARS × 言語の倍率）。"""
+    scale = DISPLAY_SCALE_BY_LANGUAGE.get(lang or i18n.locale(), 1)
+    return DISPLAY_CHARS * scale
+
 
 def apply(ctx):
     # HUD ごとの控え。
@@ -39,12 +52,11 @@ def apply(ctx):
         try:
             state = states.get(hud)
             if state is None:
-                state = {"prefix": "", "pending": False}
+                state = {"prefix": ""}
                 states[hud] = state
             return state
         except TypeError:
-            return fallback_states.setdefault(
-                id(hud), {"prefix": "", "pending": False})
+            return fallback_states.setdefault(id(hud), {"prefix": ""})
 
     def label_for(hud):
         """載せ替えてよい表示ラベルだけを返す。
@@ -61,43 +73,8 @@ def apply(ctx):
             return None
         return label
 
-    def settle(hud, label, state):
-        """載せ替えたラベルの高さを、次のフレームで1回だけ出し直す。
-
-        本文は1文字ずつ伸びるので `limit_display` はその回数だけ呼ばれる。
-        `pending` は、同じ予約をその回数だけ積まないための旗。
-        """
-        if state["pending"]:
-            return
-
-        def run(_dt=None, hud=hud, label=label, state=state):
-            state["pending"] = False
-            try:
-                # `texture_update()` は呼ばない。
-                # これを呼ぶと、本文が1文字進むたびにラベルを余計に作り直すことになる（1回 15ms ＝ ティックの間隔の 3分の2。VERIFICATION_LOG.md
-                # §2.34）。
-                # Kivy の作り直しはこの予約より先に走るので、
-                # 高さを出す時点の `texture_size` は既に新しい。
-                update_height = frames.attr(hud, "update_label_height")
-                if callable(update_height):
-                    update_height()
-            except Exception:
-                ctx.log_exc("message text integrity: could not settle label height")
-
-        try:
-            from kivy.clock import Clock
-        except Exception:
-            run()
-            return
-        state["pending"] = True
-        try:
-            Clock.schedule_once(run, 0)
-        except Exception:
-            state["pending"] = False
-            ctx.log_exc("message text integrity: could not schedule height update")
-
     def limit_display(hud, value):
-        """ラベルを「前置き + 省略通知 + 末尾 DISPLAY_CHARS 文字」へ載せ替える。
+        """ラベルを「前置き + 省略通知 + 末尾 display_chars() 文字」へ載せ替える。
 
         前置き（`state["prefix"]`）を控える理由と、それが貼り付いたままになる
         未検証の穴は VERIFICATION.md §3.29 にまとめてある。
@@ -119,27 +96,31 @@ def apply(ctx):
             return
         if shown.endswith(value):
             state["prefix"] = shown[:-len(value)]
-        if len(value) <= DISPLAY_CHARS:
+        limit = display_chars()
+        if len(value) <= limit:
             bounded = state["prefix"] + value
         else:
-            bounded = state["prefix"] + TRUNCATED_NOTICE + value[-DISPLAY_CHARS:]
+            bounded = state["prefix"] + t(TRUNCATED_NOTICE) + value[-limit:]
         if bounded == shown:
             return
         label.text = bounded
-        settle(hud, label, state)
+        # 高さは次のフレームで1回だけ出し直す（本文は1文字ずつ伸び、ここはその回数だけ来る）。
+        # 予約は HUD ごとに1つにまとめ、`texture_update()` は呼ばない（ローダの hud.settle_text。
+        # 呼ぶと1文字ごとにラベルを作り直す。VERIFICATION_LOG.md §2.34）。
+        hud_window.settle_text(hud)
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_display_text", safe=True)
-    def update_display_text(orig, self, instance=None, value=None, *args, **kwargs):
-        # 先にゲームへ塗らせて、その後のラベルだけを載せ替える。
-        result = orig(self, instance, value, *args, **kwargs)
+    def repainted(call):
+        # 先にゲームへ塗らせて、その後のラベルだけを載せ替える（窓口 hud の後の処理。TECH.md §3.3.21）。
         # 材料はゲームが持っている本文を優先する。
         # 通知の `value` は呼び出し元によっては渡らないので、控えの方が確か。
-        canonical = frames.attr(self, "display_text")
+        canonical = frames.attr(call.obj, "display_text")
         if not isinstance(canonical, str):
-            canonical = value
+            canonical = call.value
         if isinstance(canonical, str):
-            limit_display(self, canonical)
-        return result
+            limit_display(call.obj, canonical)
 
-    ctx.log("message text integrity installed (DISPLAY_CHARS={})".format(
-        DISPLAY_CHARS))
+    hud_window.on(ctx.mod_name or "117_message_text_integrity", ctx, (hud_window.TEXT,),
+                  after=repainted)
+
+    ctx.log("message text integrity installed (DISPLAY_CHARS={}, en={})".format(
+        DISPLAY_CHARS, display_chars("en")))

@@ -23,19 +23,17 @@ VERIFICATION_LOG.md §2.82）。
     （鍵=値で渡すと本文に「髪=…」が写る。probe で 14 / 105 人）
   ・町は必須施設の主5人・住民・冒険者を番号で名指しして人数ぶん渡す
 
-仕掛ける場所はローダの `llm.wrap_outgoing`（`111_` と同じ）。
-ローカルの3点もクラウドの別名も向こうが包み、こちらは
-「この並びをどう書き換えるか」だけを渡す。
-見分けは本文の印で行う（`manager_name` はここまで届かない）:
+仕掛ける場所はローダの窓口の後の段 `prompts.window(…, late=True)`（TECH.md §5.18）。
+送り口は向こうが包み、こちらは「この並びをどう書き換えるか」だけを渡す。
+見分けは本文の印で行う（MOD が同じ形で組む頼みも当てるので、頼みの名前では絞らない）:
 
   単体  「【生成するNPC】」の下に `- 名前:` と `- 概要:` がある
         （衛兵・闘技場の敵の頼み文にも「【生成するNPC】」と `- look_description:` はあるが、
-        名前と概要は無く「- 強さのランク」だけ。実機で衛兵に種が1回付いてから直した。
-        VERIFICATION_LOG.md §2.82）
+        名前と概要は無く「- 強さのランク」だけ。VERIFICATION_LOG.md §2.82）
   町    「【NPCの生成要素】」と `settlement_name:` の両方
   主人公 キャラを作る画面のさいころ（`create_character`）。
         「プレイヤーキャラクター」「ランダムに」「才能点」の3語が同じ本文にある。
-        版3で足した（ゲームが世界も種も渡さず、同じ型の傭兵ばかりが出ていた。GAME.md §2.35）。
+        主人公にも種を足すのは、ゲームが世界も種も渡さず、同じ型の傭兵ばかりが出るため（GAME.md §2.35）。
         世界観を渡すのは `143_` で、ここは表の種だけを足す
 
 単体でも、名前か概要が人でない存在（人形・魔物・竜・精霊・亡霊など）を指すなら種を付けない。
@@ -47,18 +45,34 @@ VERIFICATION_LOG.md §2.82）。
 表は MOD フォルダの `seeds.default.json`。
 同じフォルダに `seeds.json` を置けばそちらが優先される（`120_` の名簿と同じ）。
 効くのは新しく生まれる NPC だけ。既に世界に居る NPC は変わらない。
+
+表示の言語:
+  ゲームは英語表示のとき英語用のプロンプトのモジュールを使う（GAME.md §2.12.3）。
+  言語は頼みのプロンプトの言語（窓口の `p.lang`）で決める。
+  見分けの印は言語ごとの表（`MARKS_SINGLE` などの `{"ja": …, "en": …}`）から
+  `llm.for_language` で引き、表に無い言語では何もしない（日本語の印で探さない）。
+  足す見出しと添え書きは `lang/<言語>.json`（TECH.md §5.17）、表の1句の上限・町の人物の呼び方・句の繋ぎ方・
+  人でない存在の語は言語ごとの表から `t.pick` で引く（どちらも表に無い言語は英語）。
+  表のファイルは `<名前>.<言語>.json`（英語は `seeds.en.json` → `seeds.default.en.json`。表に無い言語も英語の名前）を先に探し、
+  無ければ日本語の表へ落ちる（`120_` の名簿と同じ決まり）。日本語表示は前の版と同じ。
+  前の版は、表に無い言語の1句の上限と表のファイルが日本語の側だった。
+
+前の版は `llm.wrap_outgoing` だった。late の段は登録の新しい順に走るので、後に適用される `111_`・`119_`・`143_`・`144_`
+（どれも late の段へ移った）の後に走り、`130_`（`wrap_outgoing` に残る）はこの後に走る。前の版と同じ並び。
 """
 
 from __future__ import annotations
 
-import io
-import json
 import os
 import random
+import re
 import threading
 import time
 
-from instantale_modloader.llm import wrap_outgoing
+from instantale_modloader import i18n, llm, prompts, read_json
+
+#: プロンプトに足す見出しと添え書きの訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "npc_variety.log"
 
@@ -93,28 +107,32 @@ MARK_TOWN = "【NPCの生成要素】"
 MARK_TOWN_DATA = "settlement_name:"
 #: キャラを作る画面のさいころ（`create_character`）。3語とも同じ本文にある（GAME.md §2.35）。
 MARK_PLAYER = ("プレイヤーキャラクター", "ランダムに", "才能点")
-HEAD_SINGLE = "【この人物について決まっていること】"
-HEAD_TOWN = "【人物について決まっていること】"
-#: 版3の途中まで、表の句は中世の村を思わせるもの（羊飼い・写字生・寺院・薬草採り）を含んでいた。
-#: 世界に無いものは置き換えさせ、置き換えられなければ使わせない。「置き換えてよい」と許すだけだと、
-#: 魔法も剣も無い世界の主人公が羊を追って育ち、特質が「羊追いの勘」になった（VERIFICATION.md §3.93）。
-#: 「置き換えて書く」だけでも、羊の句を「海面上昇で沈んだ牧場」とこじつけて残したので、
-#: 同梱の表から舞台の物を外した（同 §3.93）。この添え書きは、手元の seeds.json の句の受け皿として残す。
-#: 外した後の句（「雇われの戦い手」「信仰の組織」）は、ファンタジーの世界でもそのまま本文に写ったので、
-#: 世界での呼び名に直させる一文を足した（同 §3.93）。
-FOOT_FIT = ("句のうち、この世界の概要と雰囲気から自然に連想できない生き物・職業・場所・道具は、"
-            "連想できるものに置き換えて書く。こじつけて残さない。置き換えられない句は使わない。"
-            "句の言い回しはそのまま写さず、この世界で使われる具体的な呼び名・物・場所に直して書く。")
-FOOT_SINGLE = ("これらを description・personality・look_description の文章に溶かして書くこと。"
-               "見出しや「=」の形は書かない。" + FOOT_FIT)
-FOOT_PLAYER = ("これらを backstory と look（description・image_generation_prompt）に溶かして書くこと。"
-               "見出しや「=」の形は書かない。" + FOOT_FIT + "スキルと特質も、置き換えた後の内容に合わせる。")
+# 足す見出しと添え書きの、ほかの言語の形は `lang/<言語>.json`（表に無い言語は英語。TECH.md §5.17）。
+# 英語の町のプロンプトは見出しを [ … ] で書くので、英語の町の見出しも [ … ]。
+HEAD_SINGLE = i18n.mark("【この人物について決まっていること】")
+HEAD_TOWN = i18n.mark("【人物について決まっていること】")
+#: 世界に無い物は置き換えさせ、置き換えられなければ使わせない。「置き換えてよい」と許すだけでは、
+#: 世界に合わない句がこじつけて残る。句の言い回しは本文にそのまま写るので、世界での呼び名に直させる。
+#: 同梱の表は舞台の物を持たないが、この添え書きは手元の seeds.json の句の受け皿として残す（VERIFICATION.md §3.93）。
+FOOT_FIT = i18n.mark("句のうち、この世界の概要と雰囲気から自然に連想できない生き物・職業・場所・道具は、"
+                     "連想できるものに置き換えて書く。こじつけて残さない。置き換えられない句は使わない。"
+                     "句の言い回しはそのまま写さず、この世界で使われる具体的な呼び名・物・場所に直して書く。")
+#: 添え書きの前と後ろ（間に `FOOT_FIT` を挟む。組み立ては `foots`）。
+FOOT_SINGLE_HEAD = i18n.mark("これらを description・personality・look_description の文章に溶かして書くこと。"
+                             "見出しや「=」の形は書かない。")
+FOOT_PLAYER_HEAD = i18n.mark("これらを backstory と look（description・image_generation_prompt）に溶かして書くこと。"
+                             "見出しや「=」の形は書かない。")
+FOOT_PLAYER_TAIL = i18n.mark("スキルと特質も、置き換えた後の内容に合わせる。")
+FOOT_TOWN_HEAD = i18n.mark("次の人物は、それぞれ決まっていることを description・personality・look_description "
+                           "の文章に溶かして書くこと。見出しや「=」の形は書かない。")
+FOOT_TOWN_TAIL = i18n.mark("ここに無い人物は自由でよい。")
+FOOT_SINGLE = FOOT_SINGLE_HEAD + FOOT_FIT
+FOOT_PLAYER = FOOT_PLAYER_HEAD + FOOT_FIT + FOOT_PLAYER_TAIL
 #: 町の頼み文は image_generation_prompt を英語で書かせる。種を付けた町では、Gemma4 26B A4B 系が
 #: look_description まで英語で書く回があった（種を付けない町では0。VERIFICATION.md §3.93）。
+#: 日本語の町にだけ挟む（ほかの言語の町ではどの項目もその言語で書かせる）。
 FOOT_TOWN_LANG = "look_description は日本語の文で書く（英語で書くのは image_generation_prompt だけ）。"
-FOOT_TOWN = ("次の人物は、それぞれ決まっていることを description・personality・look_description "
-             "の文章に溶かして書くこと。見出しや「=」の形は書かない。" + FOOT_FIT + FOOT_TOWN_LANG
-             + "ここに無い人物は自由でよい。")
+FOOT_TOWN = FOOT_TOWN_HEAD + FOOT_FIT + FOOT_TOWN_LANG + FOOT_TOWN_TAIL
 
 #: 町の必須施設。ゲームの頼み文が「必ずそれぞれ一つずつ存在する」と言う5種。
 #: 種別で名指しできる（GAME.md §2.28）。
@@ -122,34 +140,117 @@ TOWN_OWNERS = (("inn", "宿屋"), ("guild", "ギルド"),
                ("administrative_office", "役所"), ("medical_facility", "医療施設"),
                ("general_store", "雑貨屋"))
 
+# ---------------------------------------------------------------- 言語ごとの表
+# 日本語の行は上の定数そのもの。英語の行はゲームの英語のプロンプトの言い回しに合わせる
+# （単体は「【NPC to generate】」と `- Name:`、衛兵は「Design a guard NPC」、
+# 町は「[NPC Generation Elements]」、主人公は 143_ の MARKS_CHARACTER と同じ3つの句）。
+#: 表の言語 → 表のファイル名の組 `(手元, 同梱)`。表に無い言語と日本語は `SEEDS_FILE_NAME` の組だけ。
+SEEDS_FILE_NAMES = {"en": ("seeds.en.json", "seeds.default.en.json")}
+#: 表の1句の上限。英語は同じ句を書くのに日本語の2〜3倍の字数を使うので 150。
+#: 同梱の英語の表の最も長い句は約70字。
+PHRASE_LIMITS = {"ja": PHRASE_LIMIT, "en": 150}
+#: 単体生成の印 `(見出し, 名前の行, 概要の行)`。
+MARKS_SINGLE = {"ja": (MARK_SINGLE, MARK_SINGLE_NAME, MARK_SINGLE_SUMMARY),
+                "en": ("【NPC to generate】", "- Name:", "- Overview:")}
+NOT_SINGLE = {"ja": NOT_SINGLE_WORDS, "en": ("Design a guard NPC",)}
+#: 人でない存在の語。英語は語の境目で、大文字小文字と複数形の s を問わずに見る
+#: （「spirited」「machinist」のような別の語に当てない）。
+NON_HUMAN = {"ja": NON_HUMAN_WORDS,
+             "en": re.compile(r"\b(?:doll|puppet|golem|automaton|automata|clockwork|machine|robot|android|"
+                              r"monster|beast|dragon|slime|spirit|elemental|demon|fiend|ghost|specter|"
+                              r"spectre|wraith|skeleton|undead|zombie)s?\b", re.I)}
+#: 町生成の印 `(見出し, 町のデータの行)`。
+MARKS_TOWN = {"ja": (MARK_TOWN, MARK_TOWN_DATA), "en": ("[NPC Generation Elements]", "settlement_name:")}
+MARKS_PLAYER = {"ja": MARK_PLAYER,
+                "en": ("one player character", "at random", "Talent points available this time")}
+#: 町の人物の呼び方 `(施設の主, 住民, 冒険者)`。施設の主は `{label}`（TOWN_OWNERS の日本語）と `{kind}`（種別）。
+#: 英語は `{label}` を使わないので訳の表（埋め所が原文と同じ決まり）に載らない。組の表のまま `t.pick` で引く
+#: （表に無い言語は英語。前の版は日本語に落ちていた）。
+TOWN_ROLE_FORMATS = {"ja": ("{label}({kind})の owner", "residents の{}人目", "adventurers の{}人目"),
+                     "en": ("owner of the {kind}", "person {} in residents", "person {} in adventurers")}
+#: 句の繋ぎ `(間, 終わり)`。同じ「。」が英語では間と終わりで違うので、組の表のまま `t.pick` で引く。
+JOINERS = {"ja": ("。", "。"), "en": (". ", ".")}
+#: 同じ物を指す軸の名前に含まれる語（`cluster`）。表の軸の名前で見るので言語を分けない。
+KIN_WORDS = ("髪", "hair")
+
 RNG = random.Random()
+
+
+def heads(lang):
+    """足す見出し `(単体と主人公, 町)` の、言語 `lang` の形。種が付いた本文を見分ける印にも使う。"""
+    return t(HEAD_SINGLE, _lang=lang), t(HEAD_TOWN, _lang=lang)
+
+
+def foots(lang):
+    """添え書き `(単体, 主人公, 町)` の、言語 `lang` の形。
+
+    日本語は前と同じ字（`FOOT_SINGLE` / `FOOT_PLAYER` / `FOOT_TOWN`）。
+    ほかの言語は前と後ろと `FOOT_FIT` を lang/ の表から引いて空白1つでつなぎ、`FOOT_TOWN_LANG` を挟まない。
+    """
+    if lang == t.source:
+        return FOOT_SINGLE, FOOT_PLAYER, FOOT_TOWN
+    fit = t(FOOT_FIT, _lang=lang)
+    return (t(FOOT_SINGLE_HEAD, _lang=lang) + " " + fit,
+            t(FOOT_PLAYER_HEAD, _lang=lang) + " " + fit + " " + t(FOOT_PLAYER_TAIL, _lang=lang),
+            t(FOOT_TOWN_HEAD, _lang=lang) + " " + fit + " " + t(FOOT_TOWN_TAIL, _lang=lang))
 
 
 # ================================================================== 表を読む
 
-def seeds_path(mod_dir):
-    """手元の表が在ればそれ、無ければ同梱。どちらも無ければ None。"""
+def seed_file_names(lang=None):
+    """表の言語 `lang` で探すファイル名の組 `[(手元, 同梱), ...]`。先頭ほど優先。省けば日本語の組だけ。
+
+    `SEEDS_FILE_NAMES` に無い言語（日本語を除く）は英語の組を先に探す（前の版は日本語の組だけだった）。
+    """
+    if lang in SEEDS_FILE_NAMES:
+        names = [SEEDS_FILE_NAMES[lang]]
+    elif lang and lang != t.source:
+        names = [SEEDS_FILE_NAMES["en"]]
+    else:
+        names = []
+    return names + [(SEEDS_FILE_NAME, DEFAULT_SEEDS_FILE_NAME)]
+
+
+def seeds_path(mod_dir, lang=None):
+    """手元の表が在ればそれ、無ければ同梱。どちらも無ければ None。
+
+    `lang` は表の言語。省けば日本語の表（前の版と同じ）。
+    その言語の表（`SEEDS_FILE_NAMES`）が手元にも同梱にも無ければ、日本語の表へ落ちる。
+    """
     if not mod_dir:
         return None
-    user = os.path.join(mod_dir, SEEDS_FILE_NAME)
-    if os.path.isfile(user):
-        return user
-    bundled = os.path.join(mod_dir, DEFAULT_SEEDS_FILE_NAME)
-    if os.path.isfile(bundled):
-        return bundled
+    for user_name, bundled_name in seed_file_names(lang):
+        user = os.path.join(mod_dir, user_name)
+        if os.path.isfile(user):
+            return user
+        bundled = os.path.join(mod_dir, bundled_name)
+        if os.path.isfile(bundled):
+            return bundled
     return None
 
 
-def usable(value):
-    """表の1句として使える文字列か。"""
+def bundled_path_of(mod_dir, path):
+    """`path`（手元か同梱の表）と同じ言語の同梱の表のパス。表のファイルでなければ None。"""
+    if not mod_dir or not path:
+        return None
+    name = os.path.basename(path)
+    for lang in list(SEEDS_FILE_NAMES) + [None]:
+        user_name, bundled_name = seed_file_names(lang)[0]
+        if name in (user_name, bundled_name):
+            return os.path.join(mod_dir, bundled_name)
+    return None
+
+
+def usable(value, limit=None):
+    """表の1句として使える文字列か。`limit` は字数の上限（省けば `PHRASE_LIMIT`）。"""
     if not isinstance(value, str):
         return False
     got = value.strip()
-    return bool(got) and len(got) <= PHRASE_LIMIT and not any(
+    return bool(got) and len(got) <= (PHRASE_LIMIT if limit is None else limit) and not any(
         ord(ch) < 0x20 or ch in "=\n" for ch in got)
 
 
-def read_seeds(path):
+def read_seeds(path, lang=None):
     """表を読む。`{section: [(軸名, [句, ...], 付く割合), ...]}`。読めなければ全部空。
 
     軸は `["句", ...]` か `{"chance": 25, "rows": ["句", ...], "drops": {"句": ["軸名", ...]}}`。
@@ -166,15 +267,15 @@ def read_seeds(path):
     知らない鍵は無視する。軸の名前は表示に使わない（並びの順と `drops` の宛先にだけ使う）。
     句の重複は1度だけ数える。`drops` は `tables["_drops"][section][(軸名, 句)]`、
     `not_for` は `tables["_not_for"][section][軸名][役]` に入る。`not_for` に書かれていた役は `tables["_roles"]`。
+    `lang` は1句の上限（`PHRASE_LIMITS`）を引く言語。省けば `llm.prompt_language()`。表に無い言語は英語の上限
+    （前の版は日本語の上限だった）。
     """
+    limit = t.pick(PHRASE_LIMITS, _lang=lang or llm.prompt_language())
     empty = {section: [] for section in SECTIONS}
     if not path:
         return empty
-    try:
-        with io.open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except Exception:
-        return empty
+    # 手で直す表なので BOM 付きも読む。在るのに読めなければローダが modloader.log に残す（read_json）。
+    data = read_json(path)
     if not isinstance(data, dict):
         return empty
     tables = {"_drops": {section: {} for section in SECTIONS},
@@ -201,7 +302,7 @@ def read_seeds(path):
                 picked, seen = [], set()
                 for row in rows:
                     got = row.strip() if isinstance(row, str) else row
-                    if usable(got) and got not in seen:
+                    if usable(got, limit) and got not in seen:
                         seen.add(got)
                         picked.append(got)
                 if picked:
@@ -230,7 +331,7 @@ def mentions_role(tables, role):
 def inherit_role_limits(tables, bundled, role):
     """`role` を一度も書いていない手元の表に、同梱の表のその役の `not_for` を、同じ名前の軸にだけ当てる。
 
-    `player`（ランダムで作る主人公）の指定は v1.16.0 の同梱の表で足した。それより前の表を書き換えて
+    `player`（ランダムで作る主人公）の指定を持たない古い同梱の表を書き換えて
     `seeds.json` として使っていると、主人公に年齢の軸が付き、143 の年齢と食い違う。
     当てた軸の名前を返す（`"節/軸"`）。手元の表が `role` を書いていれば何もしない（手元の表どおり）。
     """
@@ -272,13 +373,14 @@ class SeedFile(object):
         self.tables = {section: [] for section in SECTIONS}
         self.lock = threading.Lock()
 
-    def current(self):
+    def current(self, lang=None):
+        """今の表。`lang` は表の言語（省けば日本語の表）。言語が変わって読むファイルが替われば読み直す。"""
         with self.lock:
-            self._reload_if_changed()
+            self._reload_if_changed(lang)
             return self.tables
 
-    def _reload_if_changed(self):
-        path = seeds_path(self.mod_dir)
+    def _reload_if_changed(self, lang=None):
+        path = seeds_path(self.mod_dir, lang)
         try:
             stamp = os.stat(path).st_mtime if path else None
         except OSError:
@@ -287,10 +389,10 @@ class SeedFile(object):
             return
         self.path = path
         self.stamp = stamp
-        self.tables = read_seeds(path)
-        bundled = os.path.join(self.mod_dir, DEFAULT_SEEDS_FILE_NAME) if self.mod_dir else None
+        self.tables = read_seeds(path, lang)
+        bundled = bundled_path_of(self.mod_dir, path)
         if path and bundled and os.path.normcase(path) != os.path.normcase(bundled):
-            inherited = inherit_role_limits(self.tables, read_seeds(bundled), "player")
+            inherited = inherit_role_limits(self.tables, read_seeds(bundled, lang), "player")
             if inherited:
                 self.report("[TABLE] {} に主人公（player）の指定が無い。同梱の表の指定を同じ名前の軸に当てた: {}".format(
                     os.path.basename(path), ", ".join(inherited)))
@@ -323,12 +425,12 @@ def pick_axes(axes, count, rng):
 
 
 def cluster(picked, axes):
-    """同じ物を指す軸（名前に「髪」を含む: 髪色・長さ・髪型）は隣り合わせにする。
+    """同じ物を指す軸（名前に「髪」か「hair」を含む: 髪色・長さ・髪型）は隣り合わせにする。
 
     順を混ぜたまま散らばると「髪を片側に流している。三十路に見える。濃い茶色の髪。」のように
     読みにくい文になる。最初に出た位置へ表の順で寄せる。
     """
-    kin = [axis for axis in picked if "髪" in axis[0]]
+    kin = [axis for axis in picked if any(word in axis[0].lower() for word in KIN_WORDS)]
     if len(kin) < 2:
         return picked
     rank = {axis[0]: index for index, axis in enumerate(axes)}
@@ -339,8 +441,10 @@ def cluster(picked, axes):
 
 
 def compose_person(tables, rng, *, look_axes=None, personality_axes=None,
-                   description_axes=None, role=None):
+                   description_axes=None, role=None, lang=None):
     """人物1人ぶんの決まりごとを、句点で繋いだ1本の文にする。空なら ""。
+
+    繋ぎ方は `lang`（省けば `llm.prompt_language()`）の `JOINERS`。表に無い言語は英語の繋ぎ。
 
     鍵=値の形にしない（本文に写る）。軸の名前も載せない。
     外見 → 性格 → 来歴の順は固定で、それぞれの中の順だけ混ぜる
@@ -371,7 +475,8 @@ def compose_person(tables, rng, *, look_axes=None, personality_axes=None,
             row = rng.choice(rows)
             phrases.append(row)
             dropped.update((drops_of.get(section) or {}).get((axis, row), ()))
-    return "。".join(phrases) + ("。" if phrases else "")
+    between, end = t.pick(JOINERS, _lang=lang or llm.prompt_language())
+    return between.join(phrases) + (end if phrases else "")
 
 
 def wants_seed(rng, chance=None):
@@ -383,14 +488,18 @@ def wants_seed(rng, chance=None):
     return rng.randrange(100) < chance
 
 
-def town_roles(residents=None, adventurers=None):
-    """町で名指しする人物の呼び方。`[(鍵, 呼び方), ...]`。"""
+def town_roles(residents=None, adventurers=None, lang=None):
+    """町で名指しする人物の呼び方。`[(鍵, 呼び方), ...]`。
+
+    呼び方は `lang`（省けば `llm.prompt_language()`）の `TOWN_ROLE_FORMATS`。表に無い言語は英語。
+    """
     residents = TOWN_RESIDENTS if residents is None else residents
     adventurers = TOWN_ADVENTURERS if adventurers is None else adventurers
-    roles = [(kind, "{}({})の owner".format(label, kind)) for kind, label in TOWN_OWNERS]
-    roles += [("resident{}".format(i), "residents の{}人目".format(i))
+    owner, resident, adventurer = t.pick(TOWN_ROLE_FORMATS, _lang=lang or llm.prompt_language())
+    roles = [(kind, owner.format(label=label, kind=kind)) for kind, label in TOWN_OWNERS]
+    roles += [("resident{}".format(i), resident.format(i))
               for i in range(1, max(0, residents) + 1)]
-    roles += [("adventurer{}".format(i), "adventurers の{}人目".format(i))
+    roles += [("adventurer{}".format(i), adventurer.format(i))
               for i in range(1, max(0, adventurers) + 1)]
     return roles
 
@@ -406,73 +515,104 @@ def role_class(key):
 
 # ================================================================== 見分けと差し込み
 
-def classify(texts):
+def classify(texts, lang=None):
     """1回の推論の本文の並びから、対象の種類と user 本文の位置を返す。無ければ None。
 
     `("single", index)` / `("town", index)` / `("player", index)`。
     既に種が付いている（同じ本文が2度通った）ときも None。
+    `lang` は印を引く言語（省けば `llm.prompt_language()`）。表に無い言語は None。
     """
+    marks_single = llm.for_language(MARKS_SINGLE, lang)
+    marks_town = llm.for_language(MARKS_TOWN, lang)
+    marks_player = llm.for_language(MARKS_PLAYER, lang)
+    not_single = llm.for_language(NOT_SINGLE, lang) or ()
+    if not (marks_single and marks_town and marks_player):
+        return None
+    seeded = heads(lang or llm.prompt_language())
+    mark_single, mark_name, mark_summary = marks_single
+    mark_town, mark_town_data = marks_town
     joined = "\n".join(texts)
-    if HEAD_SINGLE in joined or HEAD_TOWN in joined:
+    if any(head in joined for head in seeded):
         return None
     for index, text in enumerate(texts):
-        if all(word in text for word in MARK_PLAYER):
+        if all(word in text for word in marks_player):
             return "player", index
-    if not any(word in joined for word in NOT_SINGLE_WORDS):
+    if not any(word in joined for word in not_single):
         for index, text in enumerate(texts):
-            start = text.find(MARK_SINGLE)
+            start = text.find(mark_single)
             if start < 0:
                 continue
             block = text[start:]
-            if MARK_SINGLE_NAME in block and MARK_SINGLE_SUMMARY in block:
+            if mark_name in block and mark_summary in block:
                 return "single", index
-    if MARK_TOWN in joined:
+    if mark_town in joined:
         for index, text in enumerate(texts):
-            if MARK_TOWN in text and MARK_TOWN_DATA in text:
+            if mark_town in text and mark_town_data in text:
                 return "town", index
     return None
 
 
-def non_human_word(text):
-    """単体生成の本文の名前と概要の行から、人でない存在を指す語を返す。無ければ None。"""
-    start = text.find(MARK_SINGLE)
-    if start < 0:
-        return None
-    subject = " ".join(line.strip() for line in text[start:].splitlines()
-                       if line.strip().startswith((MARK_SINGLE_NAME, MARK_SINGLE_SUMMARY)))
-    for word in NON_HUMAN_WORDS:
+def find_word(subject, words):
+    """`words`（語の並びか、正規表現）で `subject` を探し、見つかった語を返す。無ければ None。
+
+    語の並びは並びの順に部分一致で見る（前の版と同じ）。正規表現は最初に当たった所を返す。
+    """
+    if hasattr(words, "search"):
+        found = words.search(subject)
+        return found.group(0) if found else None
+    for word in words or ():
         if word in subject:
             return word
     return None
 
 
-def skipped_word(texts):
+def non_human_word(text, lang=None):
+    """単体生成の本文の名前と概要の行から、人でない存在を指す語を返す。無ければ None。
+
+    `lang` は印と語を引く言語（省けば `llm.prompt_language()`）。表に無い言語は None。
+    """
+    marks = llm.for_language(MARKS_SINGLE, lang)
+    if not marks:
+        return None
+    mark_single, mark_name, mark_summary = marks
+    start = text.find(mark_single)
+    if start < 0:
+        return None
+    subject = " ".join(line.strip() for line in text[start:].splitlines()
+                       if line.strip().startswith((mark_name, mark_summary)))
+    return find_word(subject, t.pick(NON_HUMAN, _lang=lang or llm.prompt_language()))
+
+
+def skipped_word(texts, lang=None):
     """単体生成なのに人でないので種を付けない回なら、その語。記録用。"""
-    found = classify(texts)
+    found = classify(texts, lang)
     if found is None or found[0] != "single":
         return None
-    return non_human_word(texts[found[1]])
+    return non_human_word(texts[found[1]], lang)
 
 
 def inject(texts, tables, rng=None, *, chance=None, residents=None, adventurers=None,
-           look_axes=None, personality_axes=None, description_axes=None):
+           look_axes=None, personality_axes=None, description_axes=None, lang=None):
     """本文の並びに種を足す。`(新しい並び or None, 付けた種の [(呼び方, 文)])`。
 
     変えないときは None（ローダの `rewrite` の約束）。
+    `lang` は印・見出し・添え書き・呼び方を引く言語（省けば `llm.prompt_language()`）。
     """
     rng = RNG if rng is None else rng
-    found = classify(texts)
+    found = classify(texts, lang)
     if found is None:
         return None, []
     kind, index = found
     if not any(tables.get(section) for section in SECTIONS):
         return None, []
+    head_single, head_town = heads(lang or llm.prompt_language())
+    foot_single, foot_player, foot_town = foots(lang or llm.prompt_language())
     compose = lambda role: compose_person(       # noqa: E731
         tables, rng, look_axes=look_axes, personality_axes=personality_axes,
-        description_axes=description_axes, role=role)
+        description_axes=description_axes, role=role, lang=lang)
     seeds = []
     if kind == "single":
-        if non_human_word(texts[index]):
+        if non_human_word(texts[index], lang):
             return None, []
         if wants_seed(rng, chance):
             line = compose("single")
@@ -480,7 +620,7 @@ def inject(texts, tables, rng=None, *, chance=None, residents=None, adventurers=
                 seeds.append(("この人物", line))
         if not seeds:
             return None, []
-        block = "{}\n{}\n{}\n".format(HEAD_SINGLE, seeds[0][1], FOOT_SINGLE)
+        block = "{}\n{}\n{}\n".format(head_single, seeds[0][1], foot_single)
     elif kind == "player":
         if wants_seed(rng, chance):
             line = compose("player")
@@ -488,9 +628,9 @@ def inject(texts, tables, rng=None, *, chance=None, residents=None, adventurers=
                 seeds.append(("主人公", line))
         if not seeds:
             return None, []
-        block = "{}\n{}\n{}\n".format(HEAD_SINGLE, seeds[0][1], FOOT_PLAYER)
+        block = "{}\n{}\n{}\n".format(head_single, seeds[0][1], foot_player)
     else:
-        for key, label in town_roles(residents, adventurers):
+        for key, label in town_roles(residents, adventurers, lang):
             if not wants_seed(rng, chance):
                 continue
             line = compose(role_class(key))
@@ -499,7 +639,7 @@ def inject(texts, tables, rng=None, *, chance=None, residents=None, adventurers=
         if not seeds:
             return None, []
         block = "{}\n{}\n{}\n".format(
-            HEAD_TOWN, FOOT_TOWN,
+            head_town, foot_town,
             "\n".join("- {}: {}".format(label, line) for label, line in seeds))
     new_texts = list(texts)
     new_texts[index] = texts[index].rstrip("\n") + "\n" + block
@@ -515,21 +655,22 @@ def apply(ctx):
     mod_dir = ctx.mod_dir
     write = ctx.logger(LOG_BASENAME)
     seeds = SeedFile(mod_dir, write)
-    count = {"single": 0, "town": 0}
 
-    def run(texts, site):
-        """ローダから、1回の推論で出ていく本文の並びとして呼ばれる。変えなければ None。"""
-        tables = seeds.current()
+    def run(texts, site, lang):
+        """1回の頼みの本文の並び（空でない本文だけ）に種を足した並び。変えなければ None。
+
+        `lang` は印・表・足す文の言語（窓口の `p.lang`。前の版は `llm.prompt_language()` だった）。
+        """
+        tables = seeds.current(lang)
         started = time.monotonic()
-        new_texts, made = inject(texts, tables)
+        new_texts, made = inject(texts, tables, lang=lang)
         if new_texts is None:
-            word = skipped_word(texts)
+            word = skipped_word(texts, lang)
             if word and LOG_SEEDS:
                 write("[SKIP] {} single | 人でない（{}）ので種を付けない".format(site, word))
             return None
         kind = {"この人物": "single", "主人公": "player"}.get(
             made[0][0], "town") if len(made) == 1 else "town"
-        count[kind] = count.get(kind, 0) + 1
         if LOG_SEEDS:
             write("[SEED] {} {} | {}人 ({:.1f}ms)".format(
                 site, kind, len(made), (time.monotonic() - started) * 1000))
@@ -537,80 +678,17 @@ def apply(ctx):
                 write("    {}: {}".format(label, line))
         return new_texts
 
-    # 掛け直しの時点はローダが `modloader.log` に `late-armed on` で残す（こちらの記録へは写さない）。
-    hooks = wrap_outgoing(ctx, run, label="npc variety")
+    # 窓口の後の段（TECH.md §5.18）。本文は頼み全体で見分けるので、空でない本文を並びのまま `run` に渡す（`p.batch`）。
+    window = prompts.window(getattr(ctx, "mod_name", None) or "132_npc_variety", ctx, None, write=write, late=True)
 
-    # 注入した時点で、作ったデータで正しさを確かめておく。
-    # 実経路はゲームが NPC を作るまで通らない（`111_` と同じ方針）。
-    _verify(ctx)
+    @window.edit
+    def edit(p):
+        p.batch(lambda texts: run(texts, p.site, p.lang))
 
-    armed = hooks.armed()
-    tables = seeds.current()
+    # 見分けと差し込みの確かめは固定の入力なので tools/tests/test_npc_variety.py にある（TECH.md §6.1）。
+    tables = seeds.current(llm.prompt_language())
     axes, phrases = table_size(tables)
-    ctx.log("npc variety: armed on {} | {} | log {}".format(
-        ", ".join(armed) if armed else "nothing (targets missing)",
+    ctx.log("npc variety: armed on the late prompt window (all requests) | {} | log {}".format(
         "{}軸 {}句 from {}".format(axes, phrases, os.path.basename(seeds.path))
         if axes else "no table (nothing will be added)",
         log_path))
-
-
-# --------------------------------------------------------------------------
-# 自己検証
-# --------------------------------------------------------------------------
-_SAMPLE_TABLES = {
-    "look": [("髪", ["赤茶の髪を短く刈っている"], 100), ("瞳", ["鳶色の瞳"], 100),
-             ("特徴", ["片目に眼帯"], 0), ("年齢", ["まだ子ども"], 100)],
-    "personality": [("口数", ["無口"], 100)],
-    "description": [("出自", ["川向こうの漁村の生まれ"], 100)],
-    "_not_for": {"look": {"年齢": {"single": {"まだ子ども"}, "owner": {"まだ子ども"},
-                                  "player": "*"}},
-                 "personality": {}, "description": {}},
-}
-_SAMPLE_SINGLE = ["型: - look_description: 外見", "指示",
-                  "【生成するNPC】\n- 名前: 宿屋の主人\n- 概要: 宿を営む\n- 強さのランク: 8\n"]
-_SAMPLE_GUARD = ["型: - look_description: 外見", "衛兵NPCをデザインしろ",
-                 "【生成するNPC】\n- 強さのランク: 8\n"]
-_SAMPLE_DOLL = ["型: - look_description: 外見", "指示",
-                "【生成するNPC】\n- 名前: 石の番人\n- 概要: 遺跡を守る古いゴーレム\n- 強さのランク: 30\n"]
-_SAMPLE_PLAYER = ["あなたはキャラクター生成AIです。",
-                  "**1体のプレイヤーキャラクター**を**ランダムに**生成してください。\n"
-                  "- 今回利用可能な才能点：**30**\n"]
-_SAMPLE_TOWN = ["型", "指示", "【NPCの生成要素】\n- 名前\n【生成対象エリアのデータ】\n"
-                             "- settlement_name: 風の村\n"]
-
-
-def _verify(ctx):
-    rng = random.Random(1)
-    got, made = inject(_SAMPLE_SINGLE, _SAMPLE_TABLES, rng, chance=100)
-    if got is None or len(made) != 1 or HEAD_SINGLE not in got[2] \
-            or "赤茶の髪を短く刈っている" not in got[2] or "眼帯" in got[2] \
-            or "まだ子ども" in got[2] or got[0] != _SAMPLE_SINGLE[0]:
-        ctx.log("VERIFY FAILED: single injection {!r}".format(got), level="ERROR")
-        return
-    again, _made = inject(got, _SAMPLE_TABLES, rng, chance=100)
-    if again is not None:
-        ctx.log("VERIFY FAILED: seeded text was seeded again", level="ERROR")
-        return
-    if inject(_SAMPLE_GUARD, _SAMPLE_TABLES, rng, chance=100)[0] is not None:
-        ctx.log("VERIFY FAILED: guard prompt was touched", level="ERROR")
-        return
-    if inject(_SAMPLE_DOLL, _SAMPLE_TABLES, rng, chance=100)[0] is not None:
-        ctx.log("VERIFY FAILED: non-human prompt was seeded", level="ERROR")
-        return
-    got, made = inject(_SAMPLE_TOWN, _SAMPLE_TABLES, rng, chance=100,
-                       residents=2, adventurers=1)
-    if got is None or len(made) != len(TOWN_OWNERS) + 3 or HEAD_TOWN not in got[2] \
-            or "宿屋(inn)の owner:" not in got[2] \
-            or any("まだ子ども" in line for label, line in made if "owner" in label) \
-            or not all("まだ子ども" in line for label, line in made if "owner" not in label):
-        ctx.log("VERIFY FAILED: town injection {!r}".format(got), level="ERROR")
-        return
-    got, made = inject(_SAMPLE_PLAYER, _SAMPLE_TABLES, rng, chance=100)
-    if got is None or len(made) != 1 or made[0][0] != "主人公" or FOOT_PLAYER not in got[1] \
-            or "鳶色の瞳" not in got[1] or "まだ子ども" in got[1] or got[0] != _SAMPLE_PLAYER[0]:
-        ctx.log("VERIFY FAILED: player injection {!r}".format(got), level="ERROR")
-        return
-    if inject(_SAMPLE_TOWN, _SAMPLE_TABLES, rng, chance=0)[0] is not None:
-        ctx.log("VERIFY FAILED: chance 0 still injected", level="ERROR")
-        return
-    ctx.log("npc variety: self-check passed")

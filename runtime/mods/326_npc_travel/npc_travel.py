@@ -13,7 +13,7 @@
 
 ##### 決まり
 
-- 出るのは友好度（`relationship.player.affinity`）が閾値以上の者。
+- 出るのは好感度（`relationship.player.affinity`）が閾値以上の者。
   出発の瞬間だけ見る
 - 各街に必ず `STAY_MIN` 人（既定2）を残す。
   数えるのは「いまギルドの一覧に出る人」（生存・非同行・旅に出ていない）
@@ -29,14 +29,13 @@
   宿に泊まっても、旅から戻っても、着いた街が動いている。
   街の間の移動は素のゲームで最短 14 日（馬車。徒歩は90日。GAME.md §2.18）で、
   他の街の 7 日の移動より長いので、着く前に必ず終わっていて一度も見えない
-  （実プレイの 30 件中 16 件がこれだった。
-  移動を 7 日より短くする設定を入れているときはこの限りではない）。
+  （移動を 7 日より短くする設定を入れているときはこの限りではない。VERIFICATION.md §3.53）。
   別の街への旅は全部の街で、日が進んだときに引く ― 次にその街へ着いたときの
   「1人欠けている」「知らない冒険者が来ている」を作っているのがそれなので。
   月あたりの出発確率は「同じ街へ向かう割合」で2つに割り当て、
   それぞれの契機で引く
 - 帰ってきた人は `REST_DAYS`（既定 90）の間は次の旅に出ない
-  （実機で同じ人が続けて引かれたので足した。旅先で雇われて解散した人も同じ）
+  （同じ人が続けて旅に出ないため。VERIFICATION.md §3.53。旅先で雇われて解散した人も同じ）
 - 出発も帰還も、プレイヤーがその施設に居る間は次の機会まで延ばす
   （目の前で消えたり湧いたりしない）
 - 旅先で雇われた者は旅を終える。帰さない。解散のときにゲームが
@@ -62,28 +61,31 @@
 - `RETURN_ALL_ON_LOAD` が入 → 全員をその場で帰す（MODを外す前の片付け）
 
 ロードの直後は `world.characters` がほぼ空（GAME.md §2.7 の表）なので、
-ロードのフックの中では動かさず、旗だけ立てる。
+ロードのフックの中では動かさず、人物が揃った最初の組み直しで1回だけ突き合わせる
+（ローダの窓口 `loads.on_settled`）。
 
-版4: 一覧の `execute` のフック2本は、引数を受け取った形のまま元の関数へ渡す
-（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
+冒険者の一覧と「会話する」の一覧は同じ形なので、どちらが出ているかはローダの窓口 `choices` が見分ける
+（`choices.listing()`）。
 """
 
-import os
 import random
 import re
 import sys
 
-from instantale_modloader import arrivals, choices, durations, loads, modnpc, state as loader_state, ui
+from instantale_modloader import arrivals, choices, durations, i18n, llm, loads, modnpc, npcs, state as loader_state, ui
 from instantale_modloader.npcs import npc_stores, save_npcs
 
 from . import travel
+
+#: 画面に出す文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
 #      `tools/check_mods.py` が AST で突き合わせる）------------------------
 DEPART_CHANCE_PERCENT = 30   # 冒険者1人あたり、月あたりの出発確率（%）
 LOCAL_CHANCE_PERCENT = 50    # 出発のうち同じ街の中へ向かう割合（%）
 STAY_MIN = 2                 # 各街に必ず残す人数
-AFFINITY_MIN = 20            # 出発できる友好度の下限
+AFFINITY_MIN = 20            # 出発できる好感度の下限
 AWAY_DAYS_MIN = 30           # 別の街への滞在日数の下限
 AWAY_DAYS_MAX = 90           # 同 上限
 LOCAL_DAYS = 7               # 同じ街の中の滞在日数
@@ -95,6 +97,24 @@ SHOW_LEVEL = True            # 冒険者の一覧に Lv を出す
 LOCAL_ONLY_HERE = True       # 同じ街の中の移動はプレイヤーが居る街でだけ起こす
 AWAY_CONTEXT = "{name}は{origin}から旅をして来て、いまは{where}に滞在している（あと{days}日ほど）。"
 LOCAL_CONTEXT = "{name}はいつものギルドを離れ、いまは{where}に来ている（あと{days}日ほど）。"
+# 上の AWAY_CONTEXT / LOCAL_CONTEXT は会話のプロンプトに足す文。画面の言語ではなくプロンプトの言語で引く。
+
+#: 会話のプロンプトに足す1文の既定（mod.json の default と同じ文）。設定がこの文のままのときだけ、
+#: プロンプトの言語の訳（`lang/<言語>.json`）を足す（手で書いた文は書いたまま）。設定画面も同じ表で既定値を引く。
+DEFAULT_AWAY_CONTEXT = i18n.mark("{name}は{origin}から旅をして来て、いまは{where}に滞在している（あと{days}日ほど）。")
+DEFAULT_LOCAL_CONTEXT = i18n.mark("{name}はいつものギルドを離れ、いまは{where}に来ている（あと{days}日ほど）。")
+#: 会話のプロンプトに入れる居場所「〈土地〉の〈施設〉」と、土地名が読めないときの予備。
+#: ほかの言語の形はプロンプトの言語で lang/ の表から引く（文脈 prompt。画面の形とは別のキー。TECH.md §5.17）。
+PROMPT_WHERE = i18n.mark("{town}の{facility}", _ctx="prompt")
+PROMPT_AREA_FALLBACK = i18n.mark("土地{id}", _ctx="prompt")
+
+# 一覧の添え字の既定の形（mod.json の既定値と同じ文字列）。設定の値がこの形のときだけ訳を引く。
+DEFAULT_LIST_SUFFIX_TEXT = i18n.mark("（{where}）")
+#: 一覧の名前と添え字のつなぎ（既定の形のときだけ使う。手で書いた添え字は名前の直後にそのまま付ける）。
+LIST_LABEL_TEXT = i18n.mark("{name}{suffix}")
+#: 一覧に出す居場所の「〈土地〉の〈施設〉」と、土地名が読めないときの予備。
+WHERE_TEXT = i18n.mark("{town}の{facility}")
+AREA_FALLBACK_TEXT = i18n.mark("土地{id}")
 
 # ---- 設定にしない定数 ----------------------------------------------------
 LOG_BASENAME = "npc_travel.log"
@@ -107,11 +127,6 @@ CONVERSATION_SPEC = "ConversationStartManager"
 
 #: 一覧の名前の末尾に付けた Lv。付け直す前に剥がす（何度描き直しても増えない）。
 LEVEL_RE = re.compile(r"\s*Lv\d+$")
-
-#: 冒険者の一覧ではありえない spec。1つでも見えたら別の画面（`320_` と同じ）。
-OTHER_SCREEN_SPECS = ("ConversationEndManager", "MovePhaseManager",
-                      "DisplayTalkChoice", "DisplayQuestChoice",
-                      "QuestChoiceManager")
 
 #: ロードの入口。新規と続きの両方（名前では決められない。GAME.md §1.3）。
 #: 包むのはローダの窓口 `loads`（TECH.md §3.3.21）。
@@ -126,7 +141,7 @@ def _store():
     """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5）。"""
     store = getattr(sys, STORE_ATTR, None)
     if not isinstance(store, dict):
-        store = {"worlds": None, "reconcile": False, "rng": random.Random()}
+        store = {"worlds": None, "rng": random.Random()}
         setattr(sys, STORE_ATTR, store)
     return store
 
@@ -142,25 +157,6 @@ def id_of(obj):
         return str(obj)
     value = getattr(obj, "id", None)
     return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
-
-
-def area_size(app, area_id):
-    """土地の種類。実行時の `Area.size` は読めないのでセーブ側から（GAME.md §2.7）。"""
-    for attr in ("save_data_dict", "world_dict"):
-        container = getattr(app, attr, None)
-        if not isinstance(container, dict):
-            continue
-        holders = [container]
-        inner = container.get("world_data")
-        if isinstance(inner, dict):
-            holders.append(inner)
-        for holder in holders:
-            areas = holder.get("areas")
-            entry = areas.get(str(area_id)) if isinstance(areas, dict) else None
-            size = entry.get("size") if isinstance(entry, dict) else None
-            if isinstance(size, str) and size:
-                return size
-    return ""
 
 
 def roster_lists(app, area, area_id):
@@ -249,11 +245,6 @@ def level_of(app, npc_id):
     return None
 
 
-def is_dead(character):
-    config = getattr(character, "config", None)
-    return bool(config.get("is_dead")) if isinstance(config, dict) else False
-
-
 def facility_of_character(character):
     """Character の今の施設 id。`location` は Facility か id の文字列（GAME.md §2.7）。"""
     return id_of(getattr(character, "location", None))
@@ -287,15 +278,36 @@ def area_of_facility(app, facility_id, preferred=""):
     return ""
 
 
-def area_name(area, area_id):
-    name = getattr(area, "name", None)
-    return name if isinstance(name, str) and name.strip() else "土地{}".format(area_id)
+def prompt_form(text, lang=None):
+    """会話のプロンプトに入れる形（原文 `text`）の、言語 `lang`（省けば今のプロンプトの言語）の形。
+
+    lang/ の表の文脈 prompt のキーを引く。表に無い言語は英語の形（前の版は日本語の形だった）。
+    """
+    return t(text, _ctx="prompt", _lang=lang or llm.prompt_language())
+
+
+def context_template(template, lang=None):
+    """会話に足す1文の文型。設定が既定の文のままなら言語 `lang`（省けば今のプロンプトの言語）の訳（無ければ設定のまま）。"""
+    if template in (DEFAULT_AWAY_CONTEXT, DEFAULT_LOCAL_CONTEXT):
+        return t.lookup(template, lang or llm.prompt_language())
+    return template
+
+
+def area_name(app, area, area_id, shown=False, lang=None):
+    """土地の名前。読めなければ「土地{id}」（ローダの `ui.area_name`。切らない）。
+
+    `shown` が真のときは画面に出す形（予備の呼び名を訳す）。偽なら LLM へ渡す形で、
+    予備の呼び名は言語 `lang`（省けば今のプロンプトの言語）の形（`PROMPT_AREA_FALLBACK`）。
+    """
+    fallback = (t(AREA_FALLBACK_TEXT, id=area_id) if shown
+                else prompt_form(PROMPT_AREA_FALLBACK, lang).format(id=area_id))
+    return ui.area_name(app, area, fallback=fallback, limit=None)
 
 
 # ============================================================ 本体
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME)
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "326_npc_travel"
+    owner = ctx.mod_name or "326_npc_travel"
     store = _store()
     if store["worlds"] is None:
         store["worlds"] = loader_state.WorldStore(
@@ -332,6 +344,10 @@ def apply(ctx):
         _key, bucket = bucket_of(app)
         return travel.seen_of(bucket)
 
+    def returned_table(app):
+        _key, bucket = bucket_of(app)
+        return travel.returned_of(bucket)
+
     def start_rest(app, npc_id, name, day):
         """帰ってきた（解散した）日を控える。日が読めないときは休み無し。"""
         if day is None or REST_DAYS <= 0:
@@ -344,7 +360,8 @@ def apply(ctx):
         towns = {}
         for area_id, area in (ui.world_areas(app) or {}).items():
             area_id = str(area_id)
-            size = area_size(app, area_id)
+            # 実行時の `Area.size` は読めないのでセーブ側から（ローダの `ui.area_size`。GAME.md §2.7）
+            size = ui.area_size(app, area_id)
             if size and not travel.is_town(size):
                 continue
             if not any(ui.facilities_of(node) for node in ui.nodes_of(area)):
@@ -389,22 +406,23 @@ def apply(ctx):
                          exclude_facility=current_facility)
         return with_room(trips, found)
 
-    def where_text(app, area_id, facility_id):
-        """「〈土地〉の〈施設〉」。施設名が読めなければ土地だけ。"""
+    def where_text(app, area_id, facility_id, shown=False, lang=None):
+        """「〈土地〉の〈施設〉」。施設名が読めなければ土地だけ。
+
+        `shown` が真のときは画面に出す形（訳を引く）。会話のプロンプトに足す文には偽で呼び、
+        形は言語 `lang`（省けば今のプロンプトの言語）で選ぶ。
+        """
         area = (ui.world_areas(app) or {}).get(str(area_id))
-        town = area_name(area, area_id)
+        town = area_name(app, area, area_id, shown=shown, lang=lang)
         facility, _node = ui.find_facility(area, facility_id)
         name = ui.facility_name(app, facility) if facility is not None else ""
-        return "{}の{}".format(town, name) if name else town
+        if not name:
+            return town
+        if shown:
+            return t(WHERE_TEXT, town=town, facility=name)
+        return prompt_form(PROMPT_WHERE, lang).format(town=town, facility=name)
 
     # ------------------------------------------------------------ 冒険者を数える
-    def affinity_of(app, npc_id, character):
-        value = travel.affinity_value(getattr(character, "relationship", None))
-        if value is None:
-            value = travel.affinity_value(
-                (save_npcs(app).get(str(npc_id)) or {}).get("relationship"))
-        return value
-
     def guild_members(app, area, area_id, trips, day):
         """`(一覧に出る人数, 出発できる id の並び)`。
 
@@ -428,14 +446,14 @@ def apply(ctx):
             if isinstance(trip, dict) and trip.get("kind") != travel.LOCAL:
                 continue
             character = ui.character_of(app, npc_id)
-            if character is None or is_dead(character):
+            if character is None or npcs.is_dead(character):
                 continue
             if npc_id in present:
                 continue
             present.append(npc_id)
             if npc_id in trips:
                 continue                # 同じ街に出ている最中。数えるが、また出さない
-            affinity = affinity_of(app, npc_id, character)
+            affinity = npcs.affinity_of(app, npc_id)
             if affinity is None or affinity < AFFINITY_MIN:
                 continue
             if travel.is_resting(rest, npc_id, day):
@@ -560,6 +578,11 @@ def apply(ctx):
             facility_drop(dest, npc_id)
         restore_rosters(app, npc_id, trip)
         trips.pop(npc_id, None)
+        # 出発は「セーブの日付 < 出発の日」で巻き戻せるが、帰したことは台帳から行が消えるので手掛かりが残らない。
+        # 次の save_game より前に落ちると、セーブでは旅先に居るのに旅の行が無く、誰も帰さない。
+        # 旅の写しを残し、次のロードで帰したことがセーブに届いていなければ旅を戻す（`reconcile`）。
+        returned_table(app)[str(npc_id)] = {"name": trip.get("name"), "home_day": ui.game_day(app),
+                                            "trip": dict(trip)}
         start_rest(app, npc_id, trip.get("name"), ui.game_day(app))
         write("return: {} ({}) -> {}/{} ({})".format(
             trip.get("name"), npc_id, trip["origin_area"], facility_id, reason))
@@ -641,7 +664,7 @@ def apply(ctx):
                 close_hired(app, trips, npc_id, trip, day)
                 changed = True
                 continue
-            if character is not None and is_dead(character):
+            if character is not None and npcs.is_dead(character):
                 close_without_moving(app, trips, npc_id, trip, "died on the road")
                 changed = True
                 continue
@@ -759,13 +782,43 @@ def apply(ctx):
             send_off(app, day, 0, travel.LOCAL)
 
     # ------------------------------------------------------------ ロードの突き合わせ
+    def revive_returns(app, trips, day):
+        """帰したことがセーブに届いていない旅を台帳へ戻す。戻したら True。
+
+        届いていないとみなすのは、セーブの日付が帰した日より前か、その人がまだ旅先に居るとき
+        （施設での移動は日数が進まないので日付だけでは見分けられない）。
+        どちらでもなければ帰したことはセーブに入っているので、写しを捨てるだけ。
+        """
+        returned = returned_table(app)
+        if not returned:
+            return False
+        rest = rest_table(app)
+        for npc_id in sorted(returned, key=ui.id_sort_key):
+            row = returned.pop(npc_id)
+            trip = row.get("trip") if isinstance(row, dict) else None
+            if not isinstance(trip, dict) or npc_id in trips:
+                continue
+            character = ui.character_of(app, npc_id)
+            if character is None:
+                continue
+            home_day = row.get("home_day")
+            before_return = (day is not None and isinstance(home_day, int) and day < home_day)
+            still_away = (facility_of_character(character) == trip.get("dest_facility")
+                          and id_of(getattr(character, "current_area", None)) == trip.get("dest_area"))
+            if before_return or still_away:
+                trips[npc_id] = trip
+                rest.pop(npc_id, None)
+                write("reconcile: the return of {} ({}) did not reach the save; the trip is back"
+                      .format(trip.get("name"), npc_id))
+        return True
+
     def reconcile(app):
         key, trips = ledger(app)
-        if not trips and not hired_table(app) and not rest_table(app):
+        if not trips and not hired_table(app) and not rest_table(app) and not returned_table(app):
             return
         day = ui.game_day(app)
+        changed = revive_returns(app, trips, day)
         write("reconcile: playthrough {!r} day {} trips {}".format(key, day, len(trips)))
-        changed = False
         for npc_id in sorted(trips, key=ui.id_sort_key):
             trip = trips[npc_id]
             if not isinstance(trip, dict):
@@ -824,15 +877,16 @@ def apply(ctx):
         settle(app, day, "reconcile")
 
     # ------------------------------------------------------------ 会話の文脈
-    def travel_note(app, npc_id, trip):
+    def travel_note(app, npc_id, trip, lang=None):
+        """会話に足す旅の1文。`lang` は足す先のリクエストの言語（省けば今のプロンプトの言語）。"""
         day = ui.game_day(app)
         origin_area = (ui.world_areas(app) or {}).get(trip["origin_area"])
         fields = {"name": trip.get("name") or ui.character_name(app, npc_id),
-                  "origin": area_name(origin_area, trip["origin_area"]),
-                  "where": where_text(app, trip["dest_area"], trip["dest_facility"]),
+                  "origin": area_name(app, origin_area, trip["origin_area"], lang=lang),
+                  "where": where_text(app, trip["dest_area"], trip["dest_facility"], lang=lang),
                   "days": travel.days_left(trip, day) if day is not None else ""}
         template = AWAY_CONTEXT if trip.get("kind") == travel.AWAY else LOCAL_CONTEXT
-        return travel.format_context(template, **fields)
+        return travel.format_context(context_template(template, lang), **fields)
 
     def travel_notes(info):
         """会話相手が旅の途中なら、`profile` に足す1文。
@@ -852,7 +906,8 @@ def apply(ctx):
         trip = trips.get(npc_id)
         if not isinstance(trip, dict):
             return None
-        note = travel_note(app, npc_id, trip)
+        # 言語はローダが渡すリクエストの言語（包んだ会話の関数のモジュールの言語）。前の版のローダには無いので今のプロンプトの言語
+        note = travel_note(app, npc_id, trip, info.get("lang"))
         if note:
             write("context[{}]: {} +{} chars".format(info.get("site"), trip.get("name"), len(note)))
         return note or None
@@ -862,7 +917,6 @@ def apply(ctx):
     # 名簿には残してあるので、ゲームが名簿だけで組むならここは何もしない
     # （足す前に spec の引数で突き合わせるので二重にならない）。
     screen = ui.Screen(ctx, write, tag="npc travel", mark=MARK)
-    listing = {"armed": False}
 
     def local_trips_here(app, area_id):
         """この街の中に出ている人 `{npc_id: 行}`。"""
@@ -884,7 +938,10 @@ def apply(ctx):
 
     def list_label(app, npc_id, trip):
         name = ui.character_name(app, npc_id, fallback=trip.get("name") or npc_id)
-        where = where_text(app, trip["dest_area"], trip["dest_facility"])
+        where = where_text(app, trip["dest_area"], trip["dest_facility"], shown=True)
+        if LOCAL_LIST_SUFFIX == DEFAULT_LIST_SUFFIX_TEXT:
+            suffix = travel.format_context(t(DEFAULT_LIST_SUFFIX_TEXT), where=where, name=name)
+            return t(LIST_LABEL_TEXT, name=name, suffix=suffix) if suffix else name
         suffix = travel.format_context(LOCAL_LIST_SUFFIX, where=where, name=name)
         return "{}{}".format(name, suffix) if suffix else name
 
@@ -904,12 +961,11 @@ def apply(ctx):
                 entry["text"] = with_level(app, str(args[0]), entry.get("text"))
 
     def fix_adventurer_list(app, buttons):
-        """冒険者の一覧なら、同じ街に出ている人を並べ（居場所を添え）、レベルを出す。"""
-        if not listing["armed"]:
-            return
-        names = [ui.spec_cls_name(entry) for entry in buttons]
-        if any(name in OTHER_SCREEN_SPECS for name in names):
-            listing["armed"] = False
+        """冒険者の一覧なら、同じ街に出ている人を並べ（居場所を添え）、レベルを出す。
+
+        「会話する」の一覧と同じ形なので、どちらの一覧かはローダの窓口 `choices` が見分ける（`choices.listing()`）。
+        """
+        if choices.listing() != choices.LISTING_ADVENTURER:
             return
         at = screen.back_button_index(buttons)
         if at is None:
@@ -927,7 +983,7 @@ def apply(ctx):
         for npc_id in sorted(trips, key=ui.id_sort_key):
             trip = trips[npc_id]
             character = ui.character_of(app, npc_id)
-            if npc_id in party or (character is not None and is_dead(character)):
+            if npc_id in party or (character is not None and npcs.is_dead(character)):
                 continue
             label = list_label(app, npc_id, trip)
             if npc_id in listed:
@@ -954,64 +1010,53 @@ def apply(ctx):
         if SHOW_LEVEL:
             show_levels(app, buttons)
 
-    # ================================================================ フック
-    @ctx.wrap("__main__:DisplayAdventurerTalkChoice.execute",
-              required=False, safe=True)
-    def adventurer_list_execute(orig, self, *args, **kwargs):
-        listing["armed"] = True
-        return orig(self, *args, **kwargs)
-
-    @ctx.wrap("__main__:DisplayTalkChoice.execute", required=False, safe=True)
-    def talk_list_execute(orig, self, *args, **kwargs):
-        # 「会話する」の一覧は冒険者の一覧と同じ形なので、明示的に旗を下ろす（`320_`）。
-        listing["armed"] = False
-        return orig(self, *args, **kwargs)
+    # ================================================================ 窓口
+    # 一覧の印を立てる包みは全 MOD の適用の後に boot が立てるが、ここで呼んでも同じ世代では1回だけ。
+    choices.install_listing(ctx)
 
     def after_days(call):
         """日が進んだ後に見回る（ローダの日数の関所 `durations.on_days`）。日数の進め方には触らない。
 
         数えるのは暦の前後の差（`call.moved`。暦が読めなければ関所が渡した日数）。
+        例外は窓口が記録する（TECH.md §3.3.21）。
         """
-        try:
-            patrol(call.app, call.moved, "days elapsed")
-        except Exception:
-            ctx.log_exc("npc travel: patrol after elapse_days failed")
+        patrol(call.app, call.moved, "days elapsed")
 
     durations.on_days(owner, ctx, after=after_days, write=write)
 
     def after_move(call):
         """プレイヤーが施設を移った後（ローダの窓口 `arrivals`）。待たせていた帰還があれば果たす。"""
-        try:
-            patrol(call.app, 0, "player moved")
-        except Exception:
-            ctx.log_exc("npc travel: patrol after move failed")
+        patrol(call.app, 0, "player moved")
 
     arrivals.on(owner, ctx, (arrivals.FACILITY,), after=after_move, write=write)
 
     def on_load(call):
         worlds.forget()
-        store["reconcile"] = True
         write("{}: reconcile armed".format(call.label))
 
     loads.on(owner, ctx, LOAD_KINDS, after=on_load, write=write)
 
+    def reconcile_after_load(call):
+        """ロードの後、人物が揃った最初の組み直しで1回（ローダの窓口 `loads.on_settled`）。
+
+        ロードの直後は `world.characters` がほぼ空なので、ロードのフックの中では突き合わせない。
+        例外は窓口が記録する（TECH.md §3.3.21）。
+        """
+        with worlds.lock:
+            reconcile(call.app)
+
+    # 冒険者の一覧の手当て（下の refresh）の後に突き合わせるので、choices.provide より前に登録する
+    # （後から預けた refresh が先に呼ばれる）。
+    loads.on_settled(owner, ctx, reconcile_after_load, kinds=LOAD_KINDS, write=write)
+
     def refresh_choice_buttons(self, _buttons):
-        """ロードの後の突き合わせと、冒険者の一覧の手当て。"""
+        """冒険者の一覧の手当て。"""
         try:
             buttons = getattr(self, "buttons", None)
             if isinstance(buttons, list):
                 fix_adventurer_list(self, buttons)
         except Exception:
             ctx.log_exc("npc travel: cannot fix the adventurer list")
-        if store["reconcile"]:
-            characters = getattr(getattr(self, "world", None), "characters", None)
-            if isinstance(characters, dict) and len(characters) > 1:
-                store["reconcile"] = False
-                try:
-                    with worlds.lock:
-                        reconcile(self)
-                except Exception:
-                    ctx.log_exc("npc travel: reconcile failed")
 
     # 選択肢と押下はローダの窓口 `choices`（TECH.md §3.3.14）に預ける。
     choices.provide(ctx, screen, refresh=refresh_choice_buttons)

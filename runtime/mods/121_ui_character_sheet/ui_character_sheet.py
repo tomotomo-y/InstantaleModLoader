@@ -5,7 +5,7 @@
 左半分は出自と健康状態だけ。
 キャラクタが持っている手配度・スキル・特性はどこにも出ていない。
 
-やっていることは2つ。
+やっていることは4つ。
 
 1. 枠を広げる。
    `hud.character_sheet_layout` の四辺を窓に対する割合で置き直す（`PANEL_LEFT` ほか）。
@@ -16,6 +16,13 @@
    特性はゲームが作って一度も使っていない箱（`character_sheet_empty`）を借り、
    手配度とスキルは Label を2枚足す。
    何を出すかは `sheet.py`。
+   スキルの箱には、ほかの MOD がローダの窓口 `sheet_text`（TECH.md §3.3.43）に置いた項目も
+   スキル名の後ろに並べ、説明の窓にも件を足す。
+3. 健康状態の欄を書き直す。
+   ゲームが英語のまま並べた部位と段階を日本語の行にし、
+   下がっている能力値は欄にマウスを乗せたときの説明の窓に出す（GAME.md §2.19.1）。
+4. 出自と手配度は、文が箱に収まらないときだけ、マウスを乗せると全文を説明の窓に出す
+   （手配度は `MAX_WANTED_LINES` で並べなかった土地も含める）。
 
 ### なぜ開くたびに書くのか
 
@@ -28,8 +35,8 @@
 
 ### なぜ倍率ではなく割合なのか
 
-最初は「ゲームが決めた寸法の 1.4 倍」で書いたが、
-これは**窓を小さくすると下の情報欄や本文に食い込む**。
+「ゲームが決めた寸法の倍率」で書くと、
+**窓を小さくしたときに下の情報欄や本文に食い込む**（VERIFICATION_LOG.md §2.46）。
 ゲームの各欄は窓に対する割合で置かれているので、こちらも同じ土俵に乗せる。
 四辺を割合で決めれば、どの大きさでも他の欄との位置関係が変わらない。
 
@@ -53,10 +60,16 @@ TECH.md §3.10 の「完全に元通りにはならないもの」に当たる�
 import os
 import sys
 
-from instantale_modloader import frames, ui
+from instantale_modloader import abilities, frames, i18n, sheet_text, ui
+from instantale_modloader import hud as hud_window   # 中の hud という名前の変数に隠れないよう別名で
 from instantale_modloader.state import playthrough_key, world_filename
 
 from . import sheet
+
+t = i18n.translator(__file__)
+
+#: レベル行と二つ名の間の空き。
+EPITHET_GAP = i18n.mark("　")
 
 # ---------------------------------------------------------------- 設定
 #: 枠の四辺。
@@ -70,7 +83,7 @@ from . import sheet
 #: 能力値の箱が書体によってはぎりぎりだったので、上へ広げて縦の余裕に充てている。
 #: 左端 0.02 は画面下のステータス欄（Atk/Def の箱）の左端。
 #: 箱は `size_hint 0.2, center_x 0.12` で置かれていて、左端は 0.12 - 0.2/2 = 0.02
-#: （212 のプローブで実測。`out/character_sheet.log` の `status_label^1`）。
+#: （`212_probe_character_sheet` の採寸）。
 #: 広げたぶんは手配度の箱の幅に充てている（`sheet.BOXES`）。
 PANEL_LEFT = 0.02
 PANEL_RIGHT = 0.645
@@ -88,24 +101,24 @@ MARK = ui.MOD_WIDGET_PREFIX + "character_sheet"
 #: 窓の大きさの見張りを `Window` に控える属性名（`ui.window_watcher` が注入し直すたびに付け替える）。
 WINDOW_ATTR = MARK + "_on_resize"
 
-HUD_MODULE = "scripts.hud.new_hud"
+#: マウスの位置の見張りを `Window` に控える属性名（注入し直すたびに付け替える）。
+MOUSE_ATTR = MARK + "_on_mouse"
+
+#: 説明の窓の目印（注入し直したときに前の世代の窓を見つけて外す）。
+DETAIL_MARK = MARK + "_detail"
+
+#: 説明の窓の効果の行の色（名前の白と説明の灰色の間で目に付く色）。
+DETAIL_EFFECT = (0.93, 0.80, 0.52, 1)
+#: いまの場面で効いていない効果の色。説明の灰色と並ぶと見分けにくいので、効果の色を暗くする。
+DETAIL_INACTIVE = (0.45, 0.39, 0.27, 1)
+#: 説明の窓で、手配されている土地（手配度 0 未満）の行の色。`317_` の評判の画面の悪名と同じ赤。
+DETAIL_ALERT = (0.886, 0.329, 0.282, 1)
 
 
 def apply(ctx):
     state = {"reported": False, "hud": None}
 
-    def hud_module():
-        return sys.modules.get(HUD_MODULE)
-
     # ------------------------------------------------------------ 寸法
-    def window_size():
-        """窓の実寸。取れなければ `None`（画面の無い環境では何もしない）。"""
-        try:
-            from kivy.core.window import Window
-            return float(Window.width), float(Window.height)
-        except Exception:
-            return None
-
     def is_open(layout):
         """人物欄が開いているか。閉じているときは触らない。
 
@@ -130,10 +143,10 @@ def apply(ctx):
         """
         if not is_open(layout):
             return False
-        window = window_size()
-        if window is None:
+        # 窓の実寸。取れなければ (0, 0)（画面の無い環境では何もしない）。
+        width, height = ui.window_size()
+        if not width:
             return False
-        width, height = window
         layout.size = ((PANEL_RIGHT - PANEL_LEFT) * width,
                        (PANEL_BOTTOM - PANEL_TOP) * height)
         layout.pos_hint = {
@@ -201,7 +214,7 @@ def apply(ctx):
 
     def add_border(widget):
         """枠線はゲームの描き方を借りる。引けなければ枠線なしで進む。"""
-        module = hud_module()
+        module = sys.modules.get(ui.HUD_MODULE)
         for name in ("add_border", "add_border_before"):
             painter = getattr(module, name, None) if module is not None else None
             if not callable(painter):
@@ -238,8 +251,8 @@ def apply(ctx):
         if button is not None and frames.attr(button, "parent") is layout:
             return button
         # 大きさは正方形の固定値（ゲームの upx で拡縮）。
-        # `place()` で箱の割合を与えない ― 割合だと窓の形に引きずられて横長に潰れ、
-        # 絵柄（円弧）が楕円になる（実機で確認）。
+        # `place()` で箱の割合を与えない。割合だと窓の形に引きずられて横長に潰れ、
+        # 絵柄が歪む（VERIFICATION_LOG.md §2.46）。
         button = ui.make_icon_button(size=24.0,
                                      pos_hint=dict(sheet.REROLL_POS))
         if button is None:
@@ -279,7 +292,9 @@ def apply(ctx):
         """人物欄に出ている相手。プレイヤーと決めつけない。
 
         名前で引き当てる。
-        合う相手が居なければプレイヤーを返す（素の人物欄はプレイヤーのもの）。
+        名前が無ければプレイヤーを返す（素の人物欄はプレイヤーのもの）。
+        名前があって合う相手が居なければ None（ロード直後は名簿がほぼ空。GAME.md §2.8）。
+        プレイヤーを返すと、ほかの人物の欄にプレイヤーの手配度・二つ名・特性を描く。
         """
         player = frames.attr(app, "player")
         player = None if player is frames.MISSING else player
@@ -295,24 +310,22 @@ def apply(ctx):
             for character in characters.values():
                 if getattr(character, "name", None) == name:
                     return character
-        return player
+        return None
 
-    def wanted_text(app, character):
+    def wanted_rows(app, character):
+        """手配度の `(箱の文, 全件)`。箱は `MAX_WANTED_LINES` で切り、全件は説明の窓に出す。"""
         areas = ui.world_areas(app)
-        world = frames.attr(app, "world")
-        holders = [app] if world in (frames.MISSING, None) else [app, world]
-        raw = sheet.raw_areas(holders)
-        sizes = sheet.area_sizes(areas, raw)
-        entries = sheet.wanted_entries(
-            areas, sizes, frames.attr(character, "area_history"),
-            max_lines=MAX_WANTED_LINES)
+        sizes, saved = sheet.area_sizes(areas, lambda area_id: ui.area_size(app, area_id))
+        every = sheet.wanted_entries(
+            areas, sizes, ui.lawfulness_by_area(character), max_lines=None)
+        entries = every[:MAX_WANTED_LINES]
         if not state["reported"]:
             # どこから規模を読めたのかは、後で食い違ったときに最初に見る所。
             state["reported"] = True
             ctx.log("character sheet: {} area(s), size from {} ({} shown)".format(
-                len(areas or {}), "the save's area table" if raw else "the bgm path",
+                len(areas or {}), "the save's area table" if saved else "the bgm path",
                 len(entries)))
-        return sheet.wanted_text(entries)
+        return sheet.wanted_text(entries), every
 
     def epithet_text(app, character):
         """世界の二つ名。評判 MOD の控えがあれば出す。無ければ空。
@@ -334,6 +347,18 @@ def apply(ctx):
         return sheet.epithet_text(
             sheet.reputation_epithet(ctx.read_json(path, None)))
 
+    def trait_effects(app, character):
+        """特性の効果 MOD の控えがあれば `{名前: 効果の文}`。無ければ空（名前だけ出す）。
+
+        読み方は二つ名と同じ（フォルダを作らない・周回の鍵で引く・別人の人物欄には出さない）。
+        """
+        player = frames.attr(app, "player")
+        if player is frames.MISSING or player is None or character is not player:
+            return {}
+        path = os.path.join(ctx.state_dir, sheet.TRAIT_EFFECTS_DIRNAME,
+                            world_filename(playthrough_key(app)))
+        return sheet.trait_effect_texts(ctx.read_json(path, None))
+
     def write_epithet(hud, epithet):
         """レベル行の続きに二つ名を書く。無ければ素の行に戻す。
 
@@ -348,7 +373,7 @@ def apply(ctx):
         written = getattr(info, MARK + "_written", None)
         if isinstance(written, dict) and base == written.get("full"):
             base = written.get("base", base)
-        full = base + "　" + epithet if epithet else base
+        full = base + t(EPITHET_GAP) + epithet if epithet else base
         try:
             info.text = full
         except Exception:
@@ -393,11 +418,42 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("character sheet: could not place the reroll button")
 
+    def write_health(hud, character):
+        """健康状態の欄を、部位と段階を日本語にした行で書き直す。怪我が無ければゲームの文に任せる。
+
+        ゲームはこの欄を開くたびに書き直すが、書き直さないままこちらの塗りだけが走ることもある
+        （`write_epithet` と同じ）。怪我が治った後にこちらの行が残っていたら、ゲームの文へ戻す。
+        """
+        box = frames.attr(hud, sheet.HEALTH_BOX, None)
+        if box is None:
+            return
+        text = sheet.health_text(frames.attr(character, "body_parts", None))
+        written = getattr(box, MARK + "_health", None)
+        if text is None:
+            if written is not None and frames.text_of(box, "text") == written:
+                text = sheet.health_fine_text()
+            else:
+                return
+        try:
+            box.text = text
+        except Exception:
+            return
+        setattr(box, MARK + "_health", text)
+
+    def health_details(character):
+        """健康状態の説明の行。能力値は補正を足す前の値で比べる（補正はローダの連携 API が後から足す）。"""
+        return sheet.health_details(
+            frames.attr(character, "body_parts", None),
+            frames.attr(character, "original_ability_scores", None),
+            abilities.raw(character, "ability_scores"))
+
     def paint(app, hud, boxes, reroll=None):
         character = sheet_character(app, hud)
         if character is None:
             return
-        boxes["wanted"].text = wanted_text(app, character)
+        write_health(hud, character)
+        wanted, every_wanted = wanted_rows(app, character)
+        boxes["wanted"].text = wanted
         epithet = epithet_text(app, character)
         write_epithet(hud, epithet)
         if reroll is not None:
@@ -405,18 +461,222 @@ def apply(ctx):
             ui.show_widget(reroll, bool(epithet))
             if epithet:
                 place_reroll(hud, reroll)
-        boxes["skills"].text = sheet.list_text(
-            sheet.SKILLS_HEADING, sheet.names_of(frames.attr(character, "skills")))
-        # 既定を None にして「無い」も「None が入っている」も1つの判定で弾く。
-        # 番人だけを見ていた版は、ゲームが箱を作る前（`character_sheet_empty` が None）に
-        # `None.text = ...` を踏んでいた。
-        # `safe=True` がゲームを守るので落ちはしないが、
-        # そこで降りるためこの後の塗りが全部飛ぶ。
-        # 同じ関数の他の2箇所は最初から両方見ている（下の `place` / `copy_style`）。
+        skills = frames.attr(character, "skills")
+        traits = frames.attr(character, "traits")
+        # ほかの MOD がスキルの箱に足す項目（ローダの窓口 `sheet_text`。TECH.md §3.3.43）
+        try:
+            extra = sheet_text.entries(app, character, sheet_text.SKILLS)
+        except Exception:
+            ctx.log_exc("character sheet: cannot read the sheet_text entries")
+            extra = []
+        boxes["skills"].text = sheet.list_text(i18n.game(sheet.SKILLS_HEADING),
+                                               sheet.names_of(skills) + sheet.window_lines(extra))
+        # 既定を None にして「無い」も「None が入っている」も1つの判定で弾く
+        # （ゲームが箱を作る前は `character_sheet_empty` が None）。
+        # 踏むと `safe=True` で落ちはしないが、そこで降りるためこの後の塗りが全部飛ぶ。
         traits_box = frames.attr(hud, sheet.TRAITS_BOX, None)
         if traits_box is not None:
-            traits_box.text = sheet.list_text(
-                sheet.TRAITS_HEADING, sheet.names_of(frames.attr(character, "traits")))
+            traits_box.text = sheet.list_text(t(sheet.TRAITS_HEADING), sheet.names_of(traits))
+        # マウスを乗せたときの説明（`on_mouse`）。開いた人物のものを控える。
+        state["character"] = character
+        state["details"] = {
+            "traits": sheet.trait_details(traits, trait_effects(app, character)),
+            "skills": sheet.skill_details(skills) + sheet.window_details(extra),
+            "health": health_details(character),
+            "background": sheet.background_details(
+                frames.text_of(frames.attr(hud, sheet.BACKGROUND_BOX, None), "text")),
+            "wanted": sheet.wanted_details(every_wanted),
+        }
+        # 上限で切った手配度は、箱に収まって見えても窓を出す（切った土地はどこにも出ていない）。
+        state["truncated"] = {"wanted": len(every_wanted) > MAX_WANTED_LINES}
+
+    # ------------------------------------------------------------ マウスオーバーの説明
+    def detail_widget(hud):
+        """説明の窓（1枚を使い回す）。HUD の置き場に無ければ足す。"""
+        from kivy.graphics import Color, Rectangle
+        from kivy.uix.floatlayout import FloatLayout
+        from kivy.uix.label import Label
+        from instantale_modloader import panels
+
+        widget = state.get("detail")
+        if widget is None:
+            widget = FloatLayout(size_hint=(None, None))
+            with widget.canvas.before:
+                Color(*panels.BG)
+                shade = Rectangle()
+            widget.bind(pos=lambda w, v: setattr(shade, "pos", v),
+                        size=lambda w, v: setattr(shade, "size", v))
+            panels.border(widget)
+            label = Label(markup=True, halign="left", valign="top", size_hint=(None, None))
+            widget.add_widget(label)
+            widget.label = label
+            setattr(widget, DETAIL_MARK, True)
+            state["detail"] = widget
+        host = ui.overlay_host(hud)
+        for child in list(frames.attr(host, "children", None) or []):
+            if child is not widget and getattr(child, DETAIL_MARK, False):
+                host.remove_widget(child)       # 注入し直す前の世代の窓
+        if widget.parent is not host:
+            if widget.parent is not None:
+                widget.parent.remove_widget(widget)
+            host.add_widget(widget)
+        return widget
+
+    def hide_detail():
+        """説明の窓を消す。注入し直す前の世代が出したままの窓も一緒に片付ける
+        （マウスが動かないと新しい世代の見張りは呼ばれず、古い窓が残る）。"""
+        widget = state.get("detail")
+        state["hovering"] = None
+        if widget is not None and widget.parent is not None:
+            widget.parent.remove_widget(widget)
+        hud = state.get("hud")
+        if hud is None:
+            return
+        host = ui.overlay_host(hud)
+        for child in list(frames.attr(host, "children", None) or []):
+            if getattr(child, DETAIL_MARK, False):
+                host.remove_widget(child)
+
+    def show_detail(hud, key, pos):
+        """`key`（traits / skills）の説明を、マウスの位置 `pos` の近くに出す。"""
+        from kivy.core.window import Window
+        from instantale_modloader import panels
+
+        entries = (state.get("details") or {}).get(key) or []
+        if not entries:
+            hide_detail()
+            return
+        widget = detail_widget(hud)
+        label = widget.label
+        if state.get("hovering") != key:
+            style = frames.attr(hud, sheet.STYLE_SOURCE, None)
+            for name in ("font_name", "font_size"):
+                value = frames.attr(style, name, None)
+                if value is not None and value is not frames.MISSING:
+                    setattr(label, name, value)
+            # 条件つきの効果は、いまの場面（窓口の見分け）に当てはまらなければ灰色にする。
+            active = abilities.situations(ui.find_app(), state.get("character"))
+            label.text = panels.markup(sheet.detail_pieces(entries, active),
+                                       {"name": panels.TEXT, "effect": DETAIL_EFFECT,
+                                        "inactive": DETAIL_INACTIVE, "text": panels.DIM,
+                                        "plain": panels.TEXT, "alert": DETAIL_ALERT})
+            pad = ui.upx(12)
+            width = float(Window.width) * sheet.DETAIL_WIDTH
+            if key in sheet.DETAIL_SNUG:
+                # 折り返さずに測った幅が上限より狭ければ、そこまで詰める。
+                label.text_size = (None, None)
+                label.texture_update()
+                width = min(width, label.texture_size[0] + 2 * pad)
+            label.text_size = (width - 2 * pad, None)
+            label.texture_update()
+            # 行が多くて画面の高さを超えるときは、収まるまで文字を小さくする
+            # （6部位が全部怪我のときの健康状態の説明は30行を超える）。
+            for _shrink in range(sheet.DETAIL_SHRINKS):
+                if label.texture_size[1] + 2 * pad <= float(Window.height):
+                    break
+                label.font_size = float(label.font_size) * sheet.DETAIL_SHRINK
+                label.texture_update()
+            height = label.texture_size[1] + 2 * pad
+            widget.size = (width, height)
+            label.size = (width - 2 * pad, height - 2 * pad)
+            state["hovering"] = key
+        widget.pos = sheet.detail_pos(pos, widget.size, (Window.width, Window.height),
+                                      ui.upx(sheet.DETAIL_GAP))
+        pad = ui.upx(12)
+        label.pos = (widget.x + pad, widget.y + pad)
+
+    def over(box, pos):
+        if box is None or box is frames.MISSING or frames.attr(box, "parent", None) is None:
+            return False
+        try:
+            return box.collide_point(*box.to_widget(*pos))
+        except Exception:
+            return False
+
+    def clipped(box):
+        """箱の文が箱の下で切れているか。
+
+        箱と同じ幅・書体・余白で折り返した高さを測り、箱の高さと比べる
+        （Kivy の `text_size` と測った高さはどちらも余白込み）。
+        マウスが動くたびに呼ばれるので、文と寸法が同じ間は測り直さない。
+        測れなければ切れていない扱い（窓を出さないだけで、箱の表示は変わらない）。
+        """
+        text = frames.text_of(box, "text")
+        if not text:
+            return False
+        try:
+            width, height = float(box.width), float(box.height)
+            padding = tuple(box.padding)
+            key = (text, width, height, box.font_name, float(box.font_size),
+                   float(box.line_height), padding, bool(box.markup))
+        except Exception:
+            return False
+        cache = state.setdefault("clipped", {})
+        if key not in cache:
+            if len(cache) > 32:
+                cache.clear()
+            cache[key] = False      # 測れなかったときも同じ文で測り直さない
+            try:
+                from kivy.uix.label import Label
+
+                probe = Label(text=text, font_name=box.font_name, font_size=box.font_size,
+                              line_height=box.line_height, padding=list(padding),
+                              markup=bool(box.markup), text_size=(width, None))
+                probe.texture_update()
+                cache[key] = float(probe.texture_size[1]) > height + 1
+            except Exception:
+                ctx.log_exc("character sheet: could not measure a box")
+        return cache[key]
+
+    def on_mouse(_window, pos):
+        """マウスが特性・スキル・健康状態の箱の上に在れば説明を出し、外れたら消す。
+
+        出自と手配度は、文が箱に収まらないときだけ全文を出す（`sheet.DETAIL_WHEN_CLIPPED`）。
+        """
+        try:
+            hud = state.get("hud")
+            layout = frames.attr(hud, "character_sheet_layout", None) if hud is not None else None
+            if layout is None or layout is frames.MISSING or not is_open(layout):
+                if state.get("hovering"):
+                    hide_detail()
+                return
+            boxes = state.get("boxes") or {}
+            truncated = state.get("truncated") or {}
+            for key, box in (("traits", frames.attr(hud, sheet.TRAITS_BOX, None)),
+                             ("skills", boxes.get("skills")),
+                             ("health", frames.attr(hud, sheet.HEALTH_BOX, None)),
+                             ("background", frames.attr(hud, sheet.BACKGROUND_BOX, None)),
+                             ("wanted", boxes.get("wanted"))):
+                if not over(box, pos):
+                    continue
+                if (key in sheet.DETAIL_WHEN_CLIPPED and not truncated.get(key)
+                        and not clipped(box)):
+                    break
+                show_detail(hud, key, pos)
+                return
+            if state.get("hovering"):
+                hide_detail()
+        except Exception:
+            hide_detail()
+            ctx.log_exc("character sheet: hover failed")
+
+    def watch_mouse():
+        """マウスの位置を見張る。注入し直したときは前の版の手を外してから結ぶ（`ui.window_watcher` と同じ）。"""
+        if state.get("mouse_watching"):
+            return
+        try:
+            from kivy.core.window import Window
+        except Exception:
+            return
+        previous = frames.attr(Window, MOUSE_ATTR, None)
+        if previous is not None:
+            try:
+                Window.unbind(mouse_pos=previous)
+            except Exception:
+                pass
+        Window.bind(mouse_pos=on_mouse)
+        setattr(Window, MOUSE_ATTR, on_mouse)
+        state["mouse_watching"] = True
 
     # ------------------------------------------------------------ 入口
     def decorate(hud, repaint=True):
@@ -437,6 +697,7 @@ def apply(ctx):
         if style is frames.MISSING:
             style = None
         boxes = ensure_boxes(layout, style)
+        state["boxes"] = boxes      # マウスオーバーの見分け（`on_mouse`）が読む
         reroll = ensure_reroll(layout)
 
         # ゲーム自身の箱も置き直す。
@@ -462,8 +723,12 @@ def apply(ctx):
         # 素の短い行では左に居るように見えるだけで、二つ名を続けて書いて
         # 箱を広げると中央へ寄ってしまう。寸法に束ねて `halign`（ゲーム自身の
         # left）を効かせる。束ねは1度だけ（開くたびに重ねない）。
-        info = frames.attr(hud, "character_sheet_basic_info")
-        if info is not frames.MISSING and info is not None:
+        # 借りている特性の箱も素のゲームでは `text_size` を持たず、長い行が箱の外で切れる。
+        # 同じく寸法に束ねて箱の幅で折り返す。
+        for info in (frames.attr(hud, "character_sheet_basic_info"),
+                     frames.attr(hud, sheet.TRAITS_BOX)):
+            if info is frames.MISSING or info is None:
+                continue
             if not getattr(info, MARK + "_wrap", False):
                 try:
                     info.bind(size=lambda instance, value: setattr(
@@ -506,13 +771,16 @@ def apply(ctx):
     # 人物欄を開くまでは置き直す相手が無いので、開いたときに結べば間に合う。
     watch_window = ui.window_watcher(ctx, on_window_resize, WINDOW_ATTR, "character sheet")
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.toggle_character_sheet_visibility",
-              safe=True)
-    def toggle(orig, self, *args, **kwargs):
-        result = orig(self, *args, **kwargs)
+    # 人物欄の開け閉めはローダの窓口 `hud` の SHEET が包み、orig が返った後に呼ばれる
+    # （自分で包まない。TECH.md §3.3.21）。前後の処理の例外は窓口が握るので、壊れてもゲームは orig の結果を受け取る。
+    def after_toggle(call):
         watch_window()      # 注入ごとに1回だけ結ぶ（2回目からは何もしない）
-        decorate(self)      # 壊れてもゲームは orig の結果を受け取る（§3.1.5）
-        return result
+        watch_mouse()
+        hide_detail()       # 開け閉めのたびに説明は消す（閉じた後に残さない）
+        decorate(call.obj)
+
+    hud_window.on(ctx.mod_name or "121_ui_character_sheet", ctx, (hud_window.SHEET,),
+                  after=after_toggle)
 
     ctx.log("character sheet: panel at ({}, {})-({}, {}) of the window"
             .format(PANEL_LEFT, PANEL_TOP, PANEL_RIGHT, PANEL_BOTTOM))

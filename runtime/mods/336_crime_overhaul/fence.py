@@ -21,17 +21,22 @@
   2つに絞ったまま残った（実機）
 - 司法取引で裏の事務所を売った締め出しの間は出さない（`office`）
 """
-from instantale_modloader import choices, ui
+from instantale_modloader import choices, i18n, twin_windows, ui
 
 from . import common, office
 
-LABEL = "盗品を売る"
+t = i18n.translator(__file__)
+
+LABEL = i18n.mark("盗品を売る")
 #: 売買の窓の左の見出し。ゲームは短い語しか出さない（主の名前を渡すと末尾だけが出た。実機）。
-WINDOW_LABEL = "買取"
+WINDOW_LABEL = i18n.mark("買取")
 WINDOW_SITUATION = "shop"
-OPEN_TEXT = "{broker}が帳場の奥から顔を上げた。\n「盗品なら引き取ってやる。相場の{rate}だ」"
-NO_BUY_TEXT = "{broker}は品を引き寄せた。\n「買い取った品は売り物じゃねえ」"
-TWIN_WINDOW_DATA = "visible_twin_inventory_data"
+OPEN_TEXT = i18n.mark("{broker}が帳場の奥から顔を上げた。\n「盗品なら引き取ってやる。相場の{rate}だ」")
+NO_BUY_TEXT = i18n.mark("{broker}は品を引き寄せた。\n「買い取った品は売り物じゃねえ」")
+#: 割合の言い方（10% 刻みなら「7割」。それ以外は言語に依らず「65%」）。
+RATE_TENTHS = i18n.mark("{tenths}割")
+#: 主の名前が引けないときの呼び名。
+BROKER_FALLBACK = i18n.mark("事務所の主")
 #: 窓を開いている間に残す選択肢（施設の「出る」「会話する」）。閉じたら `set_buttons_to_normal` で戻す。
 KEEP_WHILE_OPEN = (common.FACILITY_MARK, "DisplayTalkChoice")
 #: 入力欄の行き先（`PhaseSpec`）と、店の窓の間にゲームが入れる値切りのマネージャ（GAME.md §2.13.1.4）。
@@ -43,18 +48,16 @@ NEGOTIATE_CLS = "ShoppingNegotiateManager"
 def rate_label(pct):
     """「7割」「65%」。"""
     pct = int(round(float(pct)))
-    return "{}割".format(pct // 10) if pct % 10 == 0 else "{}%".format(pct)
+    return t(RATE_TENTHS, tenths=pct // 10) if pct % 10 == 0 else "{}%".format(pct)
 
 
 def install(env):
     ctx, write, screen, worlds, cfg = env.ctx, env.write, env.screen, env.worlds, env.cfg
 
     def window_open(app):
-        """売買の窓が開いているか。閉じるとゲームの後始末（`on_close_window`）が `is_popup_window_opened` を下ろす。"""
-        if getattr(app, "is_popup_window_opened", False):
-            return True
-        data = getattr(ui.find_hud(app), TWIN_WINDOW_DATA, None)
-        return isinstance(data, dict) and bool(data.get("TorF"))
+        """売買の窓が開いているか。閉じるとゲームの後始末（`on_close_window`）が `is_popup_window_opened` を下ろす
+        （その印も見る。ローダの `twin_windows.is_open`）。"""
+        return twin_windows.is_open(app, popup=True)
 
     def in_office(app):
         """いま裏の事務所に居るか。ボタンを出すのはこれだけで決める（主は押したときに引く）。
@@ -69,11 +72,10 @@ def install(env):
         facility = env.current_facility(app)
         if ui.facility_type_of(facility) != office.OFFICE_FACILITY_TYPE:
             return None
-        owner_id = getattr(facility, "owner", None)
-        broker = ui.character_of(app, str(owner_id)) if owner_id is not None else None
+        owner_id, broker = ui.facility_owner(app, facility)
         if broker is None or not isinstance(getattr(broker, "inventory", None), dict):
             return None
-        return str(owner_id), broker
+        return owner_id, broker
 
     def holds_stolen(app):
         inventory = getattr(getattr(app, "player", None), "inventory", None)
@@ -127,7 +129,7 @@ def install(env):
             return None
         if not holds_stolen(app):
             return None
-        return [choices.Choice(LABEL, place=choices.before(common.FACILITY_MARK), on_press=press)]
+        return [choices.Choice(t(LABEL), place=choices.before(common.FACILITY_MARK), on_press=press)]
 
     class FencePhase(object):
         """自前のフェーズ。ゲームの店（`ShoppingStartManagerRemake`）と同じく `process_choice` を通して開く。
@@ -150,8 +152,8 @@ def install(env):
             except Exception:
                 ctx.log_exc("crime incentive: cannot price the goods for the fence")
             try:
-                screen.say(app, OPEN_TEXT.format(broker=getattr(broker, "name", None) or "事務所の主",
-                                                 rate=rate_label(cfg.FENCE_PCT)))
+                screen.say(app, t(OPEN_TEXT, broker=getattr(broker, "name", None) or t(BROKER_FALLBACK),
+                                  rate=rate_label(cfg.FENCE_PCT)))
                 # ゲームのマネージャと同じく、終わりに選択肢を組み直す合図を出す。出さないと画面へ塗る一覧
                 # （`to_display_buttons`）が絞る前の6つのまま残り、売った後の塗り直しで右の欄に「出る」「会話する」が出た（実機）。
                 screen.refresh(app)
@@ -162,7 +164,7 @@ def install(env):
     def open_window(app, broker_id):
         broker = ui.character_of(app, broker_id)
         try:
-            app.toggle_twin_inventory_window(broker, getattr(app, "player", None), WINDOW_LABEL, WINDOW_SITUATION)
+            app.toggle_twin_inventory_window(broker, getattr(app, "player", None), t(WINDOW_LABEL), WINDOW_SITUATION)
         except Exception:
             ctx.log_exc("crime incentive: cannot open the fence")
             env.fence["opening"] = False
@@ -229,7 +231,7 @@ def install(env):
         app.buttons = [entry for entry in choices.game_buttons(app)
                        if ui.spec_cls_name(entry) in KEEP_WHILE_OPEN]
         app.buttons_backup_for_shopping = list(app.buttons)
-        if not screen.start_phase(app, FencePhase(app, broker_id), LABEL):
+        if not screen.start_phase(app, FencePhase(app, broker_id), t(LABEL)):
             env.fence["opening"] = False
             clear_bought(app)
             restore_choices(app)
@@ -245,19 +247,19 @@ def install(env):
         after_close(self)
         return result
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.turnoff_window_visibility", required=False, safe=True)
-    def turnoff_window_visibility(orig, self, *args, **kwargs):
-        """窓を消した（外側を押した）。ゲームの後始末の後のフレームで、上と同じ片付けをする。
+    def turnoff_window_visibility(call):
+        """窓を消した（外側を押した）。ゲームの後始末の後のフレームで、上と同じ片付けをする（ローダの窓口 `twin_windows.BACKDROP`）。
 
         HUD は作られたときの `on_close_window` を `on_backdrop_callback` に握るので、注入より前に作られた HUD では
         上の包みを通らなかった（閉じても選択肢が絞ったまま・入力欄が値切りのまま。2026-11-03 の実機）。
         """
-        result = orig(self, *args, **kwargs)
         if env.fence.get("broker") and not env.fence.get("opening"):
-            app = ui.find_app()
+            app = call.app
             if app is not None:
                 screen.schedule(lambda: after_close(app))
-        return result
+
+    twin_windows.on(env.owner + ":fence", ctx, (twin_windows.BACKDROP,), after=turnoff_window_visibility,
+                    write=write)
 
     def after_close(app):
         """盗品買取商の窓が閉じていれば、主の持ち物を片付けて事務所の選択肢へ戻す（入力欄も `clear_bought` が戻す）。"""
@@ -284,7 +286,7 @@ def install(env):
                 ctx.log_exc("crime incentive: cannot cancel the purchase at the fence")
         write("fence: refused a purchase of {!r}".format(getattr(getattr(self, "item_instance", None), "name", None)))
         broker = getattr(ui.character_of(app, broker_id), "name", None) if app is not None else None
-        screen.say(app, NO_BUY_TEXT.format(broker=broker or "事務所の主"))
+        screen.say(app, t(NO_BUY_TEXT, broker=broker or t(BROKER_FALLBACK)))
         return None
 
     env.on_refresh(on_refresh)

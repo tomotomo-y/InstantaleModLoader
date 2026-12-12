@@ -26,6 +26,8 @@ MOD ごとにアイコンを並べていた形（v1.15.1）は、MOD が増え�
 - 登録が1つも無くなったら、MOD 用のボタンを外し、ゲームの4つを元の位置へ戻す
 
 一覧の行の並びは `order`、同じなら `key` の順。行の名前は `label`（無ければ `key`）。
+`label` に引数なしで文字列を返す関数を渡すと、一覧を開くたびに呼んで引き直す（`label=lambda: t(TITLE)`。
+言語を途中で替えても今の訳になる）。投げた・文字列以外を返したときは、最後に得られた文字列か空文字列で出す。
 `images` は画像のパスで、1枚目（普段の絵）を行の頭に小さく出す。`strokes` は v1.15.1 の形の名残で、
 行には出さない（絵の無い行は名前だけ）。
 
@@ -51,7 +53,7 @@ import os
 import sys
 import threading
 
-from . import frames, log_exc, panels, ui
+from . import alive, frames, log_exc, panels, ui
 from . import state as _state_keys
 
 STORE_ATTR = "_instantale_hud_icons"
@@ -59,6 +61,8 @@ STORE_ATTR = "_instantale_hud_icons"
 HUD_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icons"
 #: ゲームのボタンの元の `pos_hint`。
 HOME_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icon_home"
+#: 最後に並べたときの列の様子（`_layout_signature`）。同じなら HUD の塗り直しで並べ直さない。
+SIGNATURE_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icon_signature"
 #: 列の大きさの変化に結んだ手。
 BIND_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icon_bound"
 CALLBACK_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icon_press"
@@ -99,6 +103,8 @@ DOT_ATTR = ui.MOD_WIDGET_PREFIX + "hud_icon_dot"
 
 
 def _store():
+    # `state.process_store` にしないのは、前の版の `attention`（集合）を移す処理を持つため
+    # （`process_store` は型の違う鍵を既定の空の辞書で置き換え、印を捨ててしまう）。
     store = getattr(sys, STORE_ATTR, None)
     if not isinstance(store, dict) or not isinstance(store.get("icons"), dict):
         store = {"icons": {}, "generation": None, "write": None, "said": set(), "attention": {},
@@ -133,10 +139,16 @@ def add(ctx, key, on_press, strokes=None, images=None, order=0, write=None, labe
     if visible is not None and not callable(visible):
         raise TypeError("hudicons.add() needs a callable visible, got {!r}".format(type(visible)))
     store = _store()
-    store["icons"][str(key)] = {"key": str(key), "on_press": on_press, "ctx": ctx,
-                                "strokes": list(strokes or []), "images": images,
-                                "order": order, "label": str(label) if label else str(key),
-                                "visible": visible}
+    # `label` が関数なら、行を出すたびに呼んで引き直す（言語を途中で替えても今の訳になる）。
+    # `"label"` には最後に得られた文字列を控える（文字列で読む側のため）
+    label_fn = label if callable(label) else None
+    entry = {"key": str(key), "on_press": on_press, "ctx": ctx,
+             "strokes": list(strokes or []), "images": images,
+             "order": order, "label": "" if label_fn else (str(label) if label else str(key)),
+             "label_fn": label_fn, "visible": visible}
+    if label_fn is not None:
+        label_text(entry)
+    store["icons"][str(key)] = entry
     if write is not None:
         store["write"] = write
     install(ctx)
@@ -148,6 +160,32 @@ def add(ctx, key, on_press, strokes=None, images=None, order=0, write=None, labe
             arrange(hud)
 
     schedule(later)
+
+
+def label_text(entry):
+    """一覧の行の名前。
+
+    `label` に関数を渡した行は、呼ぶたびにその関数を呼んで引き直し、得た文字列を `entry["label"]` に控える。
+    関数が投げた・文字列以外を返したときは、最後に得られた文字列（無ければ `""`）を返す。
+    文字列を渡した行は今までどおり `label`、空なら `key`。
+    """
+    fn = entry.get("label_fn")
+    if not callable(fn):
+        return entry.get("label") or entry["key"]
+    try:
+        got = fn()
+    except Exception:
+        got = None
+        _once("label:{}".format(entry.get("key")),
+              "WARN hud icons: the label function of {} failed".format(entry.get("key")))
+    if isinstance(got, str):
+        entry["label"] = got
+        return got
+    if got is not None:
+        _once("label-type:{}".format(entry.get("key")),
+              "WARN hud icons: the label function of {} returned {}".format(entry.get("key"), type(got).__name__))
+    last = entry.get("label")
+    return last if isinstance(last, str) else ""
 
 
 def withdraw(key):
@@ -217,7 +255,7 @@ def _shown(entry, app):
 
 def menu_entries(app=None):
     """一覧に並べる登録（生きていて、`visible(app)` が真のものだけ。`order`・`key` の順）。"""
-    return sorted((entry for entry in _store()["icons"].values() if _alive(entry) and _shown(entry, app)),
+    return sorted((entry for entry in _store()["icons"].values() if alive(entry.get("ctx")) and _shown(entry, app)),
                   key=lambda entry: (entry.get("order", 0), entry["key"]))
 
 
@@ -243,19 +281,24 @@ def marked(key, app=None):
 
 def has_attention(app=None):
     """一覧に並ぶ登録のどれかに、いまの周回で見せる知らせの印が付いているか。"""
-    return any(marked(entry["key"], app) for entry in menu_entries(app))
+    return _any_marked(menu_entries(app), app)
 
 
-def _alive(entry):
-    ctx = entry.get("ctx")
-    superseded = getattr(ctx, "superseded", None)
-    try:
-        return not (callable(superseded) and superseded())
-    except Exception:
-        return True
+def _any_marked(entries, app):
+    """`menu_entries` で引いた並びで `has_attention` を答える（`visible` を聞き直さない）。
+
+    印の無い行は周回の鍵を引かずに飛ばす（並べ直しの判定で毎回通るため）。
+    """
+    attention = _store()["attention"]
+    return any(attention.get(entry["key"]) and marked(entry["key"], app) for entry in entries)
 
 
 def _number(value, default=None):
+    """配置の値を float に直す。直せなければ `default`。
+
+    `frames.is_number` / `to_number` に寄せないのは答えが違うため。ここは `float()` に通すので、
+    `True` は 1.0、`"1.5"` は 1.5 になる（配置の値の型変換で、数かどうかの判定ではない）。
+    """
     try:
         return float(value)
     except (TypeError, ValueError):
@@ -437,6 +480,55 @@ def _root_entry():
 
 def arrange(hud):
     """MOD 用のボタンを置き、ゲームの4つと一緒に並べ直す。何度呼んでも同じ形になる。"""
+    app = ui.find_app()
+    _arrange(hud, menu_entries(app), app)
+
+
+def _layout_signature(hud, shown, app):
+    """並べ方を決める材料を1つの値にまとめる。前に並べたときと同じなら並べ直しても形は変わらない。
+
+    材料は、出す行・列とゲームのボタンの顔ぶれ・列の幅・アイコンの大きさ・今の `pos_hint`
+    （ゲームや他の MOD が動かしたら並べ直す）・MOD 用のボタンが列に居るか・知らせの点を出すか。
+    """
+    layout = frames.attr(hud, LAYOUT_NAME, None)
+    game = frames.attr(hud, BUTTONS_NAME, None)
+    game = list(game) if isinstance(game, (list, tuple)) else []
+    widgets = list(game)
+    placed = frames.attr(hud, HUD_ATTR, None)
+    root = placed.get(ROOT_KEY) if isinstance(placed, dict) else None
+    if root is not None:
+        widgets.append(root)
+    hints = []
+    for widget in widgets:
+        hint = frames.attr(widget, "pos_hint", None)
+        hints.append(tuple(sorted(hint.items())) if isinstance(hint, dict) else None)
+    return (tuple(entry["key"] for entry in shown), id(layout), frames.attr(layout, "width", None),
+            tuple(id(widget) for widget in widgets), tuple(hints),
+            tuple(frames.attr(game[0], "size", ()) or ()) if game else None,
+            frames.attr(root, "parent", None) is layout if root is not None else None,
+            sorted(placed) if isinstance(placed, dict) else None,
+            _any_marked(shown, app))
+
+
+def _arrange_if_changed(hud):
+    """HUD の塗り直し（約0.3秒ごとと状態の欄の更新のたび）から呼ぶ。材料が変わったときだけ並べ直す。
+
+    `visible(app)` は出し入れを決めるので毎回1度は聞く。並べ直しと点の描き直しは、
+    `_layout_signature` が前と同じなら省く（同じ形をなぞるだけになるため）。
+    """
+    app = ui.find_app()
+    shown = menu_entries(app)
+    if frames.attr(hud, SIGNATURE_ATTR, None) == _layout_signature(hud, shown, app):
+        return
+    _arrange(hud, shown, app)
+    try:
+        setattr(hud, SIGNATURE_ATTR, _layout_signature(hud, shown, app))
+    except Exception:
+        pass
+
+
+def _arrange(hud, shown, app):
+    """`arrange` の中身。`shown` は呼ぶ側が引いた `menu_entries(app)`（`visible` を聞き直さないため）。"""
     layout = frames.attr(hud, LAYOUT_NAME, None)
     game = frames.attr(hud, BUTTONS_NAME, None)
     if layout in (None, frames.MISSING) or not isinstance(game, (list, tuple)) or not game:
@@ -455,7 +547,7 @@ def arrange(hud):
         setattr(hud, HUD_ATTR, placed)
     # 置くのは MOD 用のボタン1つだけ（登録が1つでもあれば）。v1.15.1 の形で MOD ごとに置いたボタンが
     # 前の世代から残っていれば、ここで外れる。
-    entries = [_root_entry()] if menu_entries(ui.find_app()) else []
+    entries = [_root_entry()] if shown else []
     wanted = {ROOT_KEY} if entries else set()
     for key in list(placed):
         if key not in wanted:
@@ -517,7 +609,7 @@ def arrange(hud):
     if len(xs) > 1 and (xs[1] - xs[0]) * width - icon_width < TIGHT_GAP:
         _once(("tight", int(width)), "WARN hud icons: the row is {:.0f}px wide; the icons "
                                      "are almost touching".format(width))
-    _paint_dot(button)
+    _paint_dot(button, _any_marked(shown, app))
     _follow(button)
 
 
@@ -693,7 +785,7 @@ def open_list(app, hud, button):
             row.add_widget(picture)
         elif has_images:
             row.add_widget(Widget(size_hint=(None, None), size=(icon, icon)))
-        label = Label(text=entry.get("label") or entry["key"], halign="left", valign="middle")
+        label = Label(text=label_text(entry), halign="left", valign="middle")
         if isinstance(font_name, str) and font_name:
             label.font_name = font_name
         if isinstance(font_size, (int, float)):
@@ -796,7 +888,7 @@ def settle():
     ここで外さないと、押しても何も開かない MOD 用のボタンと、右へずれたゲームの4つが残る。
     """
     store = _store()
-    gone = sorted(key for key, entry in store["icons"].items() if not _alive(entry))
+    gone = sorted(key for key, entry in store["icons"].items() if not alive(entry.get("ctx")))
     for key in gone:
         store["icons"].pop(key, None)
         store["attention"].pop(key, None)
@@ -949,7 +1041,7 @@ def install(ctx):
             result = orig(self, *args, **kwargs)
             try:
                 if store["icons"]:
-                    arrange(self)
+                    _arrange_if_changed(self)
             except Exception:
                 log_exc("hud icons: cannot arrange the icons")
             return result

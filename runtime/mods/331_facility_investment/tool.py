@@ -35,16 +35,26 @@ MOD_DIR = os.path.dirname(os.path.abspath(__file__))
 _IML_ROOT = os.environ.get("IML_ROOT") or ""
 for _tools in ([os.path.join(_IML_ROOT, "tools")] if _IML_ROOT else []) + [
         os.path.normpath(os.path.join(MOD_DIR, os.pardir, os.pardir, os.pardir, "tools"))]:
-    if os.path.isfile(os.path.join(_tools, "modtool.py")) and _tools not in sys.path:
-        sys.path.insert(0, _tools)
+    # 見つかった最初の候補で止める（両方を先頭へ足すと、後の3つ上が IML_ROOT より先になる）
+    if os.path.isfile(os.path.join(_tools, "modtool.py")):
+        if _tools not in sys.path:
+            sys.path.insert(0, _tools)
+        break
 if MOD_DIR not in sys.path:
     sys.path.insert(0, MOD_DIR)
 
 import modtool  # noqa: E402
 import catalog  # noqa: E402  MOD の表と式（素の Python）
 
+# 画面の文は MOD の表（`lang/<言語>.json`）で引く。言語は `main()` が決める（TECH.md §5.17）。
+modtool.add_loader_path(_IML_ROOT, MOD_DIR)
+from instantale_modloader import i18n  # noqa: E402
+
+t = i18n.translator(__file__)
+
 #: 表の列。`(接頭辞, 見出し)`。設定名は `<接頭辞>_<種類を大文字にしたもの>`（本体の `setting_of` と同じ規則）。
-COLUMNS = (("COST", "建設費（並・町）"), ("INCOME", "1日の売上（並・町）"), ("MIN_SIZE", "最低の規模"))
+COLUMNS = (("COST", i18n.mark("建設費（並・町）")), ("INCOME", i18n.mark("1日の売上（並・町）")),
+           ("MIN_SIZE", i18n.mark("最低の規模")))
 #: 参考の列に出す組み合わせ。いちばん高い値札（都市・最上）。
 PREVIEW_TIER, PREVIEW_SIZE = "advanced", "city"
 
@@ -90,7 +100,7 @@ def preview_text(kind, values):
     cost, income = preview_price(kind, values)
     if cost is None:
         return ""
-    return "都市・最上: {:,}G / 1日 {:,}G".format(cost, income)
+    return t("都市・最上: {cost}G / 1日 {income}G", cost="{:,}".format(cost), income="{:,}".format(income))
 
 
 def merge(table_values, general_values):
@@ -102,67 +112,46 @@ def merge(table_values, general_values):
 
 def build_window(mod_dir=MOD_DIR):
     """窓を組んで返す（`mainloop()` は呼ばない。検査が中を数えるため）。"""
-    import time
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import ttk
 
-    info = modtool.manifest(mod_dir)
-    title = (info.get("name") or {}).get("ja") or modtool.mod_name(mod_dir)
-    root_dir, _state_dir, _game_dir = modtool.locate(mod_dir)
-    runtime = os.path.join(root_dir, "runtime")
-    config = modtool.config_module(root_dir, mod_dir)
-    found = modtool.decls(mod_dir, root_dir)
-    current = modtool.load_settings(root_dir, mod_dir)
+    win = modtool.SettingsWindow(
+        mod_dir, geometry="980x680", minsize=(820, 560),
+        subtitle=t("額は並の等級を町に建てるときのもの。等級・街の規模・倍率が掛かる。右の参考は都市・最上のとき"))
+    found = win.found
     missing = [key for key in table_keys() if key not in found]
 
-    root = tk.Tk()
-    root.title(title)
-    root.minsize(820, 560)
-    modtool.restore_window(root_dir, mod_dir, root, "980x680")
-    modtool.setup_theme(root, root_dir)
-
-    outer = ttk.Frame(root, padding=12)
-    outer.pack(fill="both", expand=True)
-    ttk.Label(outer, text=title, style="Title.TLabel").pack(anchor="w")
-    ttk.Label(outer, style="Sub.TLabel", wraplength=920, justify="left",
-              text="この画面で、種類ごとの建設費・1日の売上・建てられる最低の規模と、共通の5項目を決める。"
-                   "額は並の等級を町に建てるときのもの。等級と街の規模と倍率はこの上に掛かる"
-                   "（右の参考は都市・最上のとき）。どの世界でも効く（settings\\mod_settings.json）"
-              ).pack(anchor="w", pady=(0, 8))
-
-    footer = ttk.Frame(outer)
-    footer.pack(side="bottom", fill="x")
-    ttk.Separator(outer).pack(side="bottom", fill="x", pady=8)
-
-    body = modtool._scrollable(outer)
+    body = modtool.scrollable(win.outer)
     body.columnconfigure(0, weight=1)
 
     # ---- 種類ごとの表
-    ttk.Label(body, text="種類ごと", style="Group.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(body, text=t("種類ごと"), style="Group.TLabel").grid(row=0, column=0, sticky="w")
     table = ttk.Frame(body, padding=(0, 4, 0, 10))
     table.grid(row=1, column=0, sticky="ew")
     for column in range(1, 5):
         table.columnconfigure(column, weight=1 if column < 4 else 2)
-    ttk.Label(table, text="種類").grid(row=0, column=0, sticky="w", padx=(0, 12))
+    ttk.Label(table, text=t("種類")).grid(row=0, column=0, sticky="w", padx=(0, 12))
     for column, (_prefix, heading) in enumerate(COLUMNS, start=1):
-        ttk.Label(table, text=heading).grid(row=0, column=column, sticky="w", padx=(0, 8))
-    ttk.Label(table, text="参考（いちばん高い組み合わせ）").grid(row=0, column=4, sticky="w")
+        ttk.Label(table, text=t(heading)).grid(row=0, column=column, sticky="w", padx=(0, 8))
+    ttk.Label(table, text=t("参考（いちばん高い組み合わせ）")).grid(row=0, column=4, sticky="w")
 
     table_vars = {}
     previews = {}
     for row, kind in enumerate(catalog.KIND_ORDER, start=1):
         spec = catalog.kind_of(kind)
-        ttk.Label(table, text=spec["label"]).grid(row=row, column=0, sticky="w",
+        ttk.Label(table, text=t(spec["label"])).grid(row=row, column=0, sticky="w",
                                                     padx=(0, 12), pady=(4, 0))
         for column, (prefix, _heading) in enumerate(COLUMNS, start=1):
             key = table_key(prefix, kind)
             decl = found.get(key)
             var = tk.StringVar()
             if decl is None:
-                ttk.Label(table, text="（宣言がありません）", style="Faint.TLabel").grid(
+                ttk.Label(table, text=t("（宣言がありません）"), style="Faint.TLabel").grid(
                     row=row, column=column, sticky="w", pady=(4, 0))
             elif decl["type"] == "choice":
-                ttk.Combobox(table, textvariable=var, values=decl["values"], width=10,
+                # 欄には表示名（`value_labels`）を出す。値との行き来は `table_get` / `table_set`。
+                ttk.Combobox(table, textvariable=var,
+                             values=[modtool.choice_text(decl, v) for v in decl["values"]], width=10,
                              state="readonly").grid(row=row, column=column, sticky="ew",
                                                     padx=(0, 8), pady=(4, 0))
             else:
@@ -171,28 +160,30 @@ def build_window(mod_dir=MOD_DIR):
             table_vars[key] = var
         previews[kind] = ttk.Label(table, style="Faint.TLabel")
         previews[kind].grid(row=row, column=4, sticky="w", pady=(4, 0))
-    note = ("既定は " + " / ".join("{} {:,}G・{:,}G".format(
-        catalog.kind_of(k)["label"], catalog.kind_of(k)["cost"], catalog.kind_of(k)["income"])
+    note = t("既定は {prices}", prices=" / ".join(t(
+        "{label} {cost}G・{income}G", label=t(catalog.kind_of(k)["label"]),
+        cost="{:,}".format(catalog.kind_of(k)["cost"]), income="{:,}".format(catalog.kind_of(k)["income"]))
         for k in catalog.KIND_ORDER))
     ttk.Label(table, text=note, style="Faint.TLabel", wraplength=900, justify="left").grid(
         row=len(catalog.KIND_ORDER) + 1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
     # ---- 共通の項目（宣言駆動の入力欄をそのまま借りる）
-    ttk.Label(body, text="共通", style="Group.TLabel").grid(row=2, column=0, sticky="w")
+    ttk.Label(body, text=t("共通"), style="Group.TLabel").grid(row=2, column=0, sticky="w")
     common = ttk.Frame(body, padding=(0, 4, 6, 0))
     common.grid(row=3, column=0, sticky="ew")
-    general = dict((key, found[key]) for key in general_keys(found))
-    general_form = modtool._Form(common, general, lambda k: "既定: " + modtool.shown(found[k]["default"]))
+    general_form = win.form(common, general_keys(found))
 
-    def as_shown(values):
-        return dict((k, v if isinstance(v, bool) else str(v)) for k, v in values.items())
+    def is_choice(key):
+        return key in found and found[key]["type"] == "choice"
 
     def table_get():
-        return dict((key, var.get()) for key, var in table_vars.items())
+        return dict((key, modtool.choice_value(found[key], var.get()) if is_choice(key) else var.get())
+                    for key, var in table_vars.items())
 
     def table_set(values):
         for key, var in table_vars.items():
-            var.set(str(values.get(key, "")))
+            value = values.get(key, "")
+            var.set(modtool.choice_text(found[key], value) if is_choice(key) else str(value))
 
     def everything():
         return merge(table_get(), general_form.get())
@@ -205,65 +196,17 @@ def build_window(mod_dir=MOD_DIR):
     for var in list(table_vars.values()) + list(general_form.vars.values()):
         var.trace_add("write", refresh_previews)
 
-    saved = {"values": {}}
-    # ファイルに在る値。「既定に戻す」の後の比べ先で、保存のたびに差し替える
-    # （起動時の値のままだと、保存した後の「既定に戻す」を変更なしと読む）。
-    last = {"values": current}
-
-    def load_values(values):
+    def set_values(values):
         table_set(values)
-        general_form.set(dict((k, values[k]) for k in general))
-        saved["values"] = as_shown(dict((k, values[k]) for k in found))
+        general_form.set(dict((key, values[key]) for key in general_form.vars))
         refresh_previews()
 
-    load_values(current)
-
-    def dirty():
-        return as_shown(everything()) != saved["values"]
-
-    status = ttk.Label(footer, style="Faint.TLabel", text="次の注入から効きます"
-                       + ("  ※ 宣言が無い項目: " + ", ".join(missing) if missing else ""))
-    status.pack(side="left")
-
-    def save():
-        values, bad = modtool.coerce_all(mod_dir, everything(), root_dir)
-        if bad:
-            messagebox.showerror("設定を確かめてください", bad, parent=root)
-            return False
-        try:
-            modtool.save_settings(root_dir, mod_dir, values, strict=True)
-        except Exception as exc:
-            messagebox.showerror("保存に失敗しました", "{}\n{}: {}".format(
-                config.store_path(runtime), type(exc).__name__, exc), parent=root)
-            return False
-        saved["values"] = as_shown(values)
-        last["values"] = values
-        status.configure(text="保存しました {}  {}".format(
-            time.strftime("%H:%M:%S"), config.store_path(runtime)))
-        return True
-
-    def reset():
-        load_values(dict((k, d["default"]) for k, d in found.items()))
-        saved["values"] = as_shown(last["values"])  # 「既定に戻す」は未保存の変更のまま
-
-    def close():
-        modtool.save_window(root_dir, mod_dir, root)
-        if dirty():
-            answer = messagebox.askyesnocancel("未保存の変更", "変更を保存してから閉じますか？", parent=root)
-            if answer is None:
-                return
-            if answer and not save():
-                return
-        root.destroy()
-
-    ttk.Button(footer, text="閉じる", command=close).pack(side="right")
-    ttk.Button(footer, text="保存", style="Accent.TButton", command=save).pack(side="right", padx=(0, 6))
-    ttk.Button(footer, text="既定に戻す", command=reset).pack(side="right", padx=(0, 12))
-    root.protocol("WM_DELETE_WINDOW", close)
-    return root
+    win.finish(everything, set_values, missing=missing)
+    return win.root
 
 
 def main():
+    modtool.use_game_language(MOD_DIR)
     build_window().mainloop()
 
 

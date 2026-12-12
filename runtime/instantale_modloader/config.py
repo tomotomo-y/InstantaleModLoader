@@ -62,7 +62,10 @@ import json
 import math
 import os
 
-from . import log, log_exc, log_unrepeated, write_json
+from . import i18n, log, log_exc, log_unrepeated, read_json, write_json
+
+# 画面に出す文（`coerce(shown=True)` の理由）の訳。表は `runtime/instantale_modloader/lang/`（TECH.md §5.17）
+t = i18n.translator(__file__)
 
 # 選んだ値の置き場所。
 # 配布フォルダ直下の settings/（runtime/ の1つ上）。
@@ -130,7 +133,7 @@ def _value_labels(raw, values, name) -> dict:
     out = {}
     for key, label in raw.items():
         if str(key) not in known:
-            log("settings: {!r} の value_labels に選択肢に無い値 {!r}".format(name, key),
+            log("settings: value_labels of {!r} has a value that is not a choice: {!r}".format(name, key),
                 level="WARN")
             continue
         out[str(key)] = _label(label, str(key))
@@ -170,16 +173,16 @@ def normalize_decls(raw) -> dict:
         if not isinstance(name, str) or not name:
             continue
         if not isinstance(spec, dict):
-            log("settings: {!r} の宣言がオブジェクトではない".format(name), level="WARN")
+            log("settings: the declaration of {!r} is not an object".format(name), level="WARN")
             continue
         kind = str(spec.get("type") or "").strip()
         if kind not in TYPES:
-            log("settings: {!r} の type が不明（{!r}）".format(name, kind), level="WARN")
+            log("settings: unknown type for {!r} ({!r})".format(name, kind), level="WARN")
             continue
         values = spec.get("values")
         if kind == "choice":
             if not isinstance(values, list) or not values:
-                log("settings: {!r} は choice なので \"values\" が要る".format(name),
+                log("settings: {!r} is a choice and needs \"values\"".format(name),
                     level="WARN")
                 continue
             values = list(values)
@@ -206,17 +209,24 @@ def normalize_decls(raw) -> dict:
 # --------------------------------------------------------------------------
 # 値の検査
 # --------------------------------------------------------------------------
-def coerce(decl: dict, value):
+def _reason(shown: bool, text: str, **values) -> str:
+    """`coerce` の理由の文。`shown` なら画面の言語で引いてから埋め、そうでなければ原文に埋める（ログ用）。"""
+    return t(text, **values) if shown else text.format(**values)
+
+
+def coerce(decl: dict, value, shown: bool = False):
     """宣言に照らして値を整える。`(ok, 整えた値, 理由)` を返す。
 
     文字列から拾えるようにしてあるのは、`mod_settings.json` を手で書いた場合と、
     GUI の入力欄（tkinter は常に文字列を返す）の両方を同じ経路で通すため。
+    `shown=True` なら理由の文を画面の言語で返す（設定画面がダイアログに出す口）。
+    既定の `False` は原文のまま（`resolve` がログに書く）。
     """
     kind = decl["type"]
     if value is None:
         if decl["allow_null"]:
             return True, None, ""
-        return False, None, "null は許されていません"
+        return False, None, _reason(shown, i18n.mark("null は許されていません"))
 
     try:
         if kind == "bool":
@@ -229,31 +239,39 @@ def coerce(decl: dict, value):
                 elif text in ("false", "0", "no", "off"):
                     out = False
                 else:
-                    return False, None, "真偽値として読めません: {!r}".format(value)
+                    return False, None, _reason(shown, i18n.mark("真偽値として読めません: {value}"),
+                                                value=repr(value))
         elif kind == "int":
             out = int(str(value).strip()) if not isinstance(value, bool) else int(value)
         elif kind == "float":
             out = float(str(value).strip()) if not isinstance(value, bool) else float(value)
             # `nan` は大小の比較を全部すり抜けるので、下の上限・下限では弾けない（GUI の入力欄に打てば届く）。
             if not math.isfinite(out):
-                return False, None, "有限の数ではありません: {!r}".format(value)
+                return False, None, _reason(shown, i18n.mark("有限の数ではありません: {value}"),
+                                            value=repr(value))
         elif kind == "str":
             out = str(value)
         elif kind == "choice":
-            out = value if value in decl["values"] else str(value)
+            # 選択肢の型へ戻す（数の選択肢 `[1, 2, 3]` に GUI の欄の "2" が来ても 2 にする）
+            if value in decl["values"]:
+                out = value
+            else:
+                out = next((v for v in decl["values"] if str(v) == str(value)), str(value))
             if out not in decl["values"]:
-                return False, None, "選択肢にありません: {!r}（{}）".format(
-                    value, " / ".join(repr(v) for v in decl["values"]))
+                return False, None, _reason(shown, i18n.mark("選択肢にありません: {value}（{values}）"),
+                                            value=repr(value),
+                                            values=" / ".join(repr(v) for v in decl["values"]))
         else:
-            return False, None, "type が不明です: {!r}".format(kind)
+            return False, None, _reason(shown, i18n.mark("type が不明です: {kind}"), kind=repr(kind))
     except (TypeError, ValueError):
-        return False, None, "{} として読めません: {!r}".format(kind, value)
+        return False, None, _reason(shown, i18n.mark("{kind} として読めません: {value}"),
+                                    kind=kind, value=repr(value))
 
-    for bound, cmp, word in (("min", lambda a, b: a < b, "下限"),
-                             ("max", lambda a, b: a > b, "上限")):
+    for bound, cmp, template in (("min", lambda a, b: a < b, i18n.mark("下限を外れています（{bound} {limit}）")),
+                                 ("max", lambda a, b: a > b, i18n.mark("上限を外れています（{bound} {limit}）"))):
         limit = decl.get(bound)
         if limit is not None and isinstance(out, (int, float)) and cmp(out, limit):
-            return False, None, "{}を外れています（{} {}）".format(word, bound, limit)
+            return False, None, _reason(shown, template, bound=bound, limit=limit)
     return True, out, ""
 
 
@@ -273,11 +291,11 @@ def resolve(decls: dict, chosen) -> dict:
     for name, raw in chosen.items():
         decl = decls.get(name)
         if decl is None:
-            log("settings: {!r} は宣言されていない（無視した）".format(name), level="WARN")
+            log("settings: {!r} is not declared; ignored".format(name), level="WARN")
             continue
         ok, value, why = coerce(decl, raw)
         if not ok:
-            log("settings: {!r} = {!r} を使えない（{}）。既定 {!r} に倒す".format(
+            log("settings: cannot use {!r} = {!r} ({}); falling back to default {!r}".format(
                 name, raw, why, decl["default"]), level="WARN")
             continue
         values[name] = value
@@ -287,20 +305,22 @@ def resolve(decls: dict, chosen) -> dict:
 # --------------------------------------------------------------------------
 # 置き場所の読み書き
 # --------------------------------------------------------------------------
+def _read_dict(path: str, name: str) -> dict:
+    """`settings/` の JSON を辞書として読む（内部用）。無い・読めない・辞書でなければ `{}`。
+
+    読み方は `read_json`（BOM 付きも読む。在るのに読めなければ記録してから `{}`）。
+    辞書でなければ `name` を頭に WARN を1行書く。`load_store` と `load_flags` に同じ本体が写されていた。
+    """
+    data = read_json(path, {})
+    if not isinstance(data, dict):
+        log("{}: not an object; ignored".format(name), level="WARN")
+        return {}
+    return data
+
+
 def load_store(runtime_dir: str) -> dict:
     """`mod_settings.json` を `{mod フォルダ名: {設定名: 値}}` として返す。"""
-    path = store_path(runtime_dir)
-    try:
-        with open(path, "r", encoding="utf-8-sig") as fh:     # 手で直して BOM が付いても読む
-            data = json.load(fh)
-    except FileNotFoundError:
-        return {}
-    except Exception:
-        log_exc("cannot read {}".format(path))
-        return {}
-    if not isinstance(data, dict):
-        log("{}: オブジェクトではない（無視した）".format(STORE_NAME), level="WARN")
-        return {}
+    data = _read_dict(store_path(runtime_dir), STORE_NAME)
     return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
@@ -312,7 +332,14 @@ def load_store_for_write(runtime_dir: str) -> dict:
     手で編集してカンマを1つ間違えただけでも起きるので、「無い」と「在るのに読めない」を分け、
     後者は書かずに断る。中身は選り分けずにそのまま返す（書き戻しで項を落とさない）。
     """
-    path = store_path(runtime_dir)
+    return _read_dict_for_write(store_path(runtime_dir))
+
+
+def _read_dict_for_write(path: str) -> dict:
+    """書き戻す前に `settings/` の JSON を読む（内部用）。無ければ `{}`、在るのに読めなければ例外。
+
+    `load_store_for_write` と `load_flags_for_write` の本体。
+    """
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:     # 手で直して BOM が付いても読む
             data = json.load(fh)
@@ -335,19 +362,31 @@ def load_flags(runtime_dir: str) -> dict:
     GUI で何か切り替えて初めてできるので、
     「無い＝デバッグモードは切」が自然に成り立つ。
     """
-    path = flags_path(runtime_dir)
+    return _read_dict(flags_path(runtime_dir), FLAGS_NAME)
+
+
+def load_flags_for_write(runtime_dir: str) -> dict:
+    """書き戻す前に `loader.json` を読む。在るのに読めなければ例外を投げる。
+
+    `load_flags` は読めないファイル（ロック中・壊れている）を `{}` として返す。
+    それに1件足して丸ごと書くと、デバッグモードなど他の項が消える。
+    読み分けは `load_store_for_write` と同じ。
+    """
+    return _read_dict_for_write(flags_path(runtime_dir))
+
+
+def _flag(runtime_dir, name, default=True, label="") -> bool:
+    """`loader.json` の真偽のフラグ `name`（内部用）。無いか真偽値でなければ `default`。
+
+    読むときに投げたら `label: cannot read <name>` を記録して `default`。
+    `drift.enabled` / `stalls.enabled` / `modnpc._read_lift_roster` に同じ本体が写されていた。
+    """
     try:
-        with open(path, "r", encoding="utf-8-sig") as fh:     # 手で直して BOM が付いても読む
-            data = json.load(fh)
-    except FileNotFoundError:
-        return {}
+        value = load_flags(runtime_dir).get(name)
     except Exception:
-        log_exc("cannot read {}".format(path))
-        return {}
-    if not isinstance(data, dict):
-        log("{}: オブジェクトではない（無視した）".format(FLAGS_NAME), level="WARN")
-        return {}
-    return data
+        log_exc("{}: cannot read {}".format(label or "config", name))
+        value = None
+    return value if isinstance(value, bool) else default
 
 
 def debug_mode(runtime_dir: str) -> bool:
@@ -413,7 +452,7 @@ def apply_to_module(module, decls: dict, chosen) -> dict:
     effective: dict = {}
     for name, value in values.items():
         if not hasattr(module, name):
-            log("settings: {} に {!r} という定数が無い（宣言だけある）".format(
+            log("settings: {} has no constant {!r} (declared only)".format(
                 getattr(module, "__name__", "?"), name), level="WARN")
             continue
         current = getattr(module, name)

@@ -398,6 +398,10 @@ class InstantaleApp(object):
         self.calls.append((dt, context, index))
         return "done"
 
+    def start_game(self, world_name):
+        """新しい主人公を始める（ローダの窓口 `loads.NEW_GAME` が包む）。"""
+        return None
+
 
 class FakeHUD(FakeWidget):
     """本物の `InstanTaleHUD` のうち、この mod から見える部分だけ。"""
@@ -474,6 +478,10 @@ class FakeCtx(object):
     def __init__(self, out_dir, state_dir):
         self.out_dir = out_dir
         self.state_dir = state_dir
+        # 窓口に名乗る持ち主の名前（本物は apply() の間 MOD のフォルダ名）。
+        self.mod_name = os.path.basename(os.path.dirname(MOD))
+        # 注入の世代。ローダの窓口（`hud`）は世代ごとに1回だけ包むので、注入をやり直すたびに替える（`install`）。
+        self.generation = 0
         self.wrapped = {}
         self.errors = []
         self.warnings = []
@@ -552,6 +560,7 @@ def install(mod, ctx):
     """注入をやり直す。**ラッパを重ねない**（本物は世代管理で置き換える）。"""
     (FakeHUD.update_display_text, FakeHUD.update_button_texts,
      InstantaleApp.add_text_display) = PRISTINE
+    ctx.generation += 1
     mod.apply(ctx)
 
 
@@ -617,6 +626,9 @@ def run():
           "__main__:InstantaleApp.add_text_display" in ctx.wrapped)
     check("hooked update_display_text",
           "scripts.hud.new_hud:InstanTaleHUD.update_display_text" in ctx.wrapped)
+    check("the repaint hooks go through the loader's hud window",
+          ml.hud.owners(ml.hud.TEXT) == [ctx.mod_name] and ml.hud.owners(ml.hud.BUTTONS) == [ctx.mod_name],
+          (ml.hud.owners(ml.hud.TEXT), ml.hud.owners(ml.hud.BUTTONS)))
 
     log_path = os.path.join(state_dir, mod.STATE_DIRNAME,
                             ml.state.world_filename("オルステッド", ".jsonl"))
@@ -658,6 +670,23 @@ def run():
           [type(c).__name__ for c in hud.children])
 
     other = hud.expand_button
+    held_press = list(button._binds.get("on_release", []))
+    held_follow = list(other._binds.get("pos", []))
+    binds = []
+    real_button_bind, real_other_bind = button.bind, other.bind
+    object.__setattr__(button, "bind", lambda **kw: (binds.append(("log", kw)), real_button_bind(**kw)))
+    object.__setattr__(other, "bind", lambda **kw: (binds.append(("113", kw)), real_other_bind(**kw)))
+    try:
+        for _ in range(5):
+            hud.show()
+            hud.repaint()
+    finally:
+        object.__delattr__(button, "bind")
+        object.__delattr__(other, "bind")
+    check("repainting keeps the press handler and the follow handler instead of binding them again",
+          not binds and button._binds.get("on_release") == held_press and len(held_press) == 1
+          and other._binds.get("pos") == held_follow and len(held_follow) == 1,
+          (binds, button._binds.get("on_release"), other._binds.get("pos")))
     check("the button sits just left of 113's, bottoms aligned",
           close(button.x, other.x - button.width - mod.BUTTON_GAP)
           and close(button.y, other.y),
@@ -891,6 +920,37 @@ def run():
     check("another world gets its own file, and does not mix in",
           os.path.isfile(other_path) and len(lines_of(log_path)) == before,
           os.listdir(os.path.join(state_dir, mod.STATE_DIRNAME)))
+
+    # -- 新しい主人公を始める --------------------------------------------------
+    # ファイルはローダが退避し（`state.retire_world`。宣言は mod.json の "state_lifetime"）、
+    # メモリの控えはこの MOD が捨てる。捨てないと、次の本文で前の主人公の分ごと書き戻される。
+    ml.state.declare_save_dirs([mod.STATE_DIRNAME])
+    other_app.start_game("ヴァルド")
+    check("starting a new protagonist retires the file of that world",
+          not os.path.isfile(other_path) and os.path.isfile(log_path),
+          os.listdir(os.path.join(state_dir, mod.STATE_DIRNAME)))
+    other_app.add_text_display(0, "新しい主人公の本文")
+    check("the new protagonist's log starts empty (the old entries are not written back)",
+          [json.loads(line)["text"] for line in lines_of(other_path)] == ["新しい主人公の本文"],
+          lines_of(other_path))
+
+    # -- 画面の文の訳（lang/en.json。TECH.md §5.17） ---------------------------
+    from instantale_modloader import i18n
+    check("the empty window says so in Japanese by default",
+          mod.view_blocks([]) == ["まだ記録がありません。"], mod.view_blocks([]))
+    check("the text button keeps the Japanese default", mod.open_label() == "記録", mod.open_label())
+    with i18n.override("en"):
+        check("the empty window is in English", mod.view_blocks([]) == ["Nothing recorded yet."],
+              mod.view_blocks([]))
+        check("the window title is in English", i18n.translator(MOD)(mod.VIEW_TITLE) == "Conversation Log")
+        check("the default text button is in English", mod.open_label() == "Log", mod.open_label())
+        saved_label = mod.LABEL_OPEN
+        mod.LABEL_OPEN = "読む"
+        try:
+            check("a hand-written button text is shown as written", mod.open_label() == "読む",
+                  mod.open_label())
+        finally:
+            mod.LABEL_OPEN = saved_label
 
     check("nothing was swallowed by an exception handler", not ctx.errors,
           "\n".join(ctx.errors))

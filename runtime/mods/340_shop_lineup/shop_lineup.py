@@ -33,8 +33,11 @@
    宿屋の主は宿泊、鍛冶屋の主は装備の強化しか知らず、「ここは買い物をする店ではない」と答えていた（GAME.md §2.24）。
 2. **品揃えを作る間だけ、ゲームのプロンプトの1文を店の種類ごとの文へ差し替える。**
    ゲームの店（雑貨屋・専門店・診療所・鍛冶屋・宿屋）で `ShoppingStartManagerRemake.execute` が走っている間だけ、
-   ローダの送り口（`llm.wrap_outgoing`）で「武器と防具を必ず作る」の1文を `LINEUPS` の文へ替える。
-   ほかの頼みには当たらない（1文の一致を見る）。
+   ローダの窓口の後の段（`prompts.window(late=True)`。TECH.md §5.18）で「武器と防具を必ず作る」の1文を `LINEUPS` の文へ替える。
+   ほかの頼みには当たらない（品揃えの頼みの名前に絞り、1文の一致を見る）。
+   ゲームの文は日本語の目印で指し、今の言語の形は窓口が引き直す。替える文はそのプロンプトの言語で入れる
+   （`lang/<言語>.json`。表に無い言語は英語）。前の版は送り口（`llm.wrap_outgoing`）で日本語の文だけを替えていて、
+   英語のプロンプトには当たらなかった。
    傾向は「中心」を頼むだけで、ほかの品が混じるのは止めない（鍛冶屋に回復薬が並んでもよい）。
    ただし設定 `MIXED_GEAR` を切ると、宿屋と診療所（`GEARLESS_TYPES`）では「武器と防具は作らない」と頼み、
    それでも返ってきた武器・防具（`GEAR_TYPES`）は `generate_item_in_shopping` で作らない（棚に入れない）。
@@ -43,7 +46,7 @@
    （自分で LLM に頼み、ゲームの生成入口 `generate_item_from_item_data` で作る。312 の入れ替えと同じ形）。
    `405_regional_economy` の特産品は 405 が自分で作るので、傾向は掛からない。
    世界の一括生成の店の仕事（`GameGenerationBackend.generate`。ゲームの売買の外で同じプロンプトを使う）でも、
-   仕事の `ids` が指す施設の種類で同じ差し替えを掛ける。品揃えの雛形がある店は売買を開いても LLM を呼ばず、
+   仕事の `ids` が指す施設の種類で同じ差し替えを掛ける（一括生成の頼みも遊んでいるときと同じ送り口を通る。GAME.md §2.27）。品揃えの雛形がある店は売買を開いても LLM を呼ばず、
    雛形から作り直すだけなので（GAME.md §2.13.1.3）、一括生成で作った雛形に傾向が無いと後から付かない。
 3. **入れ替え（`312_shop_restock`）にも同じ傾向を使わせる。**
    傾向の一文（`LINEUPS[...]["tendency"]`）と、並べない品の種類（`MIXED_GEAR` を切ったときの武器・防具）を
@@ -61,12 +64,16 @@
 import collections
 import copy
 import random
-import sys
 import time
 import typing
 import weakref
 
-from instantale_modloader import choices, frames, llm, modfacility, save_lookup, shop_lineup, ui, value_limits
+from instantale_modloader import (choices, frames, i18n, items, llm, modfacility, modnpc, prompts, save_lookup,
+                                  shop_lineup, shopping, ui, value_limits)
+from instantale_modloader.state import process_store
+
+#: ゲームのプロンプトに足す文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 # ---------------------------------------------------------------- 設定（mod.json）
 #: 店の種類に合わない武器・防具も並べる（ゲームの「武器と防具を1つずつ」の名残）。
@@ -79,14 +86,16 @@ LOG_BASENAME = "shop_lineup.log"
 #: 再注入しても1組だけ持つ（写した入口と、見回った世界）。
 STORE_ATTR = "_instantale_shop_lineup_store"
 
-#: 店の入口の文言。`Facility.choices` の鍵（GAME.md §2.2）。
+#: 店の入口の文言。`Facility.choices` の鍵（GAME.md §2.2）の原文。
+#: 英語の世界の施設は鍵をゲームの訳（`Trade`）で持つので、店の鍵はローダの `ui.choice_key` で探し、
+#: 宿屋と鍛冶屋には店で見つけた鍵のまま足す。いまの画面へ差し込むボタンの字はゲームの訳の表で引く
+#: （`i18n.game`。TECH.md §5.17）。
 SHOP_CHOICE = "売買する"
 SHOP_CLS = "ShoppingStartManagerRemake"
 #: ローダの窓口 `save_lookup` の場面の名前。直している MOD（`146_`）が居れば、素データに無い施設でも入口を出す。
 SHOP_SITE = "shopping"
 #: 施設の `出る`（ゲームの移動）。施設の画面かの目印。
 MOVE_CLS = "MovePhaseManager"
-MOD_PREFIX = "mod:"
 
 #: `売買する` を足す施設の種類と、その施設の画面に並ぶゲーム自身の入口（施設の画面かの目印）。
 ENTRY_TYPES = {
@@ -95,75 +104,91 @@ ENTRY_TYPES = {
 }
 
 #: 主との会話の LLM と、返答の種類・説明の文の位置（recon の署名。0 起点）。
+#: 英語のモジュールの同じ名前の関数にも包みを当てる（`llm.wrap_prompt`。TECH.md §5.3）。
 TALK_TARGETS = {
     "scripts.llm.llm_manager:conversation_facilitator": (8, 10),
     "scripts.llm.llm_manager:conversation_facilitator_after_retrieval": (8, 9),
 }
 SELLING_TYPE = "selling_response"
 #: ゲームが店の主に添える説明の1行（exe の定数の写し）と、その後に続くゲームの行の頭。
-SELLING_LINE = "  - 売買の提案の場合: selling_responseとして返答を記述。"
+#: 足す1行はプロンプトの言語で lang/ の表から引く（英語の行はゲームの訳の表の同じ行の訳と同じ文。TECH.md §5.17）。
+SELLING_LINE = i18n.mark("  - 売買の提案の場合: selling_responseとして返答を記述。")
 OTHER_LINE = "  - それ以外のあらゆる要求や取引"
+#: `OTHER_LINE` で始まるゲームの行の全文（ゲームの訳の表の原文。行末の改行まで含めて表に載っている）。
+#: 英語の説明の文では、この行の訳（`i18n.game_forms`）の前に入れる。
+OTHER_LINES = (
+    "  - それ以外のあらゆる要求や取引: casual_responseとして返答を記述する。\n",
+    "  - それ以外のあらゆる要求や取引: casual_responseとして拒否を記述\n",
+)
 #: 宿屋と鍛冶屋の主に添える、売り買いしている品の一文。
+#: ほかの言語の文は lang/ の表から引く（英語の文は1行の頭の後ろに空白1つでつなぐので、先頭に空白を持つ）。
+#: 前の版は言語ごとの表（`SELLING_LINES` / `SELLS_BY_LANGUAGE`）を持ち、表に無い言語は日本語の原文だった。
 SELLS = {
-    "inn": "この宿では料理・飲み物・酒と少しの回復薬を売っていて、客の品の買い取りもする。",
-    "blacksmith": "この鍛冶屋では武器と防具を売っていて、客の品の買い取りもする。",
+    "inn": i18n.mark("この宿では料理・飲み物・酒と少しの回復薬を売っていて、客の品の買い取りもする。"),
+    "blacksmith": i18n.mark("この鍛冶屋では武器と防具を売っていて、客の品の買い取りもする。"),
 }
 
 FACILITY_INIT = "__main__:Facility.__init__"
-SHOP_TARGET = "__main__:ShoppingStartManagerRemake.execute"
+#: 売買を押したとき（`execute`）と、雛形からその段の品を並べるとき（`set_item_from_world_data`。初めて開いた店。
+#: GAME.md §2.13.1）は、ローダの窓口 `shopping` の ENTER / LAY が包む（TECH.md §3.3.21）。
 ITEM_TARGET = "__main__:ShoppingStartManagerRemake.generate_item_in_shopping"
-#: 品揃えの雛形（`config['goods']`）からその段の品を並べる入口（初めて開いた店。GAME.md §2.13.1）。
-TEMPLATE_TARGET = "__main__:ShoppingStartManagerRemake.set_item_from_world_data"
 #: 世界の一括生成の仕事1件（`scripts.world_bulk_*` は「開始／再開」の後に読み込まれ、ローダが当て直す。GAME.md §2.27）。
 BULK_TARGET = "scripts.world_bulk_backend:GameGenerationBackend.generate"
 BULK_SHOP_KIND = "shop"
 
-#: ゲームのプロンプトの、差し替える2文（exe の定数の写し）。
+#: ゲームのプロンプトの、差し替える2文（exe の定数の写し。日本語の目印）。
+#: 今の言語の形は窓口が引き直す（英語は手で直した表 `data/prompt_map_fixes.json`。地図は行全体しか返さないため）。
 GAME_FIRST = ("必ず最低バリュー段階の武器と防具をそれぞれ一つずつ生成し、"
               "また許可されたリストの各段階ごとの回復アイテムを一つずつ生成する。"
               "それに加えて自由にいくつか作成する。")     # `shop_item_generator_ordinary`（初めて品揃えを作るとき）
 GAME_MORE = "必ず武器と防具をそれぞれ一つずつ生成する。"  # `shop_additional_item_generator_ordinary`（売買のたびに足す品）
+#: 差し替える頼みの名前（窓口で絞る）。売買のたびに足す品の頼みも `shop_item_generator_ordinary` の名前で
+#: 送られる見込み（ゲームの記録のフォルダに `shop_additional_item_generator_ordinary` が無い）なので、両方を並べる。
+LINEUP_MANAGERS = ("shop_item_generator_ordinary", "shop_additional_item_generator_ordinary")
 
 #: 店の種類ごとの品揃えの傾向。
 #: tendency … 傾向の一文（窓口 `shop_lineup` で 312 の入れ替えにも渡す）
 #: first    … `GAME_FIRST` の代わり（tendency の後ろに付ける、数と段の指示）
 #: more     … `GAME_MORE` の代わり。None ならゲームの文のまま
+#: ほかの言語の文は lang/ の表から引く（`tendency_of` / `replacements` の `lang`）。英語の first・more は
+#: tendency の後ろに空白1つでつなぐので、先頭に空白を持つ。
 LINEUPS = {
     "general_store": {
-        "tendency": "ここは何でも扱う店なので、回復アイテム・道具・武器・防具・素材を偏らないように幅広く並べる。",
-        "first": "許可されたリストの各段階ごとの回復アイテムを一つずつ生成し、"
-                 "最低バリュー段階の武器と防具もそれぞれ一つずつ生成する。"
-                 "それに加えて、道具や素材など、ほかの種類の品も自由にいくつか作成する。",
+        "tendency": i18n.mark("ここは何でも扱う店なので、回復アイテム・道具・武器・防具・素材を偏らないように幅広く並べる。"),
+        "first": i18n.mark("許可されたリストの各段階ごとの回復アイテムを一つずつ生成し、"
+                           "最低バリュー段階の武器と防具もそれぞれ一つずつ生成する。"
+                           "それに加えて、道具や素材など、ほかの種類の品も自由にいくつか作成する。"),
         "more": None,
     },
     "specialty_shop": {
-        "tendency": "ここは専門店なので、並べる品は店の名前と説明に合うものが中心になる。"
-                    "武器や防具は看板に合うときだけ作る。ほかの品が少し混じってもよい。",
-        "first": "許可されたリストの各段階ごとに、店の看板に合う品を一つずつ生成する。"
-                 "それに加えて、この店で扱っていそうな品を自由にいくつか作成する。",
-        "more": "この店の看板に合う品を二つ生成する。",
+        "tendency": i18n.mark("ここは専門店なので、並べる品は店の名前と説明に合うものが中心になる。"
+                              "武器や防具は看板に合うときだけ作る。ほかの品が少し混じってもよい。"),
+        "first": i18n.mark("許可されたリストの各段階ごとに、店の看板に合う品を一つずつ生成する。"
+                           "それに加えて、この店で扱っていそうな品を自由にいくつか作成する。"),
+        "more": i18n.mark("この店の看板に合う品を二つ生成する。"),
     },
     "medical_facility": {
-        "tendency": "ここは薬や手当ての品を扱う店なので、並べる品は回復薬・ポーション・薬・薬草が中心になる。"
-                    "ほかの品が少し混じってもよい。",
-        "first": "許可されたリストの各段階ごとの回復アイテムを一つずつ生成する。"
-                 "それに加えて、ここで扱っていそうな回復薬・薬・手当ての品を自由にいくつか作成する。",
-        "more": "ここで扱っていそうな回復薬と薬をそれぞれ一つずつ生成する。",
+        "tendency": i18n.mark("ここは薬や手当ての品を扱う店なので、並べる品は回復薬・ポーション・薬・薬草が中心になる。"
+                              "ほかの品が少し混じってもよい。"),
+        "first": i18n.mark("許可されたリストの各段階ごとの回復アイテムを一つずつ生成する。"
+                           "それに加えて、ここで扱っていそうな回復薬・薬・手当ての品を自由にいくつか作成する。"),
+        "more": i18n.mark("ここで扱っていそうな回復薬と薬をそれぞれ一つずつ生成する。"),
     },
     "blacksmith": {
-        "tendency": "ここは鍛冶屋なので、並べる品は武器と防具が中心になる。"
-                    "鍛冶に使う金属や鉱石、手入れの道具、回復アイテムなどが少し混じってもよい。",
-        "first": "許可されたリストの各段階ごとに、武器か防具を一つずつ生成する。"
-                 "最低バリュー段階の武器と防具もそれぞれ一つずつ生成する。"
-                 "それに加えて、この鍛冶屋で打っていそうな武器・防具を自由にいくつか作成する。",
-        "more": "この鍛冶屋で打っていそうな武器と防具をそれぞれ一つずつ生成する。",
+        "tendency": i18n.mark("ここは鍛冶屋なので、並べる品は武器と防具が中心になる。"
+                              "鍛冶に使う金属や鉱石、手入れの道具、回復アイテムなどが少し混じってもよい。"),
+        "first": i18n.mark("許可されたリストの各段階ごとに、武器か防具を一つずつ生成する。"
+                           "最低バリュー段階の武器と防具もそれぞれ一つずつ生成する。"
+                           "それに加えて、鍛冶に使う金属や鉱石、手入れの道具を自由にいくつか作成する。"),
+        "more": i18n.mark("この鍛冶屋で打っていそうな武器と防具をそれぞれ一つずつ生成する。"),
     },
     "inn": {
-        "tendency": "ここは宿なので、並べる品は料理・飲み物・酒が中心になる。"
-                    "回復薬も少しだけ置き、ほかの品が少し混じってもよい。",
-        "first": "許可されたリストの各段階ごとに、食料か飲み物（酒を含む）の回復アイテムを一つずつ生成する。"
-                 "それに加えて、この宿で出てきそうな料理・飲み物・酒を自由にいくつか作成し、回復薬も一つか二つ作成する。",
-        "more": "この宿で出てきそうな料理と、飲み物か酒をそれぞれ一つずつ生成する。",
+        "tendency": i18n.mark("ここは宿なので、並べる品は料理・飲み物・酒が中心になる。"
+                              "回復薬も少しだけ置き、ほかの品が少し混じってもよい。"),
+        "first": i18n.mark("許可されたリストの各段階ごとに、食料か飲み物（酒を含む）の回復アイテムを一つずつ生成する。"
+                           "それに加えて、この宿で出てきそうな料理・飲み物・酒を自由にいくつか作成し、"
+                           "回復薬も一つか二つ作成する。"),
+        "more": i18n.mark("この宿で出てきそうな料理と、飲み物か酒をそれぞれ一つずつ生成する。"),
     },
 }
 
@@ -171,7 +196,8 @@ LINEUPS = {
 #: 専門店は看板が武器・防具のこともある（鍛冶屋の名前の専門店がある）ので、種類では止めない。
 GEARLESS_TYPES = ("inn", "medical_facility")
 GEAR_TYPES = ("weapon", "wearable")
-NO_GEAR = "武器と防具は作らない。"
+#: 英語の文は傾向の後ろに空白1つでつなぐので、先頭に空白を持つ（lang/en.json）。
+NO_GEAR = i18n.mark("武器と防具は作らない。")
 
 #: 武器・防具を外して棚が寂しくなった店に、傾向の品を足す数（その都度この幅でランダムに決める）。
 FILL_MIN = 2
@@ -179,6 +205,10 @@ FILL_MAX = 6
 #: 足す品の頼み。記録の名前・待つ秒数。
 FILL_MANAGER = "mod_shop_lineup"
 FILL_TIMEOUT = 90
+#: 足す品の名前の上限（字）。言語ごとの表は `t.pick` で引く（表に無い言語は英語の値）。
+#: 英語は日本語の1字が2〜3字に当たる見込みで、同じ長さの名前が収まる値にした（312 と同じ）。
+FILL_NAME_LIMIT = 40
+FILL_NAME_LIMITS = {"ja": FILL_NAME_LIMIT, "en": 80}
 #: 足す品の種類（`312_shop_restock` と同じ語彙。ゲームの生成入口 `generate_item_from_item_data` の細分）。
 #: 武器・防具は頼まない。
 FILL_TYPES = {
@@ -189,23 +219,18 @@ FILL_TYPES = {
                  "plant", "mushroom", "relic", "scrap", "magical_material",
                  "other_material"),
 }
-RARITIES = ("common", "rare", "magical", "epic", "legendary", "mythic")
-#: 頼みに書く価値の目盛りの上限。ゲームの難易度の上限（`QUEST_DIFFICULTY_VALUE_MAX`）と同じ 76。
-#: ゲームの頼みは「最高が70」と書くが、雛形の価値は終盤の街で 76 まで出る。
-#: 返ってきた価値を切る上限は窓口 `value_limits` から引く（素は 76。76 を超えた価値はゲームが値段と強さを
-#: 76 の値で止める。VERIFICATION.md §3.112。`923_beyond_76` が入っていれば 100。TECH.md §3.3.26）。
-VALUE_MAX = 76
+#: 希少度の6段（ゲームのスキーマ。ローダの `items.RARITIES`）。
+RARITIES = items.RARITIES
+# 頼みに書く価値の目盛りの上限は、ゲームの難易度の上限（`QUEST_DIFFICULTY_VALUE_MAX`。ローダの `value_limits.game_max`。素は 76）。
+# ゲームの頼みは「最高が70」と書くが、雛形の価値は終盤の街で 76 まで出る。
+# 返ってきた価値を切る上限は窓口 `value_limits` から引く（素は 76。76 を超えた価値はゲームが値段と強さを
+# 76 の値で止める。VERIFICATION.md §3.112。`923_beyond_76` が入っていれば 100。TECH.md §3.3.26）。
 
 #: 品揃えの間の目印がこれより古ければ、差し替えない（`execute` が戻らなかった回の取り残し）。
 BATCH_STALE_SECONDS = 600
 
-
-def _get(obj, key, default=None):
-    """辞書でも属性でも読む。"""
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    value = frames.attr(obj, key, default)
-    return default if value is frames.MISSING else value
+#: 辞書でも属性でも読む（ローダの `frames.field`。読めない番人は default に戻す）。
+_get = frames.field
 
 
 def category_of(item_data):
@@ -223,40 +248,70 @@ def gear_dropped(facility_type, mixed=None):
     return not mixed and facility_type in GEARLESS_TYPES
 
 
-def tendency_of(facility_type, mixed=None):
-    """傾向の一文。武器・防具を並べない店なら、その一文を足す。傾向の無い種類は None。"""
+def tendency_of(facility_type, mixed=None, lang="ja"):
+    """傾向の一文。武器・防具を並べない店なら、その一文を足す。傾向の無い種類は None。
+
+    `lang` は文を入れる先のプロンプトの言語（省けば日本語。312 の入れ替えと自前の頼みは日本語のプロンプト）。
+    表に無い言語は英語（`t`）。
+    """
     lineup = LINEUPS.get(facility_type)
     if lineup is None:
         return None
-    return lineup["tendency"] + (NO_GEAR if gear_dropped(facility_type, mixed) else "")
+    return t(lineup["tendency"], _lang=lang) + (t(NO_GEAR, _lang=lang) if gear_dropped(facility_type, mixed) else "")
 
 
-def replacements(facility_type, mixed=None):
-    """その店の種類で差し替える `(ゲームの文, 新しい文)` の組。傾向の無い種類は空。"""
+def replacements(facility_type, mixed=None, notes="", lang="ja"):
+    """その店の種類で差し替える `(ゲームの文の日本語の目印, 新しい文)` の組。傾向の無い種類は空。
+
+    `notes` はほかの MOD が窓口 `shop_lineup` に頼んだ足す文（傾向の後ろに繋ぐ）。
+    `lang` は差し替える先のプロンプトの言語。新しい文をその言語で引く（目印の今の言語の形は窓口が引き直す）。
+    """
     lineup = LINEUPS.get(facility_type)
     if lineup is None:
         return ()
-    tendency = tendency_of(facility_type, mixed)
-    pairs = [(GAME_FIRST, tendency + lineup["first"])]
+    tendency = tendency_of(facility_type, mixed, lang) + (notes or "")
+    pairs = [(GAME_FIRST, tendency + t(lineup["first"], _lang=lang))]
     if lineup.get("more"):
-        pairs.append((GAME_MORE, tendency + lineup["more"]))
+        pairs.append((GAME_MORE, tendency + t(lineup["more"], _lang=lang)))
     return tuple(pairs)
 
 
-def rewrite_text(text, facility_type, mixed=None):
-    """差し替えの1文を全部当てる。`(新しい文, 当てた数)`。"""
+def rewrite_prompt(p, facility_type, mixed=None, notes=""):
+    """窓口のプロンプト `p` の差し替えの1文を全部当てる。当てた数を返す（前の版の `rewrite_text` の窓口の形）。
+
+    ゲームの文はどちらか片方だけが頼みに載るので、載っている方だけを替える
+    （無い方を `p.replace` で探すと窓口が見落としに数えるので、`p.has` で確かめてから替える）。
+    """
     hits = 0
-    for old, new in replacements(facility_type, mixed):
-        if old in text:
-            text = text.replace(old, new)
+    for old, new in replacements(facility_type, mixed, notes, p.lang):
+        if p.has(old) and p.replace(old, new):
             hits += 1
-    return text, hits
+    return hits
 
 
-def add_selling(response_list, instruction, facility_type):
+def selling_line(facility_type, lang="ja"):
+    """説明の文に入れる1行（行末の改行まで）。文は言語 `lang` で lang/ の表から引く（表に無い言語は英語）。"""
+    sells = SELLS.get(facility_type)
+    return t(SELLING_LINE, _lang=lang) + (t(sells, _lang=lang) if sells else "") + "\n"
+
+
+def other_line_at(instruction):
+    """「それ以外のあらゆる要求や取引」の行の位置。無ければ -1。
+
+    日本語の行頭（`OTHER_LINE`）と、その行のゲームの訳（`i18n.game_forms`）のうち最初に現れる所。
+    """
+    marks = [OTHER_LINE]
+    for line in OTHER_LINES:
+        marks.extend(form.rstrip("\n") for form in i18n.game_forms(line)[1:])
+    found = [at for at in (instruction.find(mark) for mark in marks if mark) if at >= 0]
+    return min(found) if found else -1
+
+
+def add_selling(response_list, instruction, facility_type, lang="ja"):
     """返答の種類に `selling_response` を足し、説明の文に店と同じ1行を入れる。`(種類, 説明, 足したか)`。
 
     1行は「それ以外のあらゆる要求や取引」の行の前に入れる（無ければ末尾）。どちらも既にあれば触らない。
+    `lang` はプロンプトの言語（英語のプロンプトには英語の1行を入れる）。
     """
     if not isinstance(response_list, (list, tuple)) or not isinstance(instruction, str):
         return response_list, instruction, False
@@ -265,8 +320,8 @@ def add_selling(response_list, instruction, facility_type):
         response_list = list(response_list) + [SELLING_TYPE]
         changed = True
     if SELLING_TYPE not in instruction:
-        line = SELLING_LINE + SELLS.get(facility_type, "") + "\n"
-        at = instruction.find(OTHER_LINE)
+        line = selling_line(facility_type, lang)
+        at = other_line_at(instruction)
         if at < 0:
             instruction = instruction + ("" if not instruction or instruction.endswith("\n") else "\n") + line
         else:
@@ -276,16 +331,15 @@ def add_selling(response_list, instruction, facility_type):
 
 
 def apply(ctx):
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {
-            "entry": None,          # 店の `choices["売買する"]` の写し
-            "pending": None,        # 入口がまだ写せていない間に生まれた施設
-            "swept": None,          # 見回った世界（弱い参照。id は解放後の番地の使い回しで別の世界と一致する）
-            "batch": None,          # 店で品揃えを作っている間の目印
-        }
-        setattr(sys, STORE_ATTR, store)
-    store.setdefault("withheld", set())   # 入口を外した (世界, 施設) の控え（ログを1度だけ出す）
+    # 置き方はローダの `state.process_store`（注入し直しをまたいで1組。足りない鍵だけ埋める）。
+    store = process_store(STORE_ATTR, {
+        "entry": None,          # 店の `choices["売買する"]` の写し
+        "entry_key": None,      # 写した鍵（日本語の世界は "売買する"、英語の世界は "Trade"）
+        "pending": None,        # 入口がまだ写せていない間に生まれた施設
+        "swept": None,          # 見回った世界（弱い参照。id は解放後の番地の使い回しで別の世界と一致する）
+        "batch": None,          # 店で品揃えを作っている間の目印
+        "withheld": set(),      # 入口を外した (世界, 施設) の控え（ログを1度だけ出す）
+    })
     if store.get("pending") is None:
         try:
             store["pending"] = weakref.WeakSet()
@@ -293,6 +347,7 @@ def apply(ctx):
             store["pending"] = set()
 
     write = ctx.logger(LOG_BASENAME, cap=2000)
+    owner_name = ctx.mod_name or OWNER
 
     # ------------------------------------------------------------ 施設を見分ける
     def facility_id(facility):
@@ -303,7 +358,7 @@ def apply(ctx):
         if modfacility.is_mod_facility(facility_id(facility)):
             return False
         owner = _get(facility, "owner")
-        return owner is not None and not str(owner).startswith(MOD_PREFIX)
+        return owner is not None and not modnpc.is_mod_npc(str(owner))
 
     def takes_entry(facility):
         """`売買する` を足す施設か（ゲームの宿屋と鍛冶屋）。"""
@@ -313,38 +368,35 @@ def apply(ctx):
         """品揃えに傾向を付ける施設か（ゲームの店）。"""
         return ui.facility_type_of(facility) in LINEUPS and is_game_facility(facility)
 
-    def current_facility(app):
-        """プレイヤーが今いる施設。ロード直後は id の文字列なので引き当て直す。"""
-        location = _get(_get(app, "player"), "location")
-        if location is None:
-            return None
-        if not isinstance(location, str):
-            return location
-        return ui.find_facility(ui.current_area(app), location)[0]
-
     def where(facility):
         return "{} {}".format(ui.facility_type_of(facility), facility_id(facility))
 
     # ------------------------------------------------------------ 入口を足す
+    def shop_key(found):
+        """`choices` の辞書に在る `売買する` の鍵（原文かゲームの訳）。無ければ None（ローダの `ui.choice_key`）。"""
+        return ui.choice_key(found, SHOP_CHOICE) if isinstance(found, dict) else None
+
     def learn_entry(facility):
         """店の施設から `売買する` の値を写す。写せたら真。"""
         if store["entry"] is not None:
             return True
         found = _get(facility, "choices")
-        if not isinstance(found, dict) or SHOP_CHOICE not in found:
+        key = shop_key(found)
+        if key is None:
             return False
         if modfacility.is_mod_facility(facility_id(facility)):
             return False
-        store["entry"] = found[SHOP_CHOICE]
+        store["entry"] = found[key]
+        store["entry_key"] = key
         write("entry: copied {!r} from {} ({}) -> {}".format(
-            SHOP_CHOICE, facility_id(facility), ui.facility_type_of(facility),
+            key, facility_id(facility), ui.facility_type_of(facility),
             type(store["entry"]).__name__))
         return True
 
     def add_entry(facility):
         """施設の `choices` の先頭に `売買する` を足す。足したら真。"""
         found = _get(facility, "choices")
-        if not isinstance(found, dict) or SHOP_CHOICE in found:
+        if not isinstance(found, dict) or shop_key(found) is not None:
             return False
         if store["entry"] is None:
             try:
@@ -357,7 +409,8 @@ def apply(ctx):
         except Exception:
             entry = store["entry"]
         # 施設ごとに新しい dict にする（同じ dict を他の施設と共有していても巻き込まない）。
-        merged = {SHOP_CHOICE: entry}
+        # 鍵は店で見つけた形のまま（英語の世界の店は "Trade"）。
+        merged = {store.get("entry_key") or SHOP_CHOICE: entry}
         merged.update(found)
         try:
             facility.choices = merged
@@ -398,6 +451,7 @@ def apply(ctx):
             return
         # 写しは世界ごとに取り直す（別のセーブを読んだ後に、前の世界の店から写した値を使わない）
         store["entry"] = None
+        store["entry_key"] = None
         for facility in facilities:
             if learn_entry(facility):
                 break
@@ -450,8 +504,9 @@ def apply(ctx):
     def withdraw_entry(app, facility, buttons):
         """入口を外す（施設の `choices` と、組み直す前のボタン）。"""
         found = _get(facility, "choices")
-        if isinstance(found, dict) and SHOP_CHOICE in found:
-            rest = {key: value for key, value in found.items() if key != SHOP_CHOICE}
+        entry_key = shop_key(found)
+        if entry_key is not None:
+            rest = {key: value for key, value in found.items() if key != entry_key}
             try:
                 facility.choices = rest
             except Exception:
@@ -478,10 +533,10 @@ def apply(ctx):
         if SHOP_CLS in names or MOVE_CLS not in names or mark not in names:
             return
         try:
-            spec = copy.copy(facility.choices[SHOP_CHOICE])
+            spec = copy.copy(facility.choices[shop_key(facility.choices)])
         except Exception:
             return
-        target.insert(0, {"text": SHOP_CHOICE, "spec": spec})
+        target.insert(0, {"text": i18n.game(SHOP_CHOICE), "spec": spec})
         write("offered {!r} on the current screen at {}".format(SHOP_CHOICE, where(facility)))
 
     def offer_in_conversation(app, facility, buttons):
@@ -503,10 +558,10 @@ def apply(ctx):
         if any(ui.spec_cls_name(entry) == SHOP_CLS for entry in target):
             return
         try:
-            spec = copy.copy(facility.choices[SHOP_CHOICE])
+            spec = copy.copy(facility.choices[shop_key(facility.choices)])
         except Exception:
             return
-        target.insert(0, {"text": SHOP_CHOICE, "spec": spec})
+        target.insert(0, {"text": i18n.game(SHOP_CHOICE), "spec": spec})
         write("offered {!r} in the conversation with owner {} at {}".format(
             SHOP_CHOICE, partner, where(facility)))
 
@@ -517,7 +572,7 @@ def apply(ctx):
         """
         try:
             sweep(app)
-            facility = current_facility(app)
+            facility = ui.current_facility(app)
             if facility is None or not takes_entry(facility):
                 return
             if in_world_dict(app, facility) is False and not save_lookup.covered(SHOP_SITE):
@@ -541,11 +596,10 @@ def apply(ctx):
     def selling_owner(character):
         """`character` が今いる宿屋・鍛冶屋の主で、入口を出している施設なら、その施設の種類。"""
         app = ui.find_app()
-        facility = current_facility(app)
+        facility = ui.current_facility(app)
         if facility is None or not takes_entry(facility):
             return None
-        found = _get(facility, "choices")
-        if not isinstance(found, dict) or SHOP_CHOICE not in found:
+        if shop_key(_get(facility, "choices")) is None:
             return None     # 入口を外した施設（素データに無い）
         owner = _get(facility, "owner")
         if ui.character_of(app, owner) is not character \
@@ -556,14 +610,15 @@ def apply(ctx):
     def make_talk_hook(target, list_at, text_at):
         name = target.rsplit(":", 1)[1]
 
-        @ctx.wrap(target, required=False, safe=True)
+        # 英語表示では英語のモジュールの同じ関数が呼ばれる（GAME.md §2.12.3）ので、そちらにも当てる
+        @llm.wrap_prompt(ctx, target, required=False, safe=True)
         def talk(orig, *args, **kwargs):
             try:
                 kind = selling_owner(frames.arg(args, kwargs, "character_instance", 3))
                 if kind is not None:
                     found = frames.arg(args, kwargs, "response_list", list_at)
                     text = frames.arg(args, kwargs, "response_prompt_instruction", text_at)
-                    found, text, changed = add_selling(found, text, kind)
+                    found, text, changed = add_selling(found, text, kind, llm.prompt_language())
                     if changed:
                         args, kwargs, _ = frames.replace_arg(args, kwargs, "response_list", list_at, found)
                         args, kwargs, _ = frames.replace_arg(args, kwargs, "response_prompt_instruction", text_at, text)
@@ -585,52 +640,59 @@ def apply(ctx):
             return None
         return batch
 
-    @ctx.wrap(SHOP_TARGET, required=False, safe=True)
-    def shopping_start(orig, self, *args, **kwargs):
-        app = _get(self, "app") or ui.find_app()
-        facility = None
-        try:
-            facility = current_facility(app)
-        except Exception:
-            ctx.log_exc("shop lineup: cannot read the current facility")
+    def shopping_start(call):
+        """売買を押したとき（orig の前）。ゲームの店なら品揃えの間の目印を立て、after に渡す。"""
+        facility = call.facility
         if facility is None or not has_lineup(facility):
-            return orig(self, *args, **kwargs)
-        batch = {"since": time.time(), "facility": facility_id(facility),
+            return None
+        batch = {"since": time.time(), "facility": facility_id(facility), "obj": facility,
                  "type": ui.facility_type_of(facility), "owner": str(_get(facility, "owner")),
-                 "name": ui.facility_name(app, facility), "rewrites": 0, "dropped": []}
+                 "name": ui.facility_name(call.app, facility), "rewrites": 0, "dropped": []}
         store["batch"] = batch
         write("shopping at {} {!r} owner={}".format(where(facility), batch["name"], batch["owner"]))
-        try:
-            return orig(self, *args, **kwargs)
-        finally:
-            if store.get("batch") is batch:
-                store["batch"] = None
-            goods = _get(_get(facility, "config"), "goods")
-            kinds = collections.Counter(category_of(entry) for entry in goods) \
-                if isinstance(goods, list) else collections.Counter()
-            write("done at {}: rewrites={} dropped={} goods={} {}".format(
-                where(facility), batch["rewrites"], len(batch["dropped"]), sum(kinds.values()), dict(kinds)))
+        return batch
 
-    def rewrite(texts, site):
-        batch = live_batch()
+    def shopping_done(call):
+        """売買の処理が戻った後（orig が投げた回も）。目印を下ろし、棚の内訳を残す。"""
+        batch = call.memo
         if batch is None:
-            return None
-        out, hits, named = [], 0, False
-        for text in texts:
-            new, count = rewrite_text(text, batch["type"])
-            out.append(new)
-            hits += count
-            if count and batch["name"] and batch["name"] in text:
-                named = True
+            return
+        if store.get("batch") is batch:
+            store["batch"] = None
+        facility = batch["obj"]
+        goods = _get(_get(facility, "config"), "goods")
+        kinds = collections.Counter(category_of(entry) for entry in goods) \
+            if isinstance(goods, list) else collections.Counter()
+        write("done at {}: rewrites={} dropped={} goods={} {}".format(
+            where(facility), batch["rewrites"], len(batch["dropped"]), sum(kinds.values()), dict(kinds)))
+
+    # 売買の前後はローダの窓口 `shopping` の ENTER（TECH.md §3.3.21）。前は orig が投げても片付けていたので always=True。
+    shopping.on(owner_name, ctx, (shopping.ENTER,), before=shopping_start, after=shopping_done, always=True,
+                write=write)
+
+    # 品揃えの頼みの差し替えはローダの窓口の後の段（`prompts.window(late=True)`。TECH.md §5.18）。
+    # 前の版は送り口（`llm.wrap_outgoing`）で全部の頼みの本文を見ていた。後の段は窓口の書き換えの後に
+    # 登録の新しい順で呼ばれるので、同じ頼みに書き足すほかの MOD との前後は前と同じ。
+    # 世界の一括生成の店の仕事の頼みも、遊んでいるときと同じ送り口を通る（GAME.md §2.27）
+    lineup = prompts.window(owner_name, ctx, LINEUP_MANAGERS, write=write, late=True)
+
+    @lineup.edit
+    def rewrite(p):
+        batch = live_batch()
+        if batch is None or not (p.has(GAME_FIRST) or p.has(GAME_MORE)):
+            return
+        # 足す文は差し替える文があるときに1回だけ聞く（売買の間のほかの送信では聞かない）。
+        # 一括生成では足さない。足す側は読み込んでいる世界の設定で答えるが、
+        # 一括生成の間に読み込まれているのは作っている世界ではない
+        notes = "" if batch.get("bulk") else shop_lineup.notes_of(batch.get("obj"), lang=p.lang)
+        named = bool(batch["name"]) and any(batch["name"] in p.content(index) for index in range(len(p.messages)))
+        hits = rewrite_prompt(p, batch["type"], notes=notes or "")
         if not hits:
-            return None
+            return
         batch["rewrites"] += hits
         # 専門店の傾向は「店の名前と説明」に頼る。プロンプトに店の名前が載っているかを残す。
-        write("prompt: replaced {} sentence(s) for {} at {} (shop name in prompt: {})".format(
-            hits, batch["type"], site, "yes" if named else "no"))
-        return out
-
-    llm.wrap_outgoing(ctx, rewrite, label="shop lineup")
+        write("prompt: replaced {} sentence(s) for {} at {}@{} (shop name in prompt: {})".format(
+            hits, batch["type"], p.manager, p.lang, "yes" if named else "no"))
 
     @ctx.wrap(ITEM_TARGET, required=False, safe=True)
     def keep_gear_out(orig, self, *args, **kwargs):
@@ -647,13 +709,8 @@ def apply(ctx):
                 return None
         return orig(self, *args, **kwargs)
 
-    def stock_of(owner):
-        """主の持ち物の辞書（`inventory.inventory`）。読めなければ None。"""
-        holder = _get(owner, "inventory")
-        inner = _get(holder, "inventory")
-        if isinstance(inner, dict):
-            return inner
-        return holder if isinstance(holder, dict) else None
+    # 主の持ち物の辞書（`inventory.inventory`）。読めなければ None（ローダの `items.inventory_of`）。
+    stock_of = items.inventory_of
 
     def fill_structure():
         """足す品の返却型。`Literal` は使わない（空だと pydantic が落ちる。llm.py）。"""
@@ -676,8 +733,8 @@ def apply(ctx):
             "【場所】\n世界: {world}\n土地: {area}\n{area_desc}\n"
             "店: {shop}（{kind}）\n{shop_desc}\n\n"
             "【アイテムの生成要素】\n"
-            "- item_name: 日本語で。\n"
-            "- description: 日本語で1〜2文。\n"
+            "- item_name: {language}で。\n"
+            "- description: {language}で1〜2文。\n"
             "- item_type と item_sub_type: 次の組から選ぶ。{types}\n"
             "- value: アイテムの価値。次の値を順に1つずつ使う: {values}。"
             "この世界における最低が1で最高が{max}。高いほど強力であったり、特別であったりする。\n"
@@ -686,22 +743,25 @@ def apply(ctx):
             "- rarity: {rarities} のいずれか。value が低いほど common。\n"
             "- 棚にある品（同じ名前を作らない）: {present}\n"
         ).format(
-            n=len(values), tendency=tendency_of(facility_type) or "",
+            # 品の名前と説明は世界の言語で書かせる（日本語の世界は「日本語」のまま。TECH.md §5.3）
+            language=llm.language_name(),
+            n=len(values), tendency=(tendency_of(facility_type) or "") + shop_lineup.notes_of(facility),
             world=frames.short(frames.attr(getattr(app, "world", None), "name", ""), 60),
             area=frames.short(frames.attr(area, "name", ""), 60),
-            area_desc=frames.short(frames.attr(area, "description", "") or "", 600),
+            area_desc=frames.short(frames.attr(area, "description", "") or "", None),
             shop=frames.short(frames.attr(facility, "name", ""), 60), kind=facility_type,
-            shop_desc=frames.short(frames.attr(facility, "description", "") or "", 400),
+            shop_desc=frames.short(frames.attr(facility, "description", "") or "", None),
             types=types, values=values, rarities="/".join(RARITIES),
-            max=VALUE_MAX,
+            max=value_limits.game_max(),
             present="、".join(sorted(present)) or "無し")
-        return [{"role": "system", "content": text}, {"role": "user", "content": "＜品を足す＞"}]
+        return llm.add_language_rule([{"role": "system", "content": text}, {"role": "user", "content": "＜品を足す＞"}])
 
     def tidy(row, value):
         """LLM の1行をゲームの生成入口の引数へ。語彙から外れた値は寄せ、武器・防具は捨てる。"""
         if not isinstance(row, dict):
             return None
-        name = frames.short(str(row.get("item_name") or "").strip(), 40)
+        name = frames.short(str(row.get("item_name") or "").strip(),
+                            t.pick(FILL_NAME_LIMITS, _lang=llm.prompt_language()))
         item_type = str(row.get("item_type") or "")
         if not name or item_type in GEAR_TYPES:
             return None
@@ -777,27 +837,25 @@ def apply(ctx):
             len(made), count, batch["type"], batch["facility"], "、".join(made)))
         return len(made)
 
-    @ctx.wrap(TEMPLATE_TARGET, required=False, safe=True)
-    def keep_gear_out_of_template(orig, self, *args, **kwargs):
-        """雛形から段の品を並べる間も、`MIXED_GEAR` を切った宿屋と診療所では武器・防具を残さない。
+    def template_before(call):
+        """雛形から段の品を並べる前。`MIXED_GEAR` を切った宿屋と診療所なら、並べる前の棚の鍵を after に渡す。
 
         初めて開いた店では、ゲームが雛形（前の頼みで武器と防具を1つずつ作った品揃え）から
         その段の品を直に作る（`generate_item_in_shopping` も `generate_item_from_dict` も通らない。
         `227_` の品の誕生の記録）。作り終えた直後、売買の画面を開く前の同じスレッドで、新しく入った武器・防具を外す
         （画面を開いた後に持ち物の辞書を触ると、値付けの見回りと競合して落ちる。GAME.md §2.13.1）。
         棚が空から並べる回（初めて開いた店）で武器・防具を外すことになるときは、並べる**前**に傾向の品を足す
-        （`fill_stock`）。後に足すと、品を並べ終えた直後に検品する `405_regional_economy` が足した品を見ないことがあり
-        （包みの重なり順で前後する）、売買画面を開く手前でもう一度待つ（2026-10-24 の実機）。
+        （`fill_stock`）。窓口 `shopping` の LAY では、before で足した品を全部の after（`405_regional_economy` の検品）が見る。
         """
         batch = live_batch()
-        owner = frames.arg(args, kwargs, "shop_owner_instance", 0)
+        owner = call.owner
         stock = stock_of(owner) if batch is not None and gear_dropped(batch["type"]) else None
         before = set(stock) if isinstance(stock, dict) else None
         if before is not None and not before and not batch.get("filled"):
             try:
-                app = _get(self, "app") or ui.find_app()
-                facility = current_facility(app)
-                tier = frames.arg(args, kwargs, "next_tier", 1)
+                app = call.app
+                facility = call.facility
+                tier = call.tier
                 if batch["dropped"] or template_gear(facility, tier):
                     batch["filled"] = True
                     fill_stock(app, batch, facility, owner, tier)
@@ -805,11 +863,15 @@ def apply(ctx):
                     before = set(stock) if isinstance(stock, dict) else before
             except Exception:
                 ctx.log_exc("shop lineup: cannot fill the stock")
-        result = orig(self, *args, **kwargs)
-        if before is None:
-            return result
+        return None if before is None else (batch, before)
+
+    def template_after(call):
+        """雛形から並べた後。新しく入った武器・防具を棚から外す（orig が返った回だけ）。"""
+        if call.memo is None:
+            return
+        batch, before = call.memo
         try:
-            stock = stock_of(owner)
+            stock = stock_of(call.owner)
             for key in [key for key in list(stock or {}) if key not in before]:
                 item = stock[key]
                 kind = category_of(item)
@@ -821,7 +883,9 @@ def apply(ctx):
                         name, kind, batch["type"], batch["facility"]))
         except Exception:
             ctx.log_exc("shop lineup: cannot keep the gear out of the template stock")
-        return result
+
+    # 雛形から並べる前後はローダの窓口 `shopping` の LAY（TECH.md §3.3.21）。
+    shopping.on(owner_name, ctx, (shopping.LAY,), before=template_before, after=template_after, write=write)
 
     # ------------------------------------------------------------ 世界の一括生成の店の品
     def bulk_facility(task, world):
@@ -852,11 +916,11 @@ def apply(ctx):
             ctx.log_exc("shop lineup: cannot read the bulk task")
         kind = _get(found, "facility_type") if found is not None else None
         owner = _get(found, "owner") if found is not None else None
-        if kind not in LINEUPS or owner is None or str(owner).startswith(MOD_PREFIX) \
+        if kind not in LINEUPS or owner is None or modnpc.is_mod_npc(str(owner)) \
                 or modfacility.is_mod_facility(str(fid)):
             return orig(self, *args, **kwargs)
-        batch = {"since": time.time(), "facility": str(fid), "type": kind, "owner": str(owner),
-                 "name": str(_get(found, "name", "") or ""), "rewrites": 0, "dropped": []}
+        batch = {"since": time.time(), "facility": str(fid), "obj": found, "type": kind, "owner": str(owner),
+                 "name": str(_get(found, "name", "") or ""), "rewrites": 0, "dropped": [], "bulk": True}
         store["batch"] = batch
         label = str(_get(task, "label", "") or "")
         try:
@@ -881,7 +945,7 @@ def apply(ctx):
             return None
         return GEAR_TYPES
 
-    shop_lineup.provide(OWNER, ctx, tendency, exclude=excluded)
+    shop_lineup.provide(owner_name, ctx, tendency, exclude=excluded)
 
     ctx.log("shop lineup: {!r} added at {}; goods lean by shop type ({}); off-type gear {}; log goes to out/{}".format(
         SHOP_CHOICE, "/".join(ENTRY_TYPES), "/".join(LINEUPS),

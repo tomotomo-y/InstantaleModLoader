@@ -14,13 +14,11 @@ referee は `scripts.llm.llm_manager_battle` の `send_request` と
 `send_request_with_no_structure` のどちらかを通る。
 どの referee がどちらを通るかは manager_name では決まらないので両方を見張り、
 足すかどうかは manager_name（`BATTLE_MANAGERS`）と `app.in_battle` で決める。
-`send_request` はプロバイダ初期化後に生えるので、後生え・別名の対策は
-ローダの `llm.watch_aliases` に任せる（TECH.md §3.4）。
+送り口を包むのはローダの窓口 `llm.on_request` で、この MOD は送る messages の書き換えだけを渡す
+（後生え・別名の対策も窓口が持つ。TECH.md §3.3.21・§3.4）。
 
 戦闘中の判定は `107_fix_battle_flag_stuck` が正常化した `in_battle` だけ。
-`in_boss_battle` / `in_colosseum_battle` は、`in_battle` が落ちているのに
-立っていたら1度だけ記録する。判定を広げるかはその記録が出てから決める
-（ボス戦では出ておらず、`in_battle` で拾えている）。
+ボス戦の `in_boss_battle` も闘技場の `in_colosseum_battle` も `in_battle` と一緒に立つ（GAME.md §2.11「戦闘BGM」の表）。
 
 ## 何を載せるか
 
@@ -38,7 +36,24 @@ weapon / wearable の代わりに部位ごと（`right_hand` / `head` / `accesso
 referee は1手ごとに呼ばれるので、項目ごとの上限（`FIELD_CHARS`）と
 同行者全員ぶんの合計（`BLOCK_TOTAL_CHARS`）を置く。
 合計は人数で割って1人ぶんの予算にし、溢れた分は末尾の項目から落とす。
+字数は日本語の値で、英語の送信では 2.5 倍にする（`CHARS_SCALE_BY_LANGUAGE`）。
 効きは追記時のログの文字数で数える。
+
+## 仲間の手番の行動者
+
+仲間の手番の審判（`referee_npc`）では、描写の主語が主人公にすり替わることがあった
+（主人公の装備が目立つ世界で約1割。VERIFICATION.md §3.149）。
+`referee_npc` を包んで手番の人物を控え、仲間の手番だけ塊の末尾に
+「今回行動するのは'<名前>'だけ」の決まりを足す。主人公の手と敵の手には足さない。
+敵かどうかは引数の `current_enemy_dict`、主人公かどうかは引数の `player` で見る（陣営の文字列は読まない）。
+
+## 英語の世界
+
+塊はゲームの英語の審判のプロンプトの途中に入るので、見出しと地の文は送信の言語（`Request.lang`）の文を
+`lang/<言語>.json` から引き、その言語の行が無ければ英語で書く（TECH.md §5.17）。
+前の版は言語ごとの表をコードに持ち、表に無い言語では日本語の原文で書いていた。
+見出しの形は英語の審判のプロンプトの見出し（【Party Member Information】など）に揃えた。
+`referee_npc` の包みはローダの `llm.wrap_prompt` で言語別のモジュールの同じ関数にも当てる。
 
 ## 保存辞書の控え
 
@@ -49,31 +64,34 @@ NPC の runtime の Character には口調などが載らないことがある�
 タイトルへ戻るときに控えを捨て、別ワールド・別セーブへの持ち越しを防ぐ。
 """
 
-import sys
+import threading
 
-from instantale_modloader import equipment, frames, llm, ui
+from instantale_modloader import equipment, frames, i18n, items, llm, loads, ui
+from instantale_modloader.state import process_store
 
 #: 控えの置き場（`sys` の属性。注入をまたぐ）。
 STATE_ATTR = "_instantale_battle_character_context"
 
 
 #: 追記する塊の見出し。同じ message に2度足さないための印でもある（`append_block`）。
-MARKER = "【パーティーメンバー戦闘情報】"
+#: 塊の見出しと地の文（下の3つと `TURN_RULE`）は送信の言語で引く。ほかの言語の形は `lang/<言語>.json`
+#: （表に無い言語は英語。TECH.md §5.17）。前の版は言語ごとの表をコードに持ち、表に無い言語では日本語の原文で書いていた。
+MARKER = i18n.mark("【パーティーメンバー戦闘情報】")
+#: 主人公の装備欄の枠の前置き（後ろに改行を足す）。
+PLAYER_GEAR_NOTE = i18n.mark("player は主人公。装備欄に身に着けている品を部位ごとに載せる"
+                             "（本体の weapon / wearable はこの中の一部）。")
+#: 仲間が居ないときの1行。
+NO_MEMBERS_TEXT = i18n.mark("パーティーメンバーなし")
+#: 仲間の枠の前置き（後ろに改行を足す）。
+MEMBERS_INTRO = i18n.mark("パーティーメンバーについては、以下の人物・装備情報を優先して参照してください。")
 #: `out\` に置くこの MOD のログ。何人ぶん・何文字を足したかが1手ごとに1行残る。
 LOG_BASENAME = "battle_character_context.log"
 
 # referee がどちらの送り口を通るかは manager_name では決まらない
-# （out/recon/targets.txt にはどちらも在る）。両方を見張り、
+# （out/recon/targets.txt にはどちらも在る）。戦闘の部品の2つ（構造あり・なし）を見張り、
 # 足すかどうかは BATTLE_MANAGERS と in_battle で決める。
-# 先頭2引数は (manager_name, message) で共通。
-BATTLE_SEND_TARGETS = (
-    "scripts.llm.llm_manager_battle:send_request",
-    "scripts.llm.llm_manager_battle:send_request_with_no_structure",
-)
-
-# 戦闘中判定に使うのは in_battle だけ（107 が正常化するのもこれだけ）。
-# 他2つは立っているところをまだ観測していないので、立っていたら記録だけ残す。
-OTHER_BATTLE_FLAGS = ("in_boss_battle", "in_colosseum_battle")
+# 送り口の文字列はローダの `llm.send_targets` が選ぶ（窓口が包む対象を MOD に書かない）。
+BATTLE_SEND_MODULE = "llm_manager_battle"
 
 # referee は1手ごとに呼ばれ、同行者ぶんが毎ターン user message に載る。
 # 1項目ずつの上限を用途で分け、その上で全員ぶんの合計にも蓋をする
@@ -99,6 +117,36 @@ ITEM_FALLBACK_CHARS = 400
 BLOCK_TOTAL_CHARS = 6000
 #: 何人居ても1人ぶんはこれだけ確保する（名前とHPだけになるのを避ける）。
 MEMBER_MIN_CHARS = 900
+#: 上の字数（日本語の値）に掛ける送信の言語ごとの倍率。英語は日本語の1字がおよそ2.5字に当たる見積もり。
+#: 表に無い言語は英語の倍率（TECH.md §5.17。前の版は日本語の値のまま）。内部属性（`ITEM_ATTRIBUTES_CHARS`）は言語によらない値なので掛けない。
+#: 英語の値が無く、英語の経歴や装備の説明が日本語の字数で欠けていたため。
+CHARS_SCALE_BY_LANGUAGE = {"ja": 1, "en": 2.5}
+
+#: 仲間・敵の手番の審判。引数は (player, combat_log, actor_name, actor, side, party, current_enemy_dict)。
+NPC_TURN_TARGET = "scripts.llm.llm_manager_battle:referee_npc"
+#: 仲間の手番の決まりを足す manager_name。
+NPC_TURN_MANAGER = "referee_npc"
+#: 仲間の手番に塊の末尾へ足す決まり（VERIFICATION.md §3.149 で比べた文のまま）。
+TURN_RULE = i18n.mark("【この手番の行動者】\n"
+                      "今回行動するのは'{actor}'だけ。narration は'{actor}'の行動を主語にして描く。"
+                      "player（{player}）や他のメンバーの攻撃・行動は描かない（場にいる描写に留める）。")
+
+t = i18n.translator(__file__)
+
+
+def text_for(text, lang=None, **values):
+    """原文 `text` の、送信の言語 `lang`（省けば今のプロンプトの言語）の文。表に無い言語は英語（TECH.md §5.17）。"""
+    return t(text, _lang=lang or llm.prompt_language(), **values)
+
+
+def markers_for(lang=None):
+    """二重に足さないために見る見出しの形（日本語・英語・送信の言語 `lang`）。"""
+    return {MARKER, text_for(MARKER, i18n.FALLBACK_LANG), text_for(MARKER, lang)}
+
+
+def chars_for(limit, lang=None):
+    """日本語の字数 `limit` を送信の言語 `lang`（省けば今のプロンプトの言語）の字数にする（`CHARS_SCALE_BY_LANGUAGE`）。"""
+    return int(limit * t.pick(CHARS_SCALE_BY_LANGUAGE, _lang=lang or llm.prompt_language()))
 
 # 現行リコンで確認された battle referee の manager_name。
 # この名前の推論にだけ補足する。他のLLM処理には触らない。
@@ -117,42 +165,22 @@ BATTLE_MANAGERS = {
 
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME, tag="battle context:")
+    owner = ctx.mod_name or "401_battle_character_context"
 
-    # 控え。どちらもタイトルへ戻るときに空にする。
+    # 控え。タイトルへ戻るときに空にする。
     # `sys` に置いて注入をまたぐ（apply() の中に置くと、注入し直したときに次のロードまで補いが効かない。
-    # TECH.md §3.4。`403_` と同じ）。
-    state = getattr(sys, STATE_ATTR, None)
-    if not isinstance(state, dict):
-        state = {
-            "saved_character": {},   # character_id -> ロード時の保存辞書の写し（runtime に欠ける項目の拠り所）
-            "noted_flags": set(),    # `in_battle` 以外の戦闘フラグを記録済みか（同じ NOTE を毎手書かない）
-        }
-        setattr(sys, STATE_ATTR, state)
-
-    def note_other_battle_flags(app):
-        """`in_battle` が立たない戦闘があるかを確かめるための1行。
-
-        107 が正常化するのは `in_battle` だけで、他2つは立っているところを
-        まだ観測していない（107 の記録）。判定を広げる前に、
-        本当に立つ場面があるのかをここで拾う。立ったフラグごとに1度だけ残す。
-        """
-        for flag in OTHER_BATTLE_FLAGS:
-            if flag in state["noted_flags"]:
-                continue
-            if bool(getattr(app, flag, False)):
-                state["noted_flags"].add(flag)
-                write("NOTE {} is set while in_battle is not; "
-                      "party-member context stayed off".format(flag))
+    # TECH.md §3.4。`403_` と同じ）。置き方はローダの `state.process_store`。
+    state = process_store(STATE_ATTR, {
+        "saved_character": {},   # character_id -> ロード時の保存辞書の写し（runtime に欠ける項目の拠り所）
+    })
+    # 審判の間だけの、仲間の手番の控え。スレッドの id -> (手番の人物の名前, 主人公の名前)。
+    # `referee_npc` の中で送り口が呼ばれるので、同じスレッドで引く。
+    turns = {}
 
     # ------------------------------------------------------------ 安全な読み取り
 
-    def value_of(obj, name, default=None):
-        """dict / object のどちらでも読む。object はローダ共通 frames.attr を使う。"""
-        if obj is None:
-            return default
-        if isinstance(obj, dict):
-            return obj.get(name, default)
-        return frames.attr(obj, name, default)
+    # dict / object のどちらでも読む（ローダの `frames.field`。読めない番人は default に戻す）。
+    value_of = frames.field
 
     def text_of(obj, name):
         """文字列属性。dictにも対応し、object側は共通部品を使う。"""
@@ -167,22 +195,9 @@ def apply(ctx):
         """「値が入っている」の判定。None と空の入れ物だけを不在とみなす（0 や False は在る）。"""
         return value not in (None, "", [], {}, ())
 
-    def inventory_of(character):
-        """持ち物の実体 `{item_id: item}`。312_shop_restock と同じ読み方。
-
-        runtime の Character では `inventory` が Inventory オブジェクトで、
-        その中の `.inventory` が辞書。保存辞書（ロード時の写し）では
-        `inventory` がそのまま辞書。どちらの形でも辞書を返す。
-        """
-        if character is None:
-            return None
-        inventory = value_of(character, "inventory")
-        if isinstance(inventory, dict):
-            return inventory
-        inner = value_of(inventory, "inventory")
-        if isinstance(inner, dict):
-            return inner
-        return None
+    # 持ち物の実体 `{item_id: item}`（ローダの `items.inventory_of`）。
+    # 読むのは runtime の Character だけ（保存辞書の持ち物は `equipment_sources` が別に引く）。
+    inventory_of = items.inventory_of
 
     def saved_character_of(character):
         """ロード時にゲーム自身が読んだNPC保存辞書。無ければNone。"""
@@ -192,26 +207,25 @@ def apply(ctx):
         return state["saved_character"].get(str(character_id))
 
     def equipment_sources(character):
-        """装備の参照元を4つ揃えて返す: (runtime装備, runtime持ち物, 保存装備, 保存持ち物)。
+        """装備の参照元を3つ揃えて返す: (runtime装備, runtime持ち物, 保存持ち物)。
 
-        新しい runtime 状態を優先し、ロード時の保存辞書は fallback。
+        新しい runtime 状態を優先し、ロード時の保存辞書の持ち物は fallback。
+        保存辞書の装備は見ない（仲間の `equipments` はセーブでは常に `{}`。GAME.md §2.13.3）。
         辞書でなかったものは None にして、読む側の isinstance を減らす。
         """
         runtime_eq = value_of(character, "equipments")
         runtime_inv = inventory_of(character)
         saved = saved_character_of(character) or {}
-        saved_eq = saved.get("equipments")
         saved_inv = saved.get("inventory")
         return (
             runtime_eq if isinstance(runtime_eq, dict) else None,
             runtime_inv if isinstance(runtime_inv, dict) else None,
-            saved_eq if isinstance(saved_eq, dict) else None,
             saved_inv if isinstance(saved_inv, dict) else None,
         )
 
     # ------------------------------------------------------------ 装備
 
-    def item_summary(item):
+    def item_summary(item, lang=None):
         """アイテム1つを (本文, 属性) の2本に分ける。
 
         本文は本体がプレイヤーの装備を書くときの `名前(説明)` の形に寄せる
@@ -219,6 +233,7 @@ def apply(ctx):
         本文に混ぜず `weapon_attributes` として別行にする。名前も説明も無い品は
         オブジェクトの文字列表現をそのまま短く載せる（何も出さないよりは材料になる）。
         `item` は runtime の Item でも保存辞書でもよい（`text_of` / `value_of` が吸収）。
+        字数は送信の言語 `lang` の値（`chars_for`）。
         """
         if item is None:
             return None, None
@@ -228,50 +243,42 @@ def apply(ctx):
         attributes = value_of(item, "attributes")
 
         if name and description:
-            main = "{}({})".format(frames.short(name, ITEM_NAME_CHARS),
-                                   frames.short(description, ITEM_DESCRIPTION_CHARS))
+            main = "{}({})".format(frames.short(name, chars_for(ITEM_NAME_CHARS, lang)),
+                                   frames.short(description, chars_for(ITEM_DESCRIPTION_CHARS, lang)))
         elif name:
-            main = frames.short(name, ITEM_NAME_CHARS)
+            main = frames.short(name, chars_for(ITEM_NAME_CHARS, lang))
         elif description:
-            main = frames.short(description, ITEM_DESCRIPTION_CHARS)
+            main = frames.short(description, chars_for(ITEM_DESCRIPTION_CHARS, lang))
         else:
-            main = frames.short(item, ITEM_FALLBACK_CHARS)
+            main = frames.short(item, chars_for(ITEM_FALLBACK_CHARS, lang))
 
         attrs = frames.short(attributes, ITEM_ATTRIBUTES_CHARS) if present(attributes) else None
         return main, attrs
 
-    def equipment_summary(character, slot):
+    def equipment_summary(character, slot, lang=None):
         """`slot`（"weapon" / "wearable"）に装備している品を (本文, 属性) で返す。無ければ (None, None)。
 
         `equipments[slot]` の値は場面で形が違う:
           - runtime では Item オブジェクトそのもの（402 が装備を書き換えた直後など）
-          - セーブから読んだ直後や保存辞書ではアイテム id の文字列
-          - 保存辞書の中に Item の辞書がそのまま入っている場合
+          - 333 や 402 が書いた後はアイテム id の文字列
+          - Item の辞書がそのまま入っている場合
         オブジェクト／辞書ならそのまま `item_summary` へ。id 文字列なら持ち物から
         実体を引く。runtime の持ち物に無ければ保存辞書の持ち物も見る（そのときは
         どの経路で解決したかをログに1行残す）。どこにも無ければ id だけを載せて、
         「何かを装備している」ことだけは審判へ伝える。
         """
-        runtime_eq, runtime_inv, saved_eq, saved_inv = equipment_sources(character)
+        runtime_eq, runtime_inv, saved_inv = equipment_sources(character)
 
-        # 参照はまず runtime。空なら保存辞書。どちらから取ったかは
-        # fallback のログのために覚えておく。
         ref = runtime_eq.get(slot) if isinstance(runtime_eq, dict) else None
-        source = "runtime"
-        if not present(ref) and isinstance(saved_eq, dict):
-            ref = saved_eq.get(slot)
-            if present(ref):
-                source = "saved"
-
         if not present(ref):
             return None, None
 
         # 参照が実体（辞書 or 名前を持つオブジェクト）ならそのまま要約できる。
         if isinstance(ref, dict):
-            return item_summary(ref)
+            return item_summary(ref, lang)
         if not isinstance(ref, (str, bytes, int, float, bool)):
             if text_of(ref, "name") or text_of(ref, "item_name"):
-                return item_summary(ref)
+                return item_summary(ref, lang)
 
         # ここへ来るのは参照が id（文字列など）のとき。持ち物から実体を探す。
         inventories = []
@@ -286,11 +293,11 @@ def apply(ctx):
             if item is None:
                 item = inventory.get(str(ref))
             if item is not None:
-                if source == "saved" or inv_source == "saved":
+                if inv_source == "saved":
                     write("equipment fallback: character={!r} slot={} ref={} via {}+{}".format(
                         text_of(character, "name") or value_of(character, "id"),
-                        slot, frames.short(ref, 120), source, inv_source))
-                return item_summary(item)
+                        slot, frames.short(ref, 120), "runtime", inv_source))
+                return item_summary(item, lang)
 
         return "item_id=" + frames.short(ref, 200), None
 
@@ -330,22 +337,23 @@ def apply(ctx):
                 return value
         return None
 
-    def worn_lines(worn):
+    def worn_lines(worn, lang=None):
         """装備欄の答え `[(部位, 品), ...]` を `(項目名, 本文)` の並びにする。属性は本文の直後。"""
         rows = []
         for region, item in worn:
-            main, attrs = item_summary(item)
+            main, attrs = item_summary(item, lang)
             rows.append((region, main))
             rows.append((region + "_attributes", attrs))
         return rows
 
-    def character_block(character, role, budget=BLOCK_TOTAL_CHARS, worn=None, gear_only=False):
+    def character_block(character, role, budget=BLOCK_TOTAL_CHARS, worn=None, gear_only=False, lang=None):
         """1人ぶんを `budget` 文字までで組む。溢れた分は末尾の項目から落とす。
 
         並びがそのまま優先順位。名前とHPは必ず載せ、
         次に戦闘の材料である装備、その後に人物・口調の順で埋める。
         `worn` は装備欄の答え（`equipment.gear`）。あれば weapon / wearable の代わりに部位ごとに書く。
         `gear_only` は主人公の枠（名前と装備だけ。HP や人物は本体が渡している）。
+        項目ごとの字数は送信の言語 `lang` の値（`chars_for`）。`budget` は呼び側がその言語の値で渡す。
         """
         name = text_of(character, "name")
         if not name:
@@ -380,10 +388,10 @@ def apply(ctx):
 
         # 装備は戦闘の材料なので人物より先。属性は本文の直後に置く。
         if worn is not None:
-            rows = worn_lines(worn)
+            rows = worn_lines(worn, lang)
         else:
-            weapon, weapon_attributes = equipment_summary(character, "weapon")
-            wearable, wearable_attributes = equipment_summary(character, "wearable")
+            weapon, weapon_attributes = equipment_summary(character, "weapon", lang)
+            wearable, wearable_attributes = equipment_summary(character, "wearable", lang)
             rows = [("weapon", weapon), ("weapon_attributes", weapon_attributes),
                     ("wearable", wearable), ("wearable_attributes", wearable_attributes)]
         for label, text in rows:
@@ -399,7 +407,7 @@ def apply(ctx):
             value = field_with_saved_fallback(character, attr)
             if not present(value):
                 continue
-            if not add(attr, frames.short(value, limit)):
+            if not add(attr, frames.short(value, chars_for(limit, lang))):
                 break
 
         return "\n".join(lines)
@@ -431,10 +439,11 @@ def apply(ctx):
 
         return result
 
-    def build_block(app):
+    def build_block(app, lang=None):
         """追記する本文と、載せた人数（主人公の装備の枠は数えない）を返す。
 
         人数はログ用。ここで返さないと、同行者の解決が1手につき2回走る。
+        見出しと地の文は送信の言語 `lang` の文（`text_for`）、字数はその言語の値（`chars_for`）。
         """
         members = current_party(app)
         # 主人公は装備欄を使っているときだけ、装備の行だけの枠を足す（`equipment.gear`）
@@ -444,68 +453,42 @@ def apply(ctx):
         # MEMBER_MIN_CHARS を切るときは下限を優先する（合計は上限を超えるが、
         # 名前と HP だけの仲間を作るよりよい）。
         count = len(members) + (1 if player_worn else 0)
+        total = chars_for(BLOCK_TOTAL_CHARS, lang)
         budget = (
-            max(MEMBER_MIN_CHARS, BLOCK_TOTAL_CHARS // count)
-            if count else BLOCK_TOTAL_CHARS
+            max(chars_for(MEMBER_MIN_CHARS, lang), total // count)
+            if count else total
         )
 
-        player_block = (character_block(player, "player", budget, worn=player_worn, gear_only=True)
+        player_block = (character_block(player, "player", budget, worn=player_worn, gear_only=True, lang=lang)
                         if player_worn else None)
         blocks = []
         for role, character in members:
-            rendered = character_block(character, role, budget, worn=equipment.gear(app, character))
+            rendered = character_block(character, role, budget, worn=equipment.gear(app, character), lang=lang)
             if rendered:
                 blocks.append(rendered)
 
-        head = "\n\n" + MARKER + "\n"
+        head = "\n\n" + text_for(MARKER, lang) + "\n"
         mine = ""
         if player_block:
-            mine = ("player は主人公。装備欄に身に着けている品を部位ごとに載せる"
-                    "（本体の weapon / wearable はこの中の一部）。\n" + player_block + "\n")
+            mine = text_for(PLAYER_GEAR_NOTE, lang) + "\n" + player_block + "\n"
 
         # 仲間が居なくても見出しだけは足す。「情報が無い」と「MOD が動かなかった」を
         # プロンプトの側で区別できるようにするため。
         if not blocks:
-            return head + mine + "パーティーメンバーなし", 0
+            return head + mine + text_for(NO_MEMBERS_TEXT, lang), 0
 
         return (
             head + mine
-            + "パーティーメンバーについては、以下の人物・装備情報を優先して参照してください。\n"
+            + text_for(MEMBERS_INTRO, lang) + "\n"
             + "\n".join(blocks)
         ), len(blocks)
 
     # ------------------------------------------------------------ 送り口の引数
     # 見張る2つの送り口はどちらも先頭が (manager_name, message, ...) で、
     # message は `[{"role": ..., "content": ...}, ...]` の list。
-    # 呼び側が位置引数で渡すか keyword で渡すかは決め打ちできないので、
-    # 読むときにどちらだったかを控え、書き戻すときに同じ形へ戻す。
+    # 引数を来た側（位置かキーワード）のまま読み書きするのは窓口 `llm.on_request`。
 
-    def manager_name_of(args, kwargs):
-        """第1引数の manager_name。位置でも keyword でも読む。"""
-        if args:
-            return args[0]
-        return kwargs.get("manager_name")
-
-    def message_of(args, kwargs):
-        """message の list と、それが "args" / "kwargs" のどちらに在ったかを返す。"""
-        if len(args) >= 2 and isinstance(args[1], list):
-            return args[1], "args"
-        message = kwargs.get("message")
-        if isinstance(message, list):
-            return message, "kwargs"
-        return None, None
-
-    def replace_message(args, kwargs, message, where):
-        """`message_of` が見つけた位置へ差し替え後の message を戻す。元の tuple / dict は触らない。"""
-        if where == "args":
-            return args[:1] + (message,) + args[2:], kwargs
-        if where == "kwargs":
-            new_kwargs = dict(kwargs)
-            new_kwargs["message"] = message
-            return args, new_kwargs
-        return args, kwargs
-
-    def append_block(message, block):
+    def append_block(message, block, lang=None):
         """最後の user message に追記。呼び出し元のlist/dictは壊さない。
 
         戻り値が引数の `message` と同一なら「足さなかった」の意味
@@ -514,13 +497,14 @@ def apply(ctx):
         if not block:
             return message
 
-        # 既に MARKER が入っていれば2度足さない。同じ message が
+        # 既に見出し（日本語・英語・送信の言語の形）が入っていれば2度足さない。同じ message が
         # 再送（リトライ）で通る場合や、2つの送り口が同じ list を回す場合の保険。
+        marks = markers_for(lang)
         for item in message:
             if not isinstance(item, dict):
                 continue
             content = item.get("content")
-            if isinstance(content, str) and MARKER in content:
+            if isinstance(content, str) and any(mark in content for mark in marks):
                 return message
 
         rewritten = list(message)
@@ -547,7 +531,7 @@ def apply(ctx):
     # ------------------------------------------------------------ ロード時のNPC保存形
 
     @ctx.wrap("__main__:World.generate_character", required=False, safe=True)
-    def remember_saved_character(orig, self, character_id, character_value, *args, **kwargs):
+    def remember_saved_character(orig, self, *args, **kwargs):
         """ゲームがセーブから NPC を組み立てる入口で、渡された保存辞書を写しておく。
 
         `World.generate_character(character_id, character_value)` はロード時に
@@ -555,15 +539,16 @@ def apply(ctx):
         runtime の Character には載らない項目（口調など）があるので、
         必要な欄だけを `state["saved_character"]` へ控え、`field_with_saved_fallback` /
         `equipment_sources` が runtime に無いときの拠り所にする。
-        本体の処理は一切変えない（控えたあと `orig` をそのまま呼ぶ）。
+        本体の処理は一切変えない（控えたあと、受け取った引数のまま `orig` を呼ぶ）。
+        仲間の `equipments` はセーブでは常に `{}`（GAME.md §2.13.3）なので控えない。
         """
         try:
+            character_id = frames.arg(args, kwargs, "character_id", 0)
+            character_value = frames.arg(args, kwargs, "character_value", 1)
             if isinstance(character_value, dict) and character_id is not None:
-                equipments = character_value.get("equipments")
                 inventory = character_value.get("inventory")
-                # speech_style 等だけを持つNPCもいるため、装備/所持品の有無では絞らない。
+                # speech_style 等だけを持つNPCもいるため、所持品の有無では絞らない。
                 state["saved_character"][str(character_id)] = {
-                    "equipments": dict(equipments) if isinstance(equipments, dict) else {},
                     "inventory": dict(inventory) if isinstance(inventory, dict) else {},
                     "profile": character_value.get("profile"),
                     "personality": character_value.get("personality"),
@@ -575,81 +560,109 @@ def apply(ctx):
                 }
         except Exception:
             ctx.log_exc("battle character context: cannot remember saved NPC character data")
-        return orig(self, character_id, character_value, *args, **kwargs)
+        return orig(self, *args, **kwargs)
 
     # ------------------------------------------------------------ フック
 
-    @ctx.wrap("__main__:InstantaleApp.return_to_title", required=False, safe=True)
-    def clear_saved_character_cache(orig, self, *args, **kwargs):
+    def clear_saved_character_cache(call):
         """タイトルへ戻るときに控えを全部捨てる。
 
         別のワールドや別のセーブをロードすると character_id が同じでも別人になり得る。
         古い保存辞書を fallback に使うと他所の人物像が混ざるので、境目で空にする。
-        NOTE の印も一緒に戻し、次の遊びでまた1度だけ記録できるようにする。
         """
         state["saved_character"].clear()
-        state["noted_flags"].clear()
-        return orig(self, *args, **kwargs)
 
-    def install_send(target):
-        """送り口1つに包みを掛ける。`llm.watch_aliases` が対象ごとに呼ぶ。
+    # タイトルへ戻る前はローダの窓口 `loads` の TITLE（TECH.md §3.3.21）。
+    loads.on(owner, ctx, (loads.TITLE,), before=clear_saved_character_cache, write=write)
 
-        包みの中の流れ:
-          1. manager_name が戦闘の審判でなければ素通し（会話や生成には触らない）
+    def party_turn_of(args, kwargs):
+        """`referee_npc` の引数から、仲間の手番なら (手番の人物の名前, 主人公の名前) を返す。
+
+        主人公の手（`actor` が `player`）と敵の手（`actor` が `current_enemy_dict` に居る）は None。
+        """
+        player = frames.arg(args, kwargs, "player", 0)
+        actor_name = frames.arg(args, kwargs, "actor_name", 2)
+        actor = frames.arg(args, kwargs, "actor", 3)
+        enemies = frames.arg(args, kwargs, "current_enemy_dict", 6)
+        if actor is None or not isinstance(actor_name, str) or not actor_name.strip():
+            return None
+        if actor is player:
+            return None
+        if isinstance(enemies, dict) and any(holder is actor for holder in enemies.values()):
+            return None
+        player_name = text_of(player, "name") or "player"
+        return actor_name.strip(), player_name
+
+    # 言語別のモジュールの同じ関数にも当てる（英語の世界は scripts.llm.english の側が呼ばれる。TECH.md §5.3）
+    @llm.wrap_prompt(ctx, NPC_TURN_TARGET, required=False, safe=True)
+    def referee_npc(orig, *args, **kwargs):
+        """手番の人物を控えてから審判を呼ぶ。送り口（`battle_request`）がこの控えで決まりを足す。"""
+        key = threading.get_ident()
+        try:
+            turn = party_turn_of(args, kwargs)
+        except Exception:
+            turn = None
+            ctx.log_exc("battle character context: cannot read the turn of referee_npc")
+        if turn is None:
+            return orig(*args, **kwargs)
+        turns[key] = turn
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            turns.pop(key, None)
+
+    def battle_request(req):
+        """戦闘の審判の頼みに仲間の塊を足す（窓口 `llm.on_request` の書き換え）。
+
+        流れ:
+          1. manager_name が戦闘の審判でなければ来ない（窓口の `managers` で絞る。会話や生成には触らない）
           2. message の list が読めなければ WARN を残して素通し
           3. `app.in_battle` が立っていなければ素通し
-             （他の戦闘フラグだけ立っていたら NOTE を1度だけ残す）
-          4. 仲間の塊を組み、最後の user message の末尾へ足して本体へ渡す
-        失敗はどの段でも本体の呼び出しを止めない（元の引数で `orig` を呼ぶ）。
+          4. 仲間の塊を組み、最後の user message の末尾へ足した新しい list を返す
+        失敗はどの段でも本体の呼び出しを止めない（None を返すと元の引数のまま送られる）。
         """
-        @ctx.wrap(target, required=False, safe=True)
-        def battle_send(orig, *args, **kwargs):
-            manager_name = manager_name_of(args, kwargs)
-            if manager_name not in BATTLE_MANAGERS:
-                return orig(*args, **kwargs)
+        manager_name = req.manager_name
+        message = req.message
+        if not isinstance(message, list):
+            write("WARN {} has no readable message list".format(manager_name))
+            return None
 
-            message, where = message_of(args, kwargs)
-            if message is None:
-                write("WARN {} has no readable message list".format(manager_name))
-                return orig(*args, **kwargs)
+        app = ui.find_app()
+        if app is None:
+            write("WARN {}: app not found".format(manager_name))
+            return None
 
-            app = ui.find_app()
-            if app is None:
-                write("WARN {}: app not found".format(manager_name))
-                return orig(*args, **kwargs)
+        # 107_fix_battle_flag_stuck が終了/ロード時の残骸を片付ける。
+        # 401側ではその正常化済みフラグを戦闘中判定としてそのまま使う。
+        if not bool(getattr(app, "in_battle", False)):
+            return None
 
-            # 107_fix_battle_flag_stuck が終了/ロード時の残骸を片付ける。
-            # 401側ではその正常化済みフラグを戦闘中判定としてそのまま使う。
-            if not bool(getattr(app, "in_battle", False)):
-                note_other_battle_flags(app)
-                return orig(*args, **kwargs)
+        try:
+            lang = req.lang
+            block, count = build_block(app, lang)
+            if not block:
+                write("WARN {}: no party-member context built".format(manager_name))
+                return None
 
-            try:
-                block, count = build_block(app)
-                if not block:
-                    write("WARN {}: no party-member context built".format(manager_name))
-                    return orig(*args, **kwargs)
+            turn = turns.get(threading.get_ident()) if manager_name == NPC_TURN_MANAGER else None
+            if turn is not None:
+                block += "\n\n" + text_for(TURN_RULE, lang, actor=turn[0], player=turn[1])
 
-                replaced = append_block(message, block)
-                if replaced is not message:
-                    args, kwargs = replace_message(args, kwargs, replaced, where)
-                    write("{}: appended {} character(s), {} chars".format(
-                        manager_name, count, len(block)))
-            except Exception:
-                ctx.log_exc("battle character context: cannot build/append context")
-                return orig(*args, **kwargs)
-
-            return orig(*args, **kwargs)
+            replaced = append_block(message, block, lang)
+            if replaced is message:
+                return None
+            write("{}: appended {} character(s), {} chars{}".format(
+                manager_name, count, len(block),
+                "; turn of {}".format(turn[0]) if turn is not None else ""))
+            return replaced
+        except Exception:
+            ctx.log_exc("battle character context: cannot build/append context")
+            return None
 
     # send_request はプロバイダ初期化後に生える（apply() の時点では無いことがある）。
-    # 後生え・別名（他 MOD が包んだ後の関数名違い）の対策はローダの共有部品へ任せる。
-    # 対象が現れた時点で `install_send(target)` が呼ばれ、包みが掛かる。
-    llm.watch_aliases(
-        ctx,
-        list(BATTLE_SEND_TARGETS),
-        install_send,
-        label="battle character context",
-    )
+    # 包むのはローダの窓口 `llm.on_request` の1か所で、後生え・別名の対策も窓口が持つ。
+    llm.on_request(owner, ctx, battle_request, managers=BATTLE_MANAGERS,
+                   targets=llm.send_targets(BATTLE_SEND_MODULE), write=write)
 
-    ctx.log("battle character context: installed (total {} chars, {} per member at least); log -> {}".format(
-        BLOCK_TOTAL_CHARS, MEMBER_MIN_CHARS, ctx.out_path(LOG_BASENAME)))
+    ctx.log("battle character context: installed (total {} chars, {} per member at least, en x{}); log -> {}".format(
+        BLOCK_TOTAL_CHARS, MEMBER_MIN_CHARS, CHARS_SCALE_BY_LANGUAGE["en"], ctx.out_path(LOG_BASENAME)))

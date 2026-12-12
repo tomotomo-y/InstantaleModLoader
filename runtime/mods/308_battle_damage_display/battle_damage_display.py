@@ -72,9 +72,8 @@ TECH.md §6.2「語彙を推測するくらいなら、語彙を知らずに済�
 
 HP の持ち主が `Character` インスタンスか辞書かは決めつけない。
 どちらでも読める形にしてある（`read_number`）。
-最大 HP の属性名は `Character.update_max_hp()` から `max_hp` と読めるが、
-これも当たれば使うだけで、
-無ければ残量の括弧を省く（属性名の推測でゲームを落とさない）。
+最大 HP の属性名は `max_hp`（GAME.md §2.10）。
+読めなければ残量の括弧を省く。
 
 ## 戦闘が変わったら台帳を捨てる
 
@@ -114,15 +113,13 @@ HP の持ち主が `Character` インスタンスか辞書かは決めつけな�
 
 読むのは HP だけ、書くのは画面のテキストだけ。
 セーブにも `world` にも触らない。
-
-## 版5
-
-1手と継続効果のフックは、引数を受け取った形のまま元の関数へ渡す
-（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
 """
 
 
-from instantale_modloader import frames, ui
+from instantale_modloader import battles, frames, i18n, ui
+
+#: 画面の行の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 LOG_BASENAME = "battle_damage.log"
 LOG_TAG = "battle dmg"
@@ -132,10 +129,8 @@ LOG_TAG = "battle dmg"
 # `Character.__init__` の `current_hp=None` から（実測の署名）。
 HP_KEY = "current_hp"
 
-# 最大 HP の属性名の候補。
-# `Character.update_max_hp()` があるので
-# `max_hp` が本命だが、**当たらなければ残量の括弧を省くだけ**にして推測でこけないようにする。
-MAX_HP_KEYS = ("max_hp", "current_max_hp", "max_hit_point")
+# 最大 HP の属性名（GAME.md §2.10）。読めなければ残量の括弧を省く。
+MAX_HP_KEY = "max_hp"
 
 # 身体の損耗（HP とは別の数字。`SHOW_INTEGRITY` が ON のときだけ見る）。
 INTEGRITY_KEY = "physical_integrity"
@@ -179,13 +174,7 @@ MIN_AMOUNT = 1
 #
 # 候補は環境依存文字を入れない。cp932 に在り、かつ先頭バイトが NEC 特殊
 # （0x87）・NEC 選定 IBM 拡張（0xED-0xEE）・IBM 拡張（0xFA-0xFC）でない字だけを
-# 選んである（＝ JIS X 0208 の範囲）。最初の版で使っていた `▶`（U+25B6）は
-# cp932 に無く、フォントや端末によっては出ない・化ける。実測:
-#
-#     '▶' U+25B6 → cp932 に無い（環境依存）      '●' U+25CF → JIS X 0208
-#     '»'  U+00BB → cp932 に無い（環境依存）      '※' U+203B → JIS X 0208
-#     '①' U+2460 → NEC 特殊（環境依存）          '・' U+30FB → JIS X 0208
-#
+# 選んである（＝ JIS X 0208 の範囲。VERIFICATION.md §3.14）。
 # 候補を増やすときは、その字で上の判定を通してから足すこと。
 LINE_PREFIX = "なし"
 
@@ -201,29 +190,30 @@ NO_PREFIX = "なし"
 # JSON でも GUI の一覧でも見えず、消えたことに気付けないため。
 PREFIX_SEPARATOR = " "
 
-DAMAGE_TO_ENEMY_TEXT = "{name} に {amount} のダメージ"
-DAMAGE_TO_ALLY_TEXT = "{name} は {amount} のダメージを受けた"
-HEAL_TEXT = "{name} は {amount} 回復した"
+# 行の文は原文で持ち、出す所で `t()` に通して画面の言語で引く。
+DAMAGE_TO_ENEMY_TEXT = i18n.mark("{name} に {amount} のダメージ")
+DAMAGE_TO_ALLY_TEXT = i18n.mark("{name} は {amount} のダメージを受けた")
+HEAL_TEXT = i18n.mark("{name} は {amount} 回復した")
 
 # 出どころ付きの版。
 # `319_battle_tactics` が状態異常の毎ターンの増減を控えてくる
 # （`ui.take_damage_notes`）ので、合う増減にはこちらを使う。
 # 地の文と切り離れて出る数字に理由が付き、新しいバグに見えなくなる。
-DAMAGE_TO_ENEMY_WITH_CAUSE_TEXT = "{name} に {cause} で {amount} のダメージ"
-DAMAGE_TO_ALLY_WITH_CAUSE_TEXT = "{name} は {cause} で {amount} のダメージを受けた"
-HEAL_WITH_CAUSE_TEXT = "{name} は {cause} で {amount} 回復した"
+DAMAGE_TO_ENEMY_WITH_CAUSE_TEXT = i18n.mark("{name} に {cause} で {amount} のダメージ")
+DAMAGE_TO_ALLY_WITH_CAUSE_TEXT = i18n.mark("{name} は {cause} で {amount} のダメージを受けた")
+HEAL_WITH_CAUSE_TEXT = i18n.mark("{name} は {cause} で {amount} 回復した")
 # 状態異常の付与と解除。`{status}` は「名前(効果)」（効果が無ければ名前だけ）。
-STATUS_GAINED_TEXT = "{name} に {status} が付いた"
-STATUS_LOST_TEXT = "{name} の {status} が切れた"
+STATUS_GAINED_TEXT = i18n.mark("{name} に {status} が付いた")
+STATUS_LOST_TEXT = i18n.mark("{name} の {status} が切れた")
 STATUS_WITH_EFFECT_TEXT = "{status}({effect})"
-INTEGRITY_DAMAGE_TEXT = "{name} の負傷が {amount} 深くなった"
-INTEGRITY_HEAL_TEXT = "{name} の負傷が {amount} 癒えた"
-REMAINING_TEXT = "（残り HP {hp}/{max}）"
-REMAINING_TEXT_NO_MAX = "（残り HP {hp}）"
+INTEGRITY_DAMAGE_TEXT = i18n.mark("{name} の負傷が {amount} 深くなった")
+INTEGRITY_HEAL_TEXT = i18n.mark("{name} の負傷が {amount} 癒えた")
+REMAINING_TEXT = i18n.mark("（残り HP {hp}/{max}）")
+REMAINING_TEXT_NO_MAX = i18n.mark("（残り HP {hp}）")
 
 # とどめの一撃に添える。
 # 残量（0/804）を出しても読み手に何も足さないため。
-DEFEATED_TEXT = "（撃破）"
+DEFEATED_TEXT = i18n.mark("（撃破）")
 
 # 1回の報告で出す行数の上限。
 # 全体攻撃で敵が並んでも画面を埋めないため。
@@ -245,6 +235,16 @@ def line_prefix():
     return LINE_PREFIX + PREFIX_SEPARATOR
 
 
+def enemy_label(key, name):
+    """敵の行に出す名前。鍵が `name` で始まれば鍵（`<名前>2` の連番付き）、ほかは `name`。
+
+    同じ名前の敵が並ぶと、鍵は連番付きで、ゲームの敵の欄と本文もこの形になる。
+    持ち主の `name` は連番なしなので、2体目以降の行が1体目の名前で出ていた（GAME.md §2.10）。
+    """
+    key = str(key).strip()
+    return key if key and name and key.startswith(name) else name
+
+
 def apply(ctx):
     log_path = ctx.out_path(LOG_BASENAME)
 
@@ -257,26 +257,13 @@ def apply(ctx):
 
     # ------------------------------------------------------------ 読み取り
     def read_value(holder, key):
-        """属性でも辞書でも同じように読む。持ち主の型を決めつけない。"""
-        if holder is None:
-            return None
-        if isinstance(holder, dict):
-            return holder.get(key)
-        return getattr(holder, key, None)
+        """属性でも辞書でも同じように読む。持ち主の型を決めつけない（`frames.field`）。"""
+        return frames.field(holder, key)
 
     def read_number(holder, key):
-        """数値として読めるときだけ返す。`bool` は数値として扱わない。"""
+        """数値として読めるときだけ返す。`bool` は数値として扱わない（`frames.is_number`）。"""
         value = read_value(holder, key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        return value
-
-    def read_max(holder, keys):
-        for key in keys:
-            value = read_number(holder, key)
-            if value is not None:
-                return value
-        return None
+        return value if frames.is_number(value) else None
 
     def read_statuses(holder):
         """`{状態異常の名前: 効果の文}`。入れ物が辞書でなければ空。
@@ -301,6 +288,9 @@ def apply(ctx):
             return name.strip()
         return str(fallback)
 
+    def enemy_name(key, holder):
+        return enemy_label(key, name_of(holder, key))
+
     # ------------------------------------------------------------ 戦闘の面々
     def enemy_dict(app):
         found = getattr(app, "current_enemy_dict", None)
@@ -318,7 +308,7 @@ def apply(ctx):
         enemies = enemy_dict(app)
         if enemies:
             for key, holder in list(enemies.items()):
-                found.append((ENEMY_SIDE, str(key), name_of(holder, key), holder))
+                found.append((ENEMY_SIDE, str(key), enemy_name(key, holder), holder))
 
         player = getattr(app, "player", None)
         if player is not None:
@@ -338,7 +328,7 @@ def apply(ctx):
     def snapshot(holder):
         return {
             "hp": read_number(holder, HP_KEY),
-            "max": read_max(holder, MAX_HP_KEYS),
+            "max": read_number(holder, MAX_HP_KEY),
             "integrity": read_number(holder, INTEGRITY_KEY),
             "max_integrity": read_number(holder, MAX_INTEGRITY_KEY),
             "status": read_statuses(holder),
@@ -414,7 +404,7 @@ def apply(ctx):
         """
         if gone:
             if side == ENEMY_SIDE and record["hp"] is not None and record["hp"] <= 0:
-                return DEFEATED_TEXT
+                return t(DEFEATED_TEXT)
             return ""
         if not SHOW_REMAINING_HP or record["hp"] is None:
             return ""
@@ -422,10 +412,10 @@ def apply(ctx):
             if not state["no_max_said"]:
                 state["no_max_said"] = True
                 write("note: no max HP attribute found (tried {}); showing the "
-                      "current value only".format(", ".join(MAX_HP_KEYS)))
-            return REMAINING_TEXT_NO_MAX.format(hp=amount_text(record["hp"]))
-        return REMAINING_TEXT.format(hp=amount_text(record["hp"]),
-                                     max=amount_text(record["max"]))
+                      "current value only".format(MAX_HP_KEY))
+            return t(REMAINING_TEXT_NO_MAX, hp=amount_text(record["hp"]))
+        return t(REMAINING_TEXT, hp=amount_text(record["hp"]),
+                 max=amount_text(record["max"]))
 
     def hp_line(side, name, delta, record, gone=False):
         # 出どころの控え（`319_` の状態異常など）が合えば行に添える。
@@ -445,8 +435,7 @@ def apply(ctx):
         else:
             template = HEAL_WITH_CAUSE_TEXT if cause else HEAL_TEXT
         return (line_prefix()
-                + template.format(name=name, amount=amount_text(abs(delta)),
-                                  cause=cause)
+                + t(template, name=name, amount=amount_text(abs(delta)), cause=cause)
                 + remaining_text(record, gone, side))
 
     def hp_change(side, name, before, record, gone=False):
@@ -455,6 +444,12 @@ def apply(ctx):
         場に居る相手も消えた相手も同じ規則で扱う（下限も設定も同じ）。
         """
         if before["hp"] is None or record["hp"] is None:
+            return None, None
+        if before["hp"] <= 0 < record["hp"]:
+            # 倒れて 0 以下になった者を起こした回（窓口 `defeat` の HP 1 など）。差は回復ではない
+            # （-3210 → 1 が「3211 回復した」と出た。VERIFICATION.md §3.126）。
+            write("{} {} stood up: hp {} -> {} (not shown)".format(
+                side, name, before["hp"], record["hp"]))
             return None, None
         delta = before["hp"] - record["hp"]
         if delta == 0 or abs(delta) < MIN_AMOUNT or not wanted(side, delta):
@@ -465,8 +460,7 @@ def apply(ctx):
 
     def integrity_line(name, delta):
         template = INTEGRITY_DAMAGE_TEXT if delta > 0 else INTEGRITY_HEAL_TEXT
-        return line_prefix() + template.format(name=name,
-                                               amount=amount_text(abs(delta)))
+        return line_prefix() + t(template, name=name, amount=amount_text(abs(delta)))
 
     def status_lines(name, before, record):
         """状態異常の増えたぶんと消えたぶん。`(画面の行, 記録の行)` の列。"""
@@ -476,13 +470,13 @@ def apply(ctx):
                 continue
             label = (STATUS_WITH_EFFECT_TEXT.format(status=status, effect=effect)
                      if effect else status)
-            found.append((line_prefix() + STATUS_GAINED_TEXT.format(
-                name=name, status=label), "{} +status {!r}".format(name, status)))
+            found.append((line_prefix() + t(STATUS_GAINED_TEXT, name=name, status=label),
+                          "{} +status {!r}".format(name, status)))
         for status in before["status"]:
             if status in record["status"]:
                 continue
-            found.append((line_prefix() + STATUS_LOST_TEXT.format(
-                name=name, status=status), "{} -status {!r}".format(name, status)))
+            found.append((line_prefix() + t(STATUS_LOST_TEXT, name=name, status=status),
+                          "{} -status {!r}".format(name, status)))
         return found
 
     def diff_lines(app):
@@ -555,22 +549,26 @@ def apply(ctx):
             ctx.log_exc("battle dmg: add_text failed")
 
     # ================================================================ フック
+    # 1手と戦闘の始まりはローダの窓口 `battles` が包み、ここは前後の処理だけを渡す
+    # （自分で包まない。TECH.md §3.3.21）。after は登録の古い順なので、先に適用される
+    # `319_` の後始末（構えの武装・敵の体力の伸ばし）の後に読む今の順のままになる。
+    owner = ctx.mod_name or "308_battle_damage_display"
+
     # 1手ぶん。
     # **元の処理をすべて通してから**出すので、
     # ゲームの地の文の後ろに付く（この中で HP が動き、地の文も出る）。
-    @ctx.wrap("__main__:BattlePhaseManager.handle_battle_situation",
-              required=False, safe=True)
-    def handle_battle_situation(orig, self, *args, **kwargs):
-        app = getattr(self, "app", None) or ui.find_app()
+    # orig が投げた回は報告しない（前の包みと同じ。always=False）。
+    def before_action(call):
         try:
-            seed(app)
+            seed(call.app)
         except Exception:
             ctx.log_exc("battle dmg: cannot read the combatants before the action")
-        result = orig(self, *args, **kwargs)
-        # (character_key, character_side, battle_action)。受け取った形のまま渡し、ここでは読むだけ。
-        report(app, "action by {!r} ({})".format(frames.arg(args, kwargs, "character_key", 0),
-                                                  frames.arg(args, kwargs, "character_side", 1)))
-        return result
+
+    def after_action(call):
+        # (character_key, character_side, battle_action)。窓口が orig の前に引数から読んでいる。
+        report(call.app, "action by {!r} ({})".format(call.character_key, call.character_side))
+
+    battles.on(owner, ctx, (battles.ACTION,), before=before_action, after=after_action, write=write)
 
     # 毒などの継続分。
     # 1人ずつ呼ばれるが、台帳が差を吸うので何度出しても重ならない。
@@ -597,18 +595,16 @@ def apply(ctx):
         return result
 
     # 戦闘が始まったら台帳を捨てて取り直す（前の戦闘の残骸で誤報を出さない）。
-    @ctx.wrap("__main__:BattleStartManager.start_battle", required=False, safe=True)
-    def start_battle(orig, self, *args, **kwargs):
-        result = orig(self, *args, **kwargs)
-        app = getattr(self, "app", None) or ui.find_app()
+    def after_start(call):
         forget("a new battle started")
         try:
-            seed(app)
+            seed(call.app)
             write("battle start: {} combatant(s) on the ledger".format(
                 len(state["ledger"])))
         except Exception:
             ctx.log_exc("battle dmg: cannot read the combatants at the battle start")
-        return result
+
+    battles.on(owner, ctx, (battles.START,), after=after_start, write=write)
 
     ctx.log("battle dmg: log -> {} (enemies={} allies={} heal={} remaining={} "
             "integrity={} status={} min={})".format(

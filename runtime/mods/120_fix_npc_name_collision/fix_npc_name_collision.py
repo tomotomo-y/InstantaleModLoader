@@ -112,7 +112,7 @@ LLM が書いた名前は捨てて名簿から引く。
 **濁点は鍵に残す。** 落とすのは比べるときだけで、
 しかも落として完全一致した場合に限る（`_near`）。
 鍵の段階で落とすと編集距離と二重に効いて、
-`バルガス` と `アルカス` が同じ人になる（実際に起きた。§ 下の表）。
+`バルガス` と `アルカス` が同じ人になる（VERIFICATION.md §3.30）。
 
 比べ方は4つ。
 どれか1つでも当たれば重複とみなす。
@@ -161,7 +161,6 @@ LLM が書いた名前は捨てて名簿から引く。
 
 ### 二つ名は `EPITHET_CHANCE`（既定 10%）
 
-既定を 30% から 10% に下げた（v5）。
 `ALWAYS_RENAME` で全員を名簿から命名する遊び方だと、
 30% では10人に3人が異名持ちになり「特別な人の印」が薄まる。
 10% なら NPC 20人の世界に1人くらいは居て、居れば目立つ。
@@ -175,11 +174,10 @@ LLM が書いた名前は捨てて名簿から引く。
 
 ### 選び方は乱数（世界ごとに顔ぶれが変わる）
 
-初版は `crc32(id)` で位置を決めていた。
-同じ世界を読み直しても同じ名前になる利点はあったが、**世界をまたぐと同じ
+id から位置を決める（`crc32(id)` など）と、**世界をまたぐと同じ
 id が毎回同じ名前になる**。
 遊ぶたび同じ顔ぶれの名前が並ぶ。
-名前を選ぶのに再現性は要らないので、乱数に替えた。
+名前を選ぶのに再現性は要らないので、乱数で選ぶ（VERIFICATION.md §3.30）。
 
 乱数は **MOD 専用の `random.Random`**（`RNG`）から引く。
 グローバルの `random` を使うとゲーム自身の乱数列がずれる（GAME.md §2.11）。
@@ -196,7 +194,7 @@ id が毎回同じ名前になる**。
 `110_` と同じ立場で記録だけして元の名前のまま通す。
 名前を発明する経路は持たない。
 
-## 一括生成で書かれる住人（版8）
+## 一括生成で書かれる住人
 
 街の住人は、その街に初めて入ったときに `write_area_data_to_world_dict` が素データに書き、
 遊んでいる途中で `World.generate_character` が組み立てる（GAME.md §2.23）。ここで改名していた。
@@ -209,17 +207,31 @@ id が毎回同じ名前になる**。
 並べて走るので、突き合わせは1つずつ順に行う。
 遊んでいる間の書き込みは今までどおり `generate_character` で裁く（二重に裁かない）。
 主人公は一括生成の世界の素データに居ないので、突き合わせの相手に入らない。
+
+## 名簿は言語ごと
+
+英語などの言語別のプロンプトのモジュールが名前を書く世界では、名前もその言語の字で書かれる。
+日本語の名簿（片仮名）から付け直すと、英語の世界に片仮名の名前が混ざる。
+そこで名簿を言語ごとに分け、プロンプトの言語（`llm.prompt_language()`）の名簿を引く。
+
+| 言語 | 手元 | 同梱 |
+|---|---|---|
+| 日本語 | `npc.json` | `npc.default.json` |
+| 英語 | `npc.en.json` | `npc.default.en.json` |
+
+表に無い言語（日本語を除く。繁体字など）は英語の名簿を引く（`roster_language`。TECH.md §5.17。前の版は日本語の名簿だった）。
+その言語の名簿が手元にも同梱にも無ければ日本語の名簿を引く。
+英語の二つ名は名前の後ろに付く（`Arthur the Silent`。`EPITHET_FORMATS`）。二つ名の付け方は名簿の言語で決まる。
+後ろに付いた配った二つ名も、読みの骨を採るときに剥がす（`_strip_epithet`）。
 """
 
-import io
-import json
 import os
 import random
 import re
 import threading
 import unicodedata
 
-from instantale_modloader import frames, loads, ui
+from instantale_modloader import frames, llm, loads, read_json, ui
 
 LOG_BASENAME = "npc_name.log"
 
@@ -248,6 +260,13 @@ EPITHET_CHANCE = 10
 # 手元のものが在ればそちら、無ければ同梱を読む（TECH.md §3.1.1）。
 NAMES_FILE_NAME = "npc.json"
 DEFAULT_NAMES_FILE_NAME = "npc.default.json"
+#: 言語ごとの名簿の名前（言語コード → (手元, 同梱)）。日本語は上の名簿、表に無い言語は英語の名簿（docstring の「名簿は言語ごと」）。
+NAMES_FILE_NAMES = {"en": ("npc.en.json", "npc.default.en.json")}
+#: 表に無い言語が引く名簿の言語。
+FALLBACK_NAMES_LANGUAGE = "en"
+#: 二つ名の付け方（言語コード → 書式）。日本語は二つ名をそのまま名前の前に付ける（`「死神」ドルレイン`）。
+#: 表に無い言語は `roster_language` で英語の書式。
+EPITHET_FORMATS = {"en": "{name} {epithet}"}
 # 読む鍵。
 # 知らない鍵は在っても無視する。
 NAME_KEYS = ("male", "female")
@@ -357,15 +376,21 @@ def _strip_epithet(text):
     まず**配ったことのある二つ名**をそのまま当てる（`remember_epithets`）。
     当たらなければ助詞の `の` で見るが、**`の` の手前が仮名だけなら切らない**。
     `たけのうち` `みのり` は名前そのもので、切ると鍵が `ウチ` `リ` に化ける
-    （実測で `たけのうち` の鍵が `ウチ` になっていた）。
+    （VERIFICATION.md §3.30）。
     二つ名は `隻眼の` `重鉄の` `元傭兵の` のように漢字を含むので、
     そこで見分ける（仮名だけの二つ名は取りこぼすが、
     名前を壊すよりは取りこぼすほうがよい）。
     落とした残りが2文字未満になるなら、修飾語ではなく名前そのもの。
+    英語の名簿の二つ名は空白を挟んで後ろに付く（`EPITHET_FORMATS`）ので、ラテン文字だけの二つ名は後ろも見る。
     """
     for epithet in _KNOWN_EPITHETS:
         if text.startswith(epithet):
             rest = text[len(epithet):]
+            if len(rest) >= 2:
+                return rest
+    for epithet in _KNOWN_EPITHETS:
+        if epithet.isascii() and text.endswith(" " + epithet):
+            rest = text[:-(len(epithet) + 1)].rstrip()
             if len(rest) >= 2:
                 return rest
     index = text.rfind("の")
@@ -483,8 +508,7 @@ def _near(a, b):
     **濁点の違いは編集距離と足し合わせない。**
     鍵を作る段階で濁点を落としてから編集距離を許すと、
     「濁点で1文字寄せて、さらに1文字違ってもよい」＝実質2文字違いが
-    同一人物になる。実際に `バルガス` と `アルカス` が重なり、
-    別人の NPC が改名されていた（`out/npc_name.log` に3件）。
+    同一人物になり、別人の NPC を改名してしまう（VERIFICATION.md §3.30）。
 
     そこで2段に分ける:
 
@@ -524,14 +548,31 @@ def names_path(mod_dir, basename):
     return os.path.join(mod_dir, basename) if mod_dir else None
 
 
-def pick_path(mod_dir):
-    """手元の名簿が在ればそれ、無ければ同梱を返す。どちらも無ければ None。"""
-    user = names_path(mod_dir, NAMES_FILE_NAME)
-    if user and os.path.isfile(user):
-        return user
-    bundled = names_path(mod_dir, DEFAULT_NAMES_FILE_NAME)
-    if bundled and os.path.isfile(bundled):
-        return bundled
+def roster_language(lang):
+    """言語 `lang` が引く名簿の言語。名簿を持つ言語（`NAMES_FILE_NAMES`）はその言語、日本語と省いたときは None（日本語の名簿）。
+
+    表に無い言語は `FALLBACK_NAMES_LANGUAGE`（英語。TECH.md §5.17）。
+    """
+    if not lang or lang == "ja":
+        return None
+    return lang if lang in NAMES_FILE_NAMES else FALLBACK_NAMES_LANGUAGE
+
+
+def pick_path(mod_dir, lang=None):
+    """手元の名簿が在ればそれ、無ければ同梱を返す。どちらも無ければ None。
+
+    `lang` は名簿の言語。省けば日本語の名簿（前の版と同じ）。表に無い言語は英語の名簿（`roster_language`）。
+    その言語の名簿（`NAMES_FILE_NAMES`）が手元にも同梱にも無ければ、日本語の名簿へ落ちる。
+    """
+    code = roster_language(lang)
+    names = [NAMES_FILE_NAMES[code]] if code in NAMES_FILE_NAMES else []
+    for user_name, bundled_name in names + [(NAMES_FILE_NAME, DEFAULT_NAMES_FILE_NAME)]:
+        user = names_path(mod_dir, user_name)
+        if user and os.path.isfile(user):
+            return user
+        bundled = names_path(mod_dir, bundled_name)
+        if bundled and os.path.isfile(bundled):
+            return bundled
     return None
 
 
@@ -544,20 +585,17 @@ def usable(value):
         ch in BAD_NAME_CHARS or ord(ch) < 0x20 for ch in got)
 
 
-def read_roster(path):
+def read_roster(path, report=None):
     """名簿を読む。`(名前の表, 二つ名)` を返す。読めなければ `({}, [])`。
 
     知らない鍵は黙って無視する。
     別の道具で作った名簿をそのまま置けるようにするため。
     読む鍵が1つも無ければ空で返り、呼んだ側が警告を出す。
+    読みはローダの `read_json`（手で直して BOM が付いた名簿も読み、在るのに読めなければ `report` に残す）。
     """
     if not path:
         return {}, []
-    try:
-        with io.open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except Exception:
-        return {}, []
+    data = read_json(path, None, report=report)
     if not isinstance(data, dict):
         return {}, []
     names = {}
@@ -609,6 +647,19 @@ def epithet_for(epithets):
     return RNG.choice(epithets) if epithets else ""
 
 
+def with_epithet(name, epithet, lang=None):
+    """名前に二つ名を付ける。付け方は `lang`（省けば今のプロンプトの言語）の名簿の言語（`roster_language`）の書式（`EPITHET_FORMATS`）。
+
+    日本語は前に付ける（前の版と同じ）。表に無い言語は英語の書式（前の版は前に付けていた）。二つ名が空なら名前のまま。
+    """
+    if not epithet:
+        return name
+    template = EPITHET_FORMATS.get(roster_language(lang or llm.prompt_language()))
+    if template is not None:
+        return template.format(name=name, epithet=epithet)
+    return epithet + name
+
+
 def candidates(pool):
     """名簿を引く順に並べて返す。
 
@@ -628,8 +679,32 @@ def apply(ctx):
     # 名簿は MOD のフォルダの中。
     # **`ctx.mod_dir` は `apply()` の中で控える**（外では None になる。
     # GAME.md §2.12 で実際に踏んでいる）。
-    roster_path = pick_path(ctx.mod_dir)
-    names, epithets = read_roster(roster_path)
+    mod_dir = ctx.mod_dir
+    # 言語コード → (名簿の言語, パス, 名前の表, 二つ名)。名簿はプロンプトの言語で引く（docstring の「名簿は言語ごと」）。
+    # 注入の時点で言語が決まっていないこともあるので、付け直すときにも引き直す（`roster_for`）。
+    rosters = {}
+    current = {"lang": None}
+
+    def roster_for(lang=None):
+        code = lang or llm.prompt_language()
+        if code not in rosters:
+            path = pick_path(mod_dir, code)
+            # 落ちた先が日本語の名簿なら、二つ名の付け方も日本語（`with_epithet`）。表に無い言語は英語の名簿（`roster_language`）
+            key = roster_language(code)
+            used = key if key in NAMES_FILE_NAMES and path and \
+                os.path.basename(path) in NAMES_FILE_NAMES[key] else "ja"
+            got_names, got_epithets = read_roster(path, report=ctx.log_exc)
+            rosters[code] = (used, path, got_names, got_epithets)
+            current["lang"] = code
+            if len(rosters) > 1:
+                write("roster for {}: {}".format(code, os.path.basename(path) if path else None))
+        elif current["lang"] != code:
+            # 読みの骨で剥がす二つ名を、今の言語の名簿のものに戻す
+            remember_epithets(rosters[code][3])
+            current["lang"] = code
+        return rosters[code]
+
+    _used, roster_path, names, epithets = roster_for()
     # id -> (鍵, 表示上の名前)。
     # 世界を読み直すたびに作り直す。
     known = {}
@@ -688,7 +763,7 @@ def apply(ctx):
         """名簿（既定は今の世界の控え `known`）の中で `key` と同じ人に見える相手。無ければ None。
 
         舐めるのは写し。起動の当て直しの種まき（ワーカーのスレッド）が舐めている間に、ゲームのスレッドの
-        人物の登録が `remember` で書き足し、`dictionary changed size during iteration` で種まきが落ちた（実機）。
+        人物の登録が `remember` で書き足し、`dictionary changed size during iteration` で種まきが落ちた（VERIFICATION.md §3.109）。
         """
         for other_id, (other_key, other_name) in list((known if roster is None else roster).items()):
             if str(other_id) == str(cid):
@@ -706,12 +781,13 @@ def apply(ctx):
         名簿は男女で分かれているので、片方が尽きたらもう片方も見る（尽きるほど NPC が居る世界で、
         名前が付かないほうを選ぶ理由が無い）。
         """
+        used, _path, pool_names, pool_epithets = roster_for()
         gender = gender_of(context)
         pools = [gender] + [key for key in NAME_KEYS if key != gender]
-        head = epithet_for(epithets) if wants_epithet() else ""
+        head = epithet_for(pool_epithets) if wants_epithet() else ""
         for pool_name in pools:
-            for candidate in candidates(names.get(pool_name) or []):
-                fresh = head + candidate
+            for candidate in candidates(pool_names.get(pool_name) or []):
+                fresh = with_epithet(candidate, head, used)
                 key = canonical(fresh)
                 if not key or clash_with(key, cid, roster) is not None:
                     continue
@@ -820,15 +896,17 @@ def apply(ctx):
                     continue
                 raw = entry.get("name")
                 if isinstance(raw, str):
-                    # 突き合わせにも通す（控えるだけだと、片方が未組み立ての既存の重複を記録も改名もしなかった。
+                    # 突き合わせにも通す（控えるだけだと、片方が未組み立ての既存の重複を記録も改名もしない。
                     # 組み立てた後は `resolve` の番人が素通しにする）。
                     resolve(cid, raw, where, app, entry)
         return fixed
 
     # -------------------------------------------------- 本命: 素データを直す
     @ctx.wrap("__main__:World.generate_character")
-    def generate_character(orig, self, character_id, *args, **kwargs):
-        value = args[0] if args else kwargs.get("character_value")
+    def generate_character(orig, self, *args, **kwargs):
+        # 引数は来た形のまま orig へ渡し、値は名前でも位置でも読む
+        character_id = frames.arg(args, kwargs, "character_id", 0)
+        value = frames.arg(args, kwargs, "character_value", 1)
         try:
             if isinstance(value, dict):
                 name = value.get("name")
@@ -845,7 +923,7 @@ def apply(ctx):
         except Exception:
             # 名前のために NPC の生成を落とさない。
             ctx.log_exc("npc name: could not check {!r}".format(character_id))
-        return orig(self, character_id, *args, **kwargs)
+        return orig(self, *args, **kwargs)
 
     # ------------------------------------------------------------ 受け皿
     @ctx.wrap("scripts.characters:Character.__init__")
@@ -881,7 +959,7 @@ def apply(ctx):
         loading["depth"] += 1
 
     def after_load(call):
-        # `always=True`。ロードが投げても深さは戻す（前は try/finally で包んでいた）。
+        # `always=True`。ロードが投げても深さは戻す。
         try:
             if call.error is None:
                 try:
@@ -897,10 +975,10 @@ def apply(ctx):
         finally:
             loading["depth"] -= 1
 
-    loads.on(os.path.basename(getattr(ctx, "mod_dir", "") or "") or "120_fix_npc_name_collision", ctx, (loads.LOAD, loads.NEW_GAME),
+    loads.on(ctx.mod_name or "120_fix_npc_name_collision", ctx, (loads.LOAD, loads.NEW_GAME),
              before=before_load, after=after_load, always=True, write=write)
 
-    # ------------------------------------- 一括生成で書かれる住人（版8。docstring の節）
+    # ------------------------------------- 一括生成で書かれる住人（docstring の節）
     bulk = {"depth": 0}
     bulk_lock = threading.Lock()
 

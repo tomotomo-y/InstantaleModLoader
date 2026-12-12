@@ -54,7 +54,7 @@ r"""計測: 闘技場の試合（相手の強さと報酬）。ゲームは変�
 窓の間の文言・日数・所持金の動きを窓に積み、閉じるときに1行にまとめる。
 
 所持金は**変わった地点で**録る（`add_text` / `elapse_days` / 各段の出入りで見張り、
-前回と違えば呼び出し元つきで1行）。窓が閉じた後も `WATCH_SECONDS` 秒は見張る。
+前回と違えば呼び出し元つきで1行）。窓が閉じた後も `WATCH_SECONDS` 秒は、闘技場に立っている間だけ見張る。
 `end_phase` の戻りだけを見ると、Clock の lambda で増えるビルドでは 0 に見える。
 
 報酬の文（`報酬として...Gを貰った。`）は窓の文言の上限とは別枠に採る。
@@ -88,13 +88,28 @@ r"""計測: 闘技場の試合（相手の強さと報酬）。ゲームは変�
   * `GameOverManager.__init__` の包みだけ闘技場の判定が無く、依頼や衛兵の戦闘で負けたときも
     呼び出し元と主人公の写しを組んで1行書いていた。版4の続きの方針に揃え、
     窓が開いているか `in_colosseum_battle` が立っているとき（`in_arena`）だけ録る
+
+## 版6（見直し）
+
+  * 窓が閉じた後の見張り（`WATCH_SECONDS`）の間は、まだ闘技場に立っているときだけ
+    報酬の文・敵の数値・所持金の動きを録る（`ours`）。版5までは見張りの間なら場所を見ず、
+    闘技場を出て受けた依頼の報酬と戦闘も録っていた
+
+## 版7
+
+  * 報酬の文の目印が日本語の字（`REWARD_MARKS`）だけで、英語表示では報酬の文を1件も録れなかった
+    （2試合とも `rewards=[]`。VERIFICATION.md §3.151）。
+    報酬の文の原文（`REWARD_SOURCES`）に見本の額を入れてゲームの `tr`（`i18n.game`）に通し、
+    答えの見本の額を額に合う形に替えた正規表現でも照らす。
+    `tr` を包む MOD（`130_` の通貨の表記・`151_` の訳）の書き換えも入るので、画面に出る形と同じになる。
+    正規表現を作る処理は、`334_` も同じものを使うのでローダの `i18n.game_shapes` に置いた（TECH.md §5.17）
 """
 
 import datetime
 import sys
 import time
 
-from instantale_modloader import frames, ui
+from instantale_modloader import frames, i18n, ui
 
 LOG_BASENAME = "colosseum.log"
 RECORD_BASENAME = "colosseum.jsonl"
@@ -107,6 +122,27 @@ WATCH_SECONDS = 180
 
 #: 報酬の文の目印。額は `ui.parse_coin` で読む。
 REWARD_MARKS = ("報酬として", "おめでとう")
+
+#: 報酬の文の原文（ゲームが `tr` に通す日本語。`{}` は額）。画面の言語の形は `reward_patterns` が作る（版7）。
+REWARD_SOURCES = ("報酬として{}Gを貰った。", "受付: おめでとう！")
+#: 原文に入れる見本の額。`tr` の答えの中のこの数を、額に合う形（`AMOUNT_PATTERN`）に替える。
+REWARD_SAMPLE = 4096
+AMOUNT_PATTERN = r"\d[\d,]*"
+
+
+def reward_patterns():
+    """報酬の文の、今の言語と通貨の表記での正規表現（ローダの `i18n.game_shapes`）。日本語表示では空。"""
+    found = []
+    for source in REWARD_SOURCES:
+        found.extend(i18n.game_shapes(source, REWARD_SAMPLE, AMOUNT_PATTERN))
+    return tuple(found)
+
+
+def is_reward_text(context):
+    """`context` が闘技場の報酬の文か。日本語の目印か、今の言語の報酬の文の形に当たれば真。"""
+    if any(mark in context for mark in REWARD_MARKS):
+        return True
+    return any(pattern.search(context) for pattern in reward_patterns())
 
 #: 闘技場の `facility_type`。
 ARENA_TYPE = "colosseum"
@@ -174,16 +210,6 @@ def apply(ctx):
         return [v for v in (values or [])
                 if isinstance(v, (int, float)) and not isinstance(v, bool)]
 
-    def facility_of(app):
-        """立っている施設（`player.location`）。id だけなら街から引く（`232_` と同じ）。"""
-        player = getattr(app, "player", None) if app is not None else None
-        location = getattr(player, "location", None)
-        if location is None or isinstance(location, (str, int)):
-            area = ui.current_area(app)
-            found, _node = ui.find_facility(area, location) if area is not None else (None, None)
-            return found
-        return location
-
     def rank_of(value):
         """敵データ（`{"type":..., "data":{... "rank": N}}` の形）からランクだけ。"""
         if not isinstance(value, dict):
@@ -223,7 +249,7 @@ def apply(ctx):
 
     def arena_here(app):
         """立っている施設が闘技場ならその写し。よそなら None。"""
-        facility = facility_of(app)
+        facility = ui.current_facility(app)
         if facility is None or ui.facility_type_of(facility) != ARENA_TYPE:
             return None
         return arena_brief(facility)
@@ -259,6 +285,22 @@ def apply(ctx):
     def watching():
         return state["match"] is not None or time.monotonic() < state["watch_until"]
 
+    def ours(app):
+        """窓の中か、窓が閉じた後の見張りの間でまだ闘技場に立っているか（版6）。
+
+        見張りの秒数は Clock で遅れて来る所持金と報酬の文を捕まえるためのもの。
+        その間に闘技場を出て受けた依頼の報酬・戦闘は闘技場の物ではないので録らない。
+        `watching()` だけを見ていた版5まではそれも録っていた。
+        """
+        if state["match"] is not None:
+            return True
+        if time.monotonic() >= state["watch_until"]:
+            return False
+        try:
+            return arena_here(app) is not None
+        except Exception:
+            return False
+
     def in_arena(app):
         """闘技場の試合の中か（窓が開いているか、闘技場の戦闘の旗が立っている）。
 
@@ -274,6 +316,9 @@ def apply(ctx):
         before = state["gold"]
         state["gold"] = gold
         if not isinstance(gold, int) or not isinstance(before, int) or gold == before:
+            return
+        # 闘技場の外での動き（依頼の報酬など）は録らない。動いたときだけ見る（版6）。
+        if not ours(app):
             return
         row = {"at": now(), "phase": "gold_move", "where": where,
                "before": before, "after": gold, "moved": gold - before,
@@ -503,7 +548,7 @@ def apply(ctx):
             # 版4の続きで、受け取ったまま渡す形にした。
             result = orig(*args, **kwargs)
             try:
-                if state["match"] is not None or watching():
+                if watching() and ours(ui.find_app()):
                     tier = args[0] if args else kwargs.get("enemy_tier")
                     difficulty = (args[1] if len(args) > 1
                                   else kwargs.get("quest_difficulty"))
@@ -871,7 +916,9 @@ def apply(ctx):
             context = args[0] if args else kwargs.get("context")
             if isinstance(context, str) and context.strip():
                 # 版4の続き: 報酬の文は窓の中と見張りの間だけ（依頼の報酬の文は録らない）。
-                reward = watching() and any(mark in context for mark in REWARD_MARKS)
+                # 版6: 見張りの間は闘技場に立っているときだけ（`ours`）。目印を先に見る。
+                # 版7: 目印は画面の言語の報酬の文の形でも照らす（`is_reward_text`）。
+                reward = watching() and is_reward_text(context) and ours(self)
                 match = state["match"]
                 if reward:
                     amount = ui.parse_coin(context)

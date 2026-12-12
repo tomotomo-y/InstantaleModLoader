@@ -52,16 +52,10 @@ NPC がどう感じるかは NPC の側（性格・手配度との関係）が�
 
 ## 注入の位置は NPC の複製の `profile`
 
-最初の案では `conversation_starter` の messages 差し替えと
-`retrieved_knowledge` への追加を挙げていたが、実装では `311_` と同じ
-**第4引数の NPC を浅く複製して `profile` に足す**形を採った。理由は2つ。
-
-* 会話5関数は先頭4引数の並びが共通なので、1箇所で5経路すべてに届く。
-  `retrieved_knowledge` の位置は関数ごとに違う（`conversation_facilitator` は12番目、
-  `..._after_retrieval` は11番目、`..._in_quest` には無い）ので、
-  そちらに乗せると経路ごとに位置を数えることになる
-* messages を差し替える形は「第一声だけ」に効く。
-  評判は会話の途中で尋ねられても効いていてほしい
+足す文はローダの `modnpc` の notes に預ける（TECH.md §5.7）。
+NPC の複製と `profile` への差し込みは関所が行い、会話5関数のすべてに届く。
+messages を差し替える形は「第一声だけ」に効くが、
+評判は会話の途中で尋ねられても効いていてほしい。
 
 ゲーム世界の NPC 本体も会話履歴も触らない。触ると別スレッドとセーブに漏れる。
 
@@ -77,7 +71,6 @@ NPC がどう感じるかは NPC の側（性格・手配度との関係）が�
 この MOD が足すのは**素材の言い換えではなく、編纂の結果**
 （手配・依頼・滞在まで込みの1つの評判と二つ名）で、
 重なりを増やさないために編纂の頼み文で「出来事を並べ直さない」と縛ってある。
-実機で `area_achievements` に何が入っているかは `LOG_MATERIAL` が1回だけ記録する。
 
 ## セーブには書かない
 
@@ -100,24 +93,30 @@ NPC がどう感じるかは NPC の側（性格・手配度との関係）が�
 import datetime
 import os
 import random
-import sys
+import re
 import time
 
-from instantale_modloader import (arrivals, durations, frames, hudicons, jobs, llm, loads, modnpc,
-                                  ui, wanted)
-from instantale_modloader.state import WorldStore, world_filename
+from instantale_modloader import (arrivals, durations, frames, hudicons, i18n, jobs, llm, loads,
+                                  modnpc, panels, ui, wanted)
+# `hud` は人物欄の引数名と紛れるので別名で読む。
+from instantale_modloader import hud as hud_window
+from instantale_modloader.state import WorldStore, process_store, world_filename
+from instantale_modloader.state import ordered as ordered_keys
 
 from . import material, window
+
+#: 画面の文の訳（表は `lang/`）。ここで引くのは一覧の行の名前だけで、プロンプトとログは訳さない。
+t = i18n.translator(__file__)
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
 #      `tools/check_mods.py` が AST で突き合わせる）------------------------
 USE_EPITHET = True        # 二つ名を編纂し、注入にも載せるか
 EPITHET_CHARS = 8         # 二つ名の上限（全角）。既定8は実機の所感（MODS.md `317_reputation` の「二つ名が編み直される契機」）
 EPITHET_RANDOM_LENGTH = True  # 編纂のたびに狙う長さを揺らすか（下限3〜上限）
-EPITHET_FAME = 100        # 二つ名が付く名声＋悪名（MODS.md `317_reputation` の「名声と悪名」）
+EPITHET_FAME = 500        # 二つ名が付く名声＋悪名（MODS.md `317_reputation` の「名声と悪名」）
 EPITHET_MIN_LANDS = 2     # 二つ名が付くのに要る、評判の立つ土地の数
 USE_LAND_NAMES = True     # 土地ごとの呼び名を付けるか
-LAND_NAME_FAME = 100      # その土地の名声＋悪名がこれ以上で呼び名が付く
+LAND_NAME_FAME = 300      # その土地の名声＋悪名がこれ以上で呼び名が付く
 IN_CONVERSATION = True    # 会話5関数に注入するか
 #: 会話の相手の `profile` に評判を足す順（ローダの `modnpc` の notes。小さいほど先）。
 #: 自分で包んでいたときの重なり（外側から 321・317・403・311・326・301）を保つ。TECH.md §3.3.21。
@@ -125,7 +124,6 @@ NOTES_PRIORITY = -5
 IN_NARRATION = False      # 情景描写（narrator）に注入するか
 MIN_DEEDS = 2             # 評判が立つ最低件数（achievements ＋ 完了した依頼）
 INJECT_DETAIL = "brief"   # 注入の長さ。brief=1文 / detailed=3文まで
-LOG_MATERIAL = True       # 素材の実行時の形を1回だけログに残すか
 
 # ---- 以下は設定にしない値 -------------------------------------------------
 
@@ -166,6 +164,14 @@ CHECK_INTERVAL = 5.0
 DETAIL_SENTENCES = {"brief": 1, "detailed": 3}
 DETAIL_CHARS = {"brief": 120, "detailed": 300}
 
+#: 全角の字数で決めた上限（`DETAIL_CHARS` / `EPITHET_CHARS` / `EPITHET_LENGTH_FLOOR`）を、
+#: ほかの言語で同じ中身が収まる長さにする倍率（言語コード → 倍率。表に無い言語は英語の倍率。TECH.md §5.17）。
+#: 前の版は表に無い言語を日本語の字数のままにしていた。
+#: ゲームの訳の表で、15字以上の文の英語は日本語の約 2.0〜2.2 倍、上位1割で 2.75 倍なので、文はその間の 2.5 倍。
+#: 2〜6字の短い語は中央値 2.5 倍・上位1割 4.4 倍なので、二つ名と呼び名は 3.5 倍（既定の8字で英語は28字）。
+TEXT_SCALE = {"ja": 1, "en": 2.5}
+NAME_SCALE = {"ja": 1, "en": 3.5}
+
 #: 狙う長さの下限（`EPITHET_RANDOM_LENGTH` が引く乱数の底）。
 #: 1〜2字の名は据わりが悪いので3字から。設定にはしない
 #: （上限とランダムの有無だけで長さの遊びは足りる。増やすと GUI が説明で埋まる）。
@@ -184,8 +190,8 @@ EPITHET_DOUBLE = 2
 RECORD_KEYS = ("area", "name", "day", "updated", "reputation", "nickname", "fingerprint")
 
 #: 二つ名の控え（世界に1つ）の鍵と並び。
-#: `description` はその名が何を指すかの説明。**ゲームには出さない**内部データで、
-#: 後から控えを読んだときに名の由来が分かるように編纂と一緒に書かせる。
+#: `description` はその名の元になった出来事。評判の画面で二つ名の下に出す。
+#: 編纂と一緒に書かせ、名が据え置きの間は書き換えない。
 #: `mark` は編纂したときの質的状態（`epithet_mark`）。次の契機の比較相手。
 EPITHET_RECORD_KEYS = ("epithet", "description", "day", "updated", "mark")
 
@@ -202,6 +208,15 @@ FAME_DIVISOR = 25.0
 
 #: 物語の依頼の重み。本編の節目は通常の依頼より広く知られる。
 STORY_WEIGHT = 2.0
+
+#: 闘技場の1勝の重み。依頼は道中の戦いとボスを含む数戦分で、闘技場は1戦だけなので ¼。
+#: 闘技場の相手の格は勝つたびに上限なく上がる（GAME.md の闘技場の節）ので、2乗のまま足すと
+#: 10勝で依頼27件分になった。
+ARENA_WEIGHT = 0.25
+
+#: 名声に数える闘技場の相手の格の天井。闘技場のプロンプトで格70が「歴史に名を残す勇者や魔王に値する強者」。
+#: これより強い相手に勝っても1勝の名声は増えない（`deed_fame(70)` × `ARENA_WEIGHT` ＝ 49）。
+ARENA_RANK_CAP = 70
 
 #: 呼び名の上限（全角）。二つ名と同じ上限を使う（`EPITHET_CHARS`）。
 LAND_NAME_LINE = "この土地では「{nickname}」と呼ばれている。"
@@ -220,22 +235,42 @@ ICON_ORDER = 40
 REROLL_SUFFIX = ".reroll.json"
 
 #: 注入する文の組み立て。
-HEADING = "【{area}での{player}の評判】"
+#: 会話のプロンプトの途中に入るので、そのプロンプトの言語の文で足す。ほかの言語の文は `lang/<言語>.json` から引く
+#: （表に無い言語は英語。TECH.md §5.17）。前の版は英語の文を言語ごとの表に持ち、表に無い言語は日本語の形だった。
+#: 英語の見出しはゲームの英語の第一声のプロンプトの【…】の形に揃えてある。
+HEADING = i18n.mark("【{area}での{player}の評判】")
 EPITHET_LINE = "土地を問わず「{epithet}」の二つ名で知られている。"
-GUIDE = ("これはこの土地に広まっている噂で、あなたも耳にしている。"
-         "{player}への好悪はあなた自身の性格が決める。")
+GUIDE = i18n.mark("これはこの土地に広まっている噂で、あなたも耳にしている。"
+                  "{player}への好悪はあなた自身の性格が決める。")
 
-#: 土地の名前が引けなかったときの言い方。
-AREA_FALLBACK = "この土地"
+#: 土地の名前が引けなかったときの言い方。編纂のプロンプト（日本語のまま）の中ではこの原文のまま使う。
+AREA_FALLBACK = i18n.mark("この土地")
+
+#: 呼び名と二つ名の行の、言語ごとの形（`t.pick` で引く。表に無い言語は英語）。
+#: 英語の文は主語を省けないので `{player}` を使い、埋め所が原文と違うので `lang/` の表には置かない。
+LAND_NAME_LINES = {"ja": LAND_NAME_LINE, "en": "In this land, {player} is called \"{nickname}\"."}
+EPITHET_LINES = {"ja": EPITHET_LINE, "en": "Across every land, {player} is known by the epithet \"{epithet}\"."}
+
+#: 編纂のプロンプトに書く名の長さの言い方（言語コード → (上限だけ, 狙いと上限)）。
+#: 英語の名は全角で数えないので半角の字数で言う。表に無い言語は英語の言い方（字数の倍率 `NAME_SCALE` と組）。
+NAME_LENGTH_FORMS = {"ja": ("全角{}字以内", "長さは全角{}字くらい。{}字は超えない"),
+                     "en": ("半角{}字以内", "長さは半角{}字くらい。{}字は超えない")}
+
+#: 二つ名・呼び名の答えで「名は無い」と言っている語（小文字。末尾の「.」は落として比べる）。言語コード → 語。
+#: 日本語の語（`clean_epithet` の中の組）はそのまま。表に無い言語は足さない。
+EMPTY_NAMES = {"en": ("none", "n/a", "nothing", "unknown", "no epithet", "no nickname")}
+
+#: 名の前後から外す括弧と空白（言語コード → 字）。英語の答えは曲がった引用符で囲むことがある。表に無い言語は英語の組（日本語の組を含む）。
+NAME_QUOTES = {"ja": "「」\"'　 ", "en": "「」\"'　 “”‘’"}
+
+#: 文を区切る印（言語コード → 正規表現。`trim_sentences`）。英語は「.」「!」「?」の後の空白で区切る。
+#: 表に無い言語は日本語の句点で区切る。
+SENTENCE_BREAKS = {"en": re.compile(r"(?<=[.!?])\s+")}
 
 #: 編纂の返答から読む鍵。
 KEY_REPUTATION = "reputation"
 KEY_EPITHET = "epithet"
 KEY_DESCRIPTION = "description"
-
-#: 二つ名の説明の上限。ゲームには出さない内部の覚え書き（控えを読むときの文脈）
-#: なので緩く、超えたら（名と違って）捨てずに切り詰める。欠けても害が無い。
-EPITHET_DESC_CHARS = 120
 
 #: ワーカーとキャッシュの置き場所。
 #: **`apply()` の中で作ってはいけない**（TECH.md §3.4）。
@@ -249,14 +284,33 @@ STATE_STORE_ATTR = "__instantale_reputation_store__"
 
 # --------------------------------------------------------------------- 素の関数
 # `apply()` の外に出してあるものは、ゲームも `ctx` も要らない部分。
-# `tools/tests/test_wip_reputation.py` がここを直接呼ぶ。
+# `tools/tests/test_reputation.py` がここを直接呼ぶ。
 
 def sentence_limit():
     return DETAIL_SENTENCES.get(INJECT_DETAIL, DETAIL_SENTENCES["brief"])
 
 
-def char_limit():
-    return DETAIL_CHARS.get(INJECT_DETAIL, DETAIL_CHARS["brief"])
+def form_of(table, lang=None):
+    """言語ごとの形の表から、言語 `lang`（省けば今のプロンプトの言語）の形。表に無い言語は英語の形（TECH.md §5.17）。"""
+    return t.pick(table, _lang=lang or llm.prompt_language())
+
+
+def scaled(chars, table, lang=None):
+    """全角の字数で決めた上限 `chars` を、言語 `lang`（省けば今のプロンプトの言語）の長さにする（`TEXT_SCALE` / `NAME_SCALE`）。
+
+    表に無い言語は英語の倍率（`form_of` と同じ落とし先。`NAME_LENGTH_FORMS` の言い方と組で揃う）。
+    """
+    scale = form_of(table, lang) or 1
+    return chars if scale == 1 else int(round(chars * scale))
+
+
+def char_limit(lang=None):
+    return scaled(DETAIL_CHARS.get(INJECT_DETAIL, DETAIL_CHARS["brief"]), TEXT_SCALE, lang)
+
+
+def epithet_chars(lang=None):
+    """二つ名と呼び名の上限。`EPITHET_CHARS` を言語 `lang` の長さにしたもの。"""
+    return scaled(EPITHET_CHARS, NAME_SCALE, lang)
 
 
 def deeds_count(item):
@@ -300,7 +354,7 @@ def qualifies(item):
 # --------------------------------------------------------------- 名声と悪名
 def deed_fame(difficulty):
     """依頼1件・闘技場の1勝の名声。難易度（相手の格）の2乗 ÷ `FAME_DIVISOR`。"""
-    if isinstance(difficulty, bool) or not isinstance(difficulty, (int, float)) or difficulty <= 0:
+    if not frames.is_number(difficulty) or difficulty <= 0:
         return 0.0
     return difficulty * difficulty / FAME_DIVISOR
 
@@ -320,7 +374,8 @@ def area_fame(entry):
       完了した依頼        難易度ごとに1件ずつ
       依頼の付かない成した事  依頼より多い分だけ、その土地の依頼の難易度の中央値で
       物語の依頼          `STORY_WEIGHT` 倍
-      闘技場の勝ち        破った相手の格ごとに1勝ずつ（闘技場の相手の格は依頼の難易度と同じ目盛り）
+      闘技場の勝ち        破った相手の格ごとに1勝ずつ、`ARENA_WEIGHT` 倍。格は `ARENA_RANK_CAP` で頭打ち
+                          （闘技場の相手の格は依頼の難易度と同じ目盛り）
     成した事は依頼1件につき1文ずつ書かれる（GAME.md §2.20）ので、件数をそのまま足すと二重に数える。
     悪名はここに入れない（`accumulate_notoriety`）。
     """
@@ -331,7 +386,9 @@ def area_fame(entry):
     if extra:
         fame += extra * deed_fame(_median(entry.get("difficulties") or ()))
     fame += STORY_WEIGHT * sum(deed_fame(value) for value in entry.get("story_difficulties") or ())
-    fame += sum(deed_fame(value) for value in entry.get("arena_ranks") or ())
+    fame += ARENA_WEIGHT * sum(deed_fame(min(value, ARENA_RANK_CAP))
+                               for value in entry.get("arena_ranks") or ()
+                               if frames.is_number(value))
     return int(round(fame))
 
 
@@ -428,72 +485,93 @@ def mark_eligible(mark):
     return fame >= EPITHET_FAME and lands >= EPITHET_MIN_LANDS
 
 
-def trim_sentences(text, limit):
+def trim_sentences(text, limit, lang=None):
     """文の数で切る。句点で数え、最後の句点までを返す。
 
     句点が無い返答（箇条書き・改行だけで区切る書き方）は切らずに字数側へ任せる。
     ここで無理に切ると語の途中で終わる。
+    英語（`lang`。省けば今のプロンプトの言語）は「.」「!」「?」の後の空白で区切る（`SENTENCE_BREAKS`）。
     """
     if limit <= 0:
         return ""
+    breaks = llm.for_language(SENTENCE_BREAKS, lang)
+    if breaks is not None:
+        parts = [part for part in breaks.split(text.strip()) if part.strip()]
+        if len(parts) <= limit:
+            return text.strip()
+        return " ".join(parts[:limit])
     parts = [part for part in text.replace("\n", "").split("。") if part.strip()]
     if len(parts) <= limit:
         return text.strip()
     return "。".join(parts[:limit]) + "。"
 
 
-def clean_reputation(text):
-    """編纂された評判文を注入できる形に均す。読めなければ空文字。"""
+def tidy_reputation(text, lang=None):
+    """編纂された評判文を、文の数（`sentence_limit`）までに均す。字数では切らない。読めなければ空文字。
+
+    控えに書く形と、評判の画面に出す形。
+    字数の上限（`char_limit`）は会話のプロンプトの長さのためのものなので、注入するときだけ掛ける（`clean_reputation`）。
+    画面の欄は中身に合わせて伸びる。
+    """
     if not isinstance(text, str):
         return ""
     body = " ".join(text.split())
     if not body:
         return ""
-    return frames.short(trim_sentences(body, sentence_limit()), char_limit())
+    return trim_sentences(body, sentence_limit(), lang)
 
 
-def pick_epithet_length():
-    """今回の編纂で狙う長さ（全角）。
+def clean_reputation(text, lang=None):
+    """編纂された評判文を注入できる形に均す。読めなければ空文字。上限は言語 `lang`（省けば今のプロンプトの言語）の長さ。"""
+    body = tidy_reputation(text, lang)
+    return frames.short(body, char_limit(lang)) if body else ""
+
+
+def pick_epithet_length(lang=None):
+    """今回の編纂で狙う長さ（日本語は全角。ほかの言語はその言語の字数。`epithet_chars`）。
 
     ランダムを切っていれば上限そのもの。
-    揺らすのは**頼み文の狙いだけ**で、上限は毎回同じ（`clean_epithet` が守る）。
+    揺らすのはプロンプトの狙いだけで、上限は毎回同じ（`clean_epithet` が守る）。
     据え置きの指示（同じ名を返す）がある回は、狙いより据え置きが勝つ。
     それでよい ― 揺らしたいのは新しく名を作る回の語感で、名の安定は崩さない。
     """
+    top = epithet_chars(lang)
+    floor = scaled(EPITHET_LENGTH_FLOOR, NAME_SCALE, lang)
     if not EPITHET_RANDOM_LENGTH:
-        return EPITHET_CHARS
-    if EPITHET_CHARS <= EPITHET_LENGTH_FLOOR:
-        return EPITHET_CHARS
-    return _RNG.randint(EPITHET_LENGTH_FLOOR, EPITHET_CHARS)
+        return top
+    if top <= floor:
+        return top
+    return _RNG.randint(floor, top)
 
 
-def clean_epithet(text):
+def clean_epithet(text, lang=None):
     """二つ名を均す。鉤括弧で囲んで返ってくることがあるので外す。
 
-    上限（`EPITHET_CHARS`）を超える名は**切り詰めずに空へ倒す**。
+    上限（`EPITHET_CHARS` を言語 `lang` の長さにしたもの。`epithet_chars`）を超える名は**切り詰めずに空へ倒す**。
     「灰の街の…」のような欠けた名を注入・表示するくらいなら、無い方がよい。
     """
     if not isinstance(text, str):
         return ""
-    body = " ".join(text.split()).strip("「」\"'　 ")
+    body = " ".join(text.split()).strip(form_of(NAME_QUOTES, lang))
     if not body or body in ("なし", "無し", "特になし", "不明", "none", "None"):
         return ""
-    return body if len(body) <= EPITHET_CHARS else ""
+    if body.lower().rstrip(".") in (llm.for_language(EMPTY_NAMES, lang) or ()):
+        return ""
+    return body if len(body) <= epithet_chars(lang) else ""
 
 
 def echoes_material(epithet, player, item):
     """二つ名が素材の写しになっているか。写しは二つ名として受けない。
 
-    gemma-4 26B の実測（VERIFICATION_LOG.md §2.63）で出た2つの逃げ方への番人。
-    本人の名前（「旅人リン」「旅人」）と、依頼の題名そのまま
-    （「沖仲仕の代役」、「の」を抜いただけの「沖仲仕代役」も同じ）。
+    実測（VERIFICATION_LOG.md §2.63）で出た2つの逃げ方への番人。
+    本人の名前（名前そのものと、名前に含まれる語）と、依頼の題名そのまま
+    （「の」を抜いただけの形も同じ）。
     頼み文でも禁じたが、頼み文だけでは守らないモデルがあるので両側で持つ。
 
-    「橋の修復者」のような**派生形は写しとしない**
+    題名から作った**派生形は写しとしない**
     （題名と一致するのは正規化して同じになるものだけ）。
-    名前も同じで、「暴走のリン」のように**語が足された形は写しとしない**
-    （頼み文で禁じたのは「そのまま」。プレイヤー名を「リン」にした実測で
-    この形が実際に出た）。名前を除いた残りが2字に満たなければ写し。
+    名前も同じで、「暴走の＜名前＞」のように**語が足された形は写しとしない**
+    （頼み文で禁じたのは「そのまま」）。名前を除いた残りが2字に満たなければ写し。
     """
     if not isinstance(epithet, str) or not epithet:
         return False
@@ -513,11 +591,15 @@ def echoes_material(epithet, player, item):
                for source in sources)
 
 
-def clean_epithet_description(text):
-    """二つ名の説明を均す。読めなければ空文字。"""
+def clean_epithet_description(text, lang=None):
+    """二つ名の説明を均す（空白を畳むだけで、字数では切らない）。読めなければ空文字。
+
+    評判の画面に出すだけで会話には載せず、画面の欄は中身に合わせて伸びる。
+    長さはプロンプトの「1〜2文で」で抑える。`lang` は呼び出しの形を他と揃えるために受けるだけ。
+    """
     if not isinstance(text, str):
         return ""
-    return frames.short(" ".join(text.split()), EPITHET_DESC_CHARS)
+    return frames.short(text, None, collapse=True)
 
 
 def looks_like_json_attempt(body):
@@ -555,11 +637,11 @@ def parse_result(raw):
         if data is None:
             if looks_like_json_attempt(body):
                 return None
-            text = clean_reputation(body)
+            text = tidy_reputation(body)
             return {KEY_REPUTATION: text} if text else None
     else:
         return None
-    reputation = clean_reputation(data.get(KEY_REPUTATION))
+    reputation = tidy_reputation(data.get(KEY_REPUTATION))
     if not reputation:
         return None
     result = {KEY_REPUTATION: reputation}
@@ -600,37 +682,33 @@ def stored_bucket(bucket):
 
 
 def ordered_record(record):
-    """キャッシュ1件を `RECORD_KEYS` の並びに直す。知らない鍵は落とさず後ろへ回す。"""
-    if not isinstance(record, dict):
-        return {}
-    out = {key: record[key] for key in RECORD_KEYS if key in record}
-    for key, value in record.items():
-        if key not in out:
-            out[key] = value
-    return out
+    """キャッシュ1件を `RECORD_KEYS` の並びに直す。知らない鍵は落とさず後ろへ回す（ローダの `state.ordered`）。"""
+    return ordered_keys(record, RECORD_KEYS)
 
 
-def reputation_block(record, player, area, epithet="", nickname=""):
+def reputation_block(record, player, area, epithet="", nickname="", lang=None):
     """注入する本文。控えが無ければ空文字（＝何も足さない）。
 
     二つ名は世界に1つだが、**載せるのは評判の立つ土地の中だけ**。
     評判の無い土地で二つ名だけを注入すると、
     「何も無ければ何も足さない」（MODS.md `317_reputation` の「素材とプロンプトの重なり」）が崩れる。
     呼び名はその土地のものだけを載せる。
+    見出しと添える文は言語 `lang`（省けば今のプロンプトの言語）の形（`HEADING` ほか）。
     """
     if not isinstance(record, dict):
         return ""
-    body = clean_reputation(record.get(KEY_REPUTATION))
+    lang = lang or llm.prompt_language()
+    body = clean_reputation(record.get(KEY_REPUTATION), lang)
     if not body:
         return ""
-    lines = [HEADING.format(area=area or AREA_FALLBACK, player=player), body]
-    nickname = clean_epithet(nickname) if USE_LAND_NAMES else ""
+    lines = [t(HEADING, _lang=lang, area=area or t(AREA_FALLBACK, _lang=lang), player=player), body]
+    nickname = clean_epithet(nickname, lang) if USE_LAND_NAMES else ""
     if nickname:
-        lines.append(LAND_NAME_LINE.format(nickname=nickname))
-    epithet = clean_epithet(epithet) if USE_EPITHET else ""
+        lines.append(t.pick(LAND_NAME_LINES, _lang=lang).format(nickname=nickname, player=player))
+    epithet = clean_epithet(epithet, lang) if USE_EPITHET else ""
     if epithet:
-        lines.append(EPITHET_LINE.format(epithet=epithet))
-    lines.append(GUIDE.format(player=player))
+        lines.append(t.pick(EPITHET_LINES, _lang=lang).format(epithet=epithet, player=player))
+    lines.append(t(GUIDE, _lang=lang, player=player))
     return "\n".join(lines)
 
 
@@ -674,7 +752,7 @@ def arena_line(item):
     return line + "（格1が雑魚、格70が歴史に名を残す勇者や魔王に値する強者）"
 
 
-def build_messages(item, player, nickname=None, current_nickname="", exclude_nickname=""):
+def build_messages(item, player, nickname=None, current_nickname="", exclude_nickname="", lang=None):
     """編纂の頼み文。**出来事を並べ直させない**（MODS.md `317_reputation` の「素材とプロンプトの重なり」）。
 
     ゲーム自身が `area_achievements` を会話に渡している以上、
@@ -683,6 +761,8 @@ def build_messages(item, player, nickname=None, current_nickname="", exclude_nic
     `nickname` が真なら、その土地での呼び名も一緒に頼む（呼び名の線を越えた土地だけ）。
     いまの呼び名があれば渡し、覆す材料が無ければ同じ名を返させる（二つ名と同じ据え置き）。
     `exclude_nickname` は評判の画面の再生成。据え置きの代わりに、その名を除いて別の名を頼む。
+    プロンプトは日本語のまま。日本語でない世界（`lang`。省けば今のプロンプトの言語）では書く言語と字数をその言語にし、
+    出力の言語の指示を足す（`llm.add_language_rule`）。
     """
     area = item.get("area_name") or AREA_FALLBACK
     limit = sentence_limit()
@@ -713,18 +793,18 @@ def build_messages(item, player, nickname=None, current_nickname="", exclude_nic
         "- 記録に無いことを足さない",
         "- 出来事を並べ直さない。人々が何を知っているかだけを書く",
         "- 誰かの好意や敵意は書かない。噂の中身だけを書く",
-        "- 日本語で{}文以内、{}字以内".format(limit, char_limit()),
+        "- {}で{}文以内、{}字以内".format(llm.language_name(lang), limit, char_limit(lang)),
     ]
     if nickname:
-        current = clean_epithet(current_nickname)
+        current = clean_epithet(current_nickname, lang)
         body += [
             "",
             "あわせて、この土地の人々がこの人物を呼ぶ呼び名を1つ書け。",
             "- 呼び名は評判からの連想で新しく作ってよい",
             "- 本人の名前や「{}」という土地の名前をそのまま使わない".format(area),
-            "- 全角{}字以内".format(EPITHET_CHARS),
+            "- " + form_of(NAME_LENGTH_FORMS, lang)[0].format(epithet_chars(lang)),
         ]
-        exclude = clean_epithet(exclude_nickname)
+        exclude = clean_epithet(exclude_nickname, lang)
         if exclude:
             # 再生成。据え置きの指示と両立しないので、渡すのはどちらか片方だけ（二つ名の引き直しと同じ）
             body.append("- 「{}」という呼び名は使わないことに決めた。別の名を書け".format(exclude))
@@ -740,7 +820,7 @@ def build_messages(item, player, nickname=None, current_nickname="", exclude_nic
     # 二つ名はここでは頼まない。
     # 世界に1つの2段目（`build_epithet_messages`）へ移した（MODS.md `317_reputation` の「二つ名が編み直される契機」）。
     # 写し禁止と空文字への逃げの断り（§6.3 の対策）もそちらが持つ。
-    return [{"role": "user", "content": "\n".join(body)}]
+    return llm.add_language_rule([{"role": "user", "content": "\n".join(body)}], lang)
 
 
 # ------------------------------------------------------------ 二つ名（世界に1つ）
@@ -799,17 +879,11 @@ def epithet_due(record, mark):
 
 
 def ordered_epithet(record):
-    """二つ名の控えを `EPITHET_RECORD_KEYS` の並びに直す。知らない鍵は後ろへ。"""
-    if not isinstance(record, dict):
-        return {}
-    out = {key: record[key] for key in EPITHET_RECORD_KEYS if key in record}
-    for key, value in record.items():
-        if key not in out:
-            out[key] = value
-    return out
+    """二つ名の控えを `EPITHET_RECORD_KEYS` の並びに直す。知らない鍵は後ろへ（ローダの `state.ordered`）。"""
+    return ordered_keys(record, EPITHET_RECORD_KEYS)
 
 
-def build_epithet_messages(player, entries, current, exclude="", length=None):
+def build_epithet_messages(player, entries, current, exclude="", length=None, lang=None):
     """二つ名の編纂（2段目）の頼み文。入力は**各地の編纂済みの評判文**。
 
     素の出来事を渡さないのは、1段目が既に事実を1文へ均しているから。
@@ -818,7 +892,10 @@ def build_epithet_messages(player, entries, current, exclude="", length=None):
     写し禁止と「連想で新しく作ってよい」の断りは1段目から引き継いだもの
     （無いと 73% が空になる。VERIFICATION_LOG.md §2.63）。
     いままでの名がある回はそれを渡し、据え置きを既定にする。
+    言語 `lang` の扱いは `build_messages` と同じ（名の長さはその言語の字数で言う。`NAME_LENGTH_FORMS`）。
     """
+    top = epithet_chars(lang)
+    within, about = form_of(NAME_LENGTH_FORMS, lang)
     lines = [
         "あなたは旅人たちの噂を語り継ぐ語り部である。",
         "以下は {} という人物について、各地に立っている評判である。".format(player),
@@ -834,17 +911,19 @@ def build_epithet_messages(player, entries, current, exclude="", length=None):
         "- 二つ名は評判からの連想で新しく作ってよい",
         "- 本人の名前や土地の名前をそのまま二つ名にしない",
     ]
-    if length and length < EPITHET_CHARS:
+    if length and length < top:
         # 狙いの長さ（`pick_epithet_length`）。「くらい」で頼み、上限だけ固く言う。
         # 「以内」だけだとモデルは毎回同じ長さ帯に寄る（§6.3 の場面内の収束と同根）。
-        lines.append("- 長さは全角{}字くらい。{}字は超えない".format(
-            length, EPITHET_CHARS))
+        lines.append("- " + about.format(length, top))
     else:
-        lines.append("- 全角{}字以内".format(EPITHET_CHARS))
-    lines.append("- description には、その名がどの評判から来て何を指すかを"
-                 "1〜2文で書く")
-    current = clean_epithet(current)
-    exclude = clean_epithet(exclude)
+        lines.append("- " + within.format(top))
+    # 評判の画面に出す文。「名の由来の解説」を頼むと、据え置きの回に「既存の名を継承する」のような
+    # 判断の報告が返り、「噂として語る調子で」と頼むと決まった締めに寄った（VERIFICATION.md §3.36）。
+    lines.append("- description には、その名の元になった出来事を1〜2文で書く。"
+                 "この人物が何をしたかを、土地の者が語るように具体的に書き、"
+                 "名の解説や伝聞の締めくくりは付けない")
+    current = clean_epithet(current, lang)
+    exclude = clean_epithet(exclude, lang)
     if exclude:
         # 引き直し。据え置きの指示と両立しないので、渡すのはどちらか片方だけ。
         lines.append("- 「{}」という名は使わないことに決めた。".format(exclude)
@@ -858,7 +937,7 @@ def build_epithet_messages(player, entries, current, exclude="", length=None):
         "返答は次の形の JSON オブジェクト1個だけとし、他には何も書かない。",
         '{"epithet": "二つ名", "description": "その名の説明"}',
     ]
-    return [{"role": "user", "content": "\n".join(lines)}]
+    return llm.add_language_rule([{"role": "user", "content": "\n".join(lines)}], lang)
 
 
 def epithet_result(data):
@@ -907,9 +986,12 @@ def view_model(bucket, area_names, laws, here=""):
     records = bucket.get("areas") if isinstance(bucket.get("areas"), dict) else {}
     scores = fame.get("areas") if isinstance(fame.get("areas"), dict) else {}
     eligible = bool(fame.get("eligible"))
-    epithet = ""
+    epithet, epithet_description = "", ""
     if USE_EPITHET and eligible:
-        epithet = clean_epithet((bucket.get("epithet") or {}).get(KEY_EPITHET, ""))
+        saved = bucket.get("epithet") if isinstance(bucket.get("epithet"), dict) else {}
+        epithet = clean_epithet(saved.get(KEY_EPITHET, ""))
+        if epithet:
+            epithet_description = clean_epithet_description(saved.get(KEY_DESCRIPTION, ""))
     rows = []
     for area_id in set(scores) | set(records):
         score = scores.get(area_id) if isinstance(scores.get(area_id), dict) else {}
@@ -922,7 +1004,7 @@ def view_model(bucket, area_names, laws, here=""):
             "notoriety": int(score.get("notoriety") or 0),
             "lawfulness": (laws or {}).get(str(area_id)),
             "nickname": clean_epithet(record.get(KEY_NICKNAME, "")) if named else "",
-            "reputation": clean_reputation(record.get(KEY_REPUTATION)),
+            "reputation": tidy_reputation(record.get(KEY_REPUTATION)),
             "standing": bool(score.get("standing")),
             # 呼び名の線を越えて、評判も編み終わっている土地（呼び名の再生成のボタンを置く）
             "named": named and bool(record.get(KEY_REPUTATION)),
@@ -930,7 +1012,7 @@ def view_model(bucket, area_names, laws, here=""):
     rows.sort(key=lambda row: (-(row["fame"] + row["notoriety"]), ui.id_sort_key(row["id"])))
     return {
         "use_epithet": USE_EPITHET, "use_land_names": USE_LAND_NAMES,
-        "epithet": epithet, "eligible": eligible,
+        "epithet": epithet, "epithet_description": epithet_description, "eligible": eligible,
         "fame": int(fame.get("total") or 0), "notoriety": int(fame.get("notoriety") or 0),
         "threshold": int(fame.get("threshold") or EPITHET_FAME),
         "lands": int(fame.get("lands") or 0),
@@ -942,38 +1024,30 @@ def view_model(bucket, area_names, laws, here=""):
 
 # --------------------------------------------------------------------------
 def apply(ctx):
-    store = getattr(sys, STATE_STORE_ATTR, None)
-    if store is None:
-        store = {
-            "state": {
-                "last_check": 0.0,     # 素材を照合した時刻（間引き用）
-                "noted": set(),        # 1回だけ出す知らせの鍵
-            },
-            # 周回の鍵 -> キャッシュ（書くのはこの MOD だけ）。
-            # 出し入れと錠はローダの語彙（`state.WorldStore`）。
-            "worlds": WorldStore(ctx, STATE_DIRNAME,
-                                 normalize=as_bucket, order=stored_bucket),
-            # 編纂を回す背景スレッド。作るのは `compile_area` が出来てから。
-            "worker": None,
-        }
-        setattr(sys, STATE_STORE_ATTR, store)
+    # 入れ物はローダの state.process_store（前の版が置いた入れ物の足りない鍵も埋める）。
+    store = process_store(STATE_STORE_ATTR, {
+        "state": {
+            "last_check": 0.0,     # 素材を照合した時刻（間引き用）
+            "noted": set(),        # 1回だけ出す知らせの鍵
+        },
+        # 周回の鍵 -> キャッシュ（書くのはこの MOD だけ）。
+        # 出し入れと錠はローダの語彙（`state.WorldStore`）。器は作るだけで台帳に載るので下で1回だけ作る。
+        "worlds": None,
+        # 編纂を回す背景スレッド。作るのは `compile_area` が出来てから。
+        "worker": None,
+    })
+    if store["worlds"] is None:
+        store["worlds"] = WorldStore(ctx, STATE_DIRNAME, normalize=as_bucket, order=stored_bucket)
     state = store["state"]
 
     write = ctx.logger(LOG_BASENAME)
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "317_reputation"
+    owner = ctx.mod_name or "317_reputation"
     worlds = store["worlds"].rebind(ctx, write)
     data_lock = worlds.lock
 
-    def note_once(key, message):
-        """同じ鍵の知らせを1回だけ残す。
-
-        `ctx.warner` は行き先がローダの共用ログなので、
-        調べ物のための記録はこちらの1本にまとめる（TECH.md §3.11.2）。
-        """
-        if key in state["noted"]:
-            return
-        state["noted"].add(key)
-        write(message)
+    #: 同じ鍵の知らせを1回だけ残す（ローダの `ctx.once`。覚えは注入をまたぐ `sys` の器に置く）。
+    #: `ctx.warner` は行き先がローダの共用ログなので、調べ物のための記録はこちらの1本にまとめる（TECH.md §3.11.2）。
+    note_once = ctx.once(write, store=state.setdefault("noted", set()))
 
     #: 注入の結末。直前と同じ内容なら書かない（会話は1ターンに何度も回る）。
     note_inject = ctx.logger(LOG_BASENAME, dedup=True)
@@ -1107,7 +1181,7 @@ def apply(ctx):
             "area_id": str(area_id),
             "material": item,
             "player": material.player_name(app),
-            "day": material.game_day(app),
+            "day": ui.game_day(app),
         }
 
     def epithet_sources(app, mark):
@@ -1178,8 +1252,6 @@ def apply(ctx):
         控えのある土地も見る（線を下回った土地の控えを外すため）。
         """
         here = str(material.current_area_id(app) or "")
-        if LOG_MATERIAL and here:
-            note_once("shape", "素材の形: " + material.describe_shape(app, here))
         with data_lock:
             known = set(bucket_of(world)["areas"])
         standing = {area_id for area_id, item in (stats or {}).items()
@@ -1257,7 +1329,7 @@ def apply(ctx):
                 return
         queued = enqueue({"kind": "epithet", "world": world,
                           "player": material.player_name(app),
-                          "day": material.game_day(app),
+                          "day": ui.game_day(app),
                           "mark": mark, "exclude": exclude, "fresh": fresh,
                           "sources": epithet_sources(app, mark),
                           "why": "{}: {}".format(why, reason)})
@@ -1362,9 +1434,9 @@ def apply(ctx):
         messages = build_epithet_messages(job["player"], entries,
                                           "" if exclude else before,
                                           exclude=exclude, length=length)
-        if length < EPITHET_CHARS:
+        if length < epithet_chars():
             write("二つ名: 狙いは{}字くらい（上限{}字）".format(
-                length, EPITHET_CHARS))
+                length, epithet_chars()))
         raw = llm.ask(ctx, MANAGER_EPITHET, messages, timeout=COMPILE_TIMEOUT,
                       label="reputation", write=write)
         parsed = parse_epithet(raw)
@@ -1386,12 +1458,13 @@ def apply(ctx):
         if not epithet:
             # 「ふさわしい名が無い」。前の名を残しつつ、質的状態は消費と数える
             # （印を控えないと、同じ問いを照合のたびに繰り返す）。
-            # 説明は名と対の内部データなので、名を残すなら説明も残す。
+            # 説明は名と対なので、名を残すなら説明も残す。
             epithet = before
             description = before_desc
             note = "据え置き（新しい名は無し）" if epithet else "名は付かなかった"
         else:
-            if epithet == before and not description:
+            if epithet == before and (before_desc or not description):
+                # 据え置き。説明は名が付いたときのものを残す（画面に出ている文を編纂のたびに替えない）
                 description = before_desc
             note = "据え置き" if epithet == before else "改名"
         if save_epithet(world, {
@@ -1431,8 +1504,11 @@ def apply(ctx):
         ctx, compile_job, write, on_drop=note_dropped)
 
     # ------------------------------------------------------------------ 注入
-    def block_for(app):
-        """いま居る土地の注入文。無ければ空文字。**ここでは LLM を回さない。**"""
+    def block_for(app, lang=None):
+        """いま居る土地の注入文。無ければ空文字。**ここでは LLM を回さない。**
+
+        `lang` は注入先のプロンプトの言語（省けば今のプロンプトの言語）。
+        """
         area_id = material.current_area_id(app)
         if not area_id:
             return ""
@@ -1449,19 +1525,7 @@ def apply(ctx):
             if land_named(fame, area_id):
                 nickname = record.get(KEY_NICKNAME, "")
         return reputation_block(record, material.player_name(app),
-                                material.area_name(app, area_id), epithet, nickname)
-
-    def describe_area_args(arguments):
-        """ゲームが会話に渡している `area_*` の形（1回だけ記録する）。
-
-        「ゲームは既に `area_achievements` を渡している」を実機で確かめるための1行。
-        値は長いので形だけ出す。`arguments` は modnpc の関所が名前で束ねた引数（`info["args"]`）。
-        """
-        parts = []
-        for name in ("area_residency", "area_achievements"):
-            parts.append("{}={}".format(
-                name, frames.repr_value(arguments.get(name))[:80]))
-        return " / ".join(parts)
+                                material.area_name(app, area_id), epithet, nickname, lang)
 
     def reputation_notes(info):
         """会話5関数の相手の `profile` に足す評判。
@@ -1477,10 +1541,8 @@ def apply(ctx):
         if app is None:
             note_inject("{}: app が見つからない".format(label))
             return None
-        if LOG_MATERIAL:
-            note_once("args:{}".format(label),
-                      "{} の素材引数: {}".format(label, describe_area_args(info.get("args") or {})))
-        addition = block_for(app)
+        # 言語はローダが渡すリクエストの言語（送り口のモジュールの言語）。前の版のローダには無いので今のプロンプトの言語
+        addition = block_for(app, info.get("lang"))
         if not addition:
             note_inject("{}: この土地の評判はまだ無い".format(label))
             return None
@@ -1493,7 +1555,8 @@ def apply(ctx):
     modnpc.register(owner, modnpc.ANY, notes=reputation_notes, priority=NOTES_PRIORITY, write=write)
 
     # ---------------------------------------------------------- 情景描写（任意）
-    @ctx.wrap("scripts.llm.llm_manager:narrator", required=False)
+    # 言語別のモジュールの narrator にも同じ包みを当てる（`llm.wrap_prompt`。足す文はプロンプトの言語の形）。
+    @llm.wrap_prompt(ctx, "scripts.llm.llm_manager:narrator", required=False)
     def narrator(orig, *args, **kwargs):
         """`player_profile`（第3引数）に評判を足す。
 
@@ -1503,28 +1566,26 @@ def apply(ctx):
         """
         if not IN_NARRATION:
             return orig(*args, **kwargs)
+        # 組み直すのは引数だけ。orig は try の外で1回だけ呼ぶ（orig 自身の例外で推論を二度走らせない）。
+        call_args, call_kwargs = args, kwargs
         try:
             app = ui.find_app()
             addition = block_for(app) if app is not None else ""
             if addition:
-                if isinstance(kwargs.get("player_profile"), str):
-                    merged = dict(kwargs)
-                    merged["player_profile"] = (
-                        kwargs["player_profile"].rstrip() + "\n\n" + addition)
+                text = frames.arg(args, kwargs, "player_profile", 2)
+                if isinstance(text, str):
+                    call_args, call_kwargs, _ok = frames.replace_arg(
+                        args, kwargs, "player_profile", 2,
+                        text.rstrip() + "\n\n" + addition)
                     note_inject("narrator: player_profile に{}字を足した".format(
                         len(addition)))
-                    return orig(*args, **merged)
-                if len(args) >= 3 and isinstance(args[2], str):
-                    merged = list(args)
-                    merged[2] = args[2].rstrip() + "\n\n" + addition
-                    note_inject("narrator: player_profile に{}字を足した".format(
-                        len(addition)))
-                    return orig(*merged, **kwargs)
-                note_inject("narrator: player_profile を見つけられない"
-                            "（位置引数{}個）".format(len(args)))
+                else:
+                    note_inject("narrator: player_profile を見つけられない"
+                                "（位置引数{}個）".format(len(args)))
         except Exception:
             ctx.log_exc("reputation: 情景描写への注入に失敗した")
-        return orig(*args, **kwargs)
+            call_args, call_kwargs = args, kwargs
+        return orig(*call_args, **call_kwargs)
 
     # -------------------------------------------------- 素材を照合する場面（3つ）
     # 着いた後・日数が進んだ後はローダの窓口（`arrivals` / `durations.on_days`。TECH.md §3.3.21）
@@ -1543,18 +1604,16 @@ def apply(ctx):
     arrivals.on(owner, ctx, (arrivals.AREA,), after=area_arrival, write=write)
     arrivals.on(owner, ctx, (arrivals.FACILITY,), after=facility_arrival, write=write)
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.toggle_character_sheet_visibility",
-              required=False, safe=True)
-    def character_sheet_toggled(orig, self, *args, **kwargs):
-        """人物欄の開閉。引き直しのボタンは人物欄に在るので、
-        閉じた直後の照合で頼みを拾えるように間引きを1回ぶん解く。"""
-        result = orig(self, *args, **kwargs)
+    def character_sheet_toggled(call):
+        """人物欄の開閉の後（ローダの窓口 `hud` の SHEET。TECH.md §3.3.21）。
+        引き直しのボタンは人物欄に在るので、閉じた直後の照合で頼みを拾えるように間引きを1回ぶん解く。"""
         try:
             state["last_check"] = 0.0
-            check(ui.find_app(), "人物欄")
+            check(call.app or ui.find_app(), "人物欄")
         except Exception:
             ctx.log_exc("reputation: 人物欄の開閉で失敗した")
-        return result
+
+    hud_window.on(owner, ctx, (hud_window.SHEET,), after=character_sheet_toggled, write=write)
 
     def after_days(call):
         try:
@@ -1569,14 +1628,8 @@ def apply(ctx):
     icon_dir = os.path.dirname(os.path.abspath(__file__))
     icon_images = tuple(os.path.join(icon_dir, name) for name in ICON_FILES)
 
-    def close_view():
-        current = store.get("view")
-        store["view"] = None
-        if current is not None:
-            try:
-                current.dismiss()
-            except Exception:
-                ctx.log_exc("reputation: could not close the window")
+    # 画面は1枚だけ持ち、もう一度押したら閉じる（ローダの panels.Toggle。置き場は sys の器の "view"）。
+    view = panels.Toggle(store, log_exc=lambda text: ctx.log_exc("reputation: " + text))
 
     def current_model(app):
         """いまの名声・悪名を数え直してから、画面の中身を組む（開いた瞬間の値を出す）。"""
@@ -1591,53 +1644,35 @@ def apply(ctx):
         here = ui.area_id_of(ui.current_area(app))
         return view_model(bucket, names, laws, names.get(str(here), "") if here else "")
 
-    def open_view(app, sound=True):
+    def open_view(app, on_dismiss, sound=True):
+        """画面を開いて返す（`view` の opener）。"""
         model = current_model(app)
         model["rerolling"] = bool(state.get("rerolling"))
         busy = state.setdefault("rerolling_lands", set())
         for row in model["rows"]:
             row["rerolling"] = row["id"] in busy
-        store["view"] = window.open_window(
+        return window.open_window(
             app, model, write=write, sound=sound,
             on_reroll=lambda: request_reroll(app),
             on_land_reroll=lambda area_id: request_land_reroll(app, area_id),
-            on_dismiss=lambda: store.update({"view": None}))
-
-    def toggle_view(app):
-        if store.get("view") is not None:
-            close_view()
-            return
-        if app is None:
-            return
-        try:
-            open_view(app)
-        except Exception:
-            store["view"] = None
-            ctx.log_exc("reputation: could not open the window")
+            on_dismiss=on_dismiss)
 
     def refresh_view(_dt=None):
         """開いている画面を新しい中身で開き直す（表のスレッドで）。開いていなければ何もしない。"""
         state["refresh_pending"] = False
-        if store.get("view") is None:
+        if view.current() is None:
             return
         app = ui.find_app()
         if app is None:
             return
-        try:
-            current = store.get("view")
-            store["view"] = None
-            current.dismiss()
-            open_view(app, sound=False)
-        except Exception:
-            store["view"] = None
-            ctx.log_exc("reputation: could not refresh the window")
+        view.open(app, lambda app_, on_dismiss: open_view(app_, on_dismiss, sound=False))
 
     def view_changed():
         """編纂が終わった（ワーカーのスレッドから呼ばれる）。画面が開いていれば表のスレッドで開き直す。
 
         読み込みの直後は土地の編纂が続けて終わるので、0.5秒まとめてから1回だけ開き直す。
         """
-        if store.get("view") is None or state.get("refresh_pending"):
+        if view.current() is None or state.get("refresh_pending"):
             return
         state["refresh_pending"] = True
         try:
@@ -1683,43 +1718,34 @@ def apply(ctx):
                      "exclude_nickname": clean_epithet(record.get(KEY_NICKNAME, "")),
                      "keep_reputation": record.get("fingerprint") == mark,
                      "why": "評判の画面の呼び名の再生成"})
+        # 印は積む前に付ける。積んだ後だと、ワーカーが先に終えて外した後に付き、
+        # 「再生成中」が残る。積めなかったら、前から付いていた印（待っている同じ土地の仕事）は残す
+        busy = state.setdefault("rerolling_lands", set())
+        was_busy = str(area_id) in busy
+        busy.add(str(area_id))
         if not enqueue(shot):
+            if not was_busy:
+                busy.discard(str(area_id))
             return False
-        state.setdefault("rerolling_lands", set()).add(str(area_id))
         return True
 
-    hudicons.add(ctx, ICON_KEY, toggle_view, images=icon_images, order=ICON_ORDER,
-                 label=window.TITLE, write=write)
+    hudicons.add(ctx, ICON_KEY, view.on_press(open_view), images=icon_images, order=ICON_ORDER,
+                 label=lambda: t(window.TITLE), write=write)
 
     # ------------------------------------------------------------ 読み込みの後
     # 読み込んだ時点で評判の立つ土地をすべて照合し、変わった土地を編む（その土地に着くまで待たない）。
-    def after_load(call):
-        try:
-            state["last_check"] = 0.0
-            check(call.app, "読み込み")
-        except Exception:
-            ctx.log_exc("reputation: 読み込みの後の照合で失敗した")
-
-    loads.on(owner, ctx, (loads.LOAD, loads.NEW_GAME), after=after_load, write=write)
-
     # 起動直後は注入のやり直し（約6秒後）と読み込みが重なり、読み込みの包みが効く前に世界が読み込まれることがある
     # （実機。起動から14秒で世界を選んだ回に読み込みの後の照合が来なかった）。
-    # 注入が済んだ時点で世界が読み込まれていれば、その場で1回照合する。
-    def after_inject(_dt=None):
+    # その拾い直しはローダの窓口 loads の catch_up（注入が済んだ時点で世界が読み込まれていれば1回、call.label が "inject"）。
+    def after_load(call):
+        injected = getattr(call, "label", None) == "inject"
         try:
-            app = ui.find_app()
-            if app is None or material.player_of(app) is None or not ui.world_areas(app):
-                return
             state["last_check"] = 0.0
-            check(app, "注入")
+            check(call.app, "注入" if injected else "読み込み")
         except Exception:
-            ctx.log_exc("reputation: 注入の後の照合で失敗した")
+            ctx.log_exc("reputation: {}の後の照合で失敗した".format("注入" if injected else "読み込み"))
 
-    try:
-        from kivy.clock import Clock
-        Clock.schedule_once(after_inject, 1.0)
-    except Exception:
-        pass        # ゲームの外（検査）には Kivy が無い
+    loads.on(owner, ctx, (loads.LOAD, loads.NEW_GAME), after=after_load, write=write, catch_up=True)
 
     ctx.log("reputation: installed (会話={} 情景描写={} 二つ名={} 最低件数={} 長さ={}"
             " 二つ名の名声={} 土地={})"

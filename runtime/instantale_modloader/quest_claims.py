@@ -10,6 +10,8 @@ MOD どうしは import しない（TECH.md §3.2.3）ので、ここで仲介�
                                  state は AIMING（狙っている）/ DONE（片付けた）。by は片付ける人物の名前
     急ぎを置く側（apply() の中） quest_claims.declare_urgent(owner, ctx, fn)
                                  fn(app) -> [{"quest", "area", "why"}, …]   # 放っておくと悪くなる依頼など
+                                 画面に見せる文も添えられる: "kind"（何の急ぎか）と "note"（放っておくとどうなるか）。
+                                 置く側が画面の言語に訳して渡す
     読む側                       quest_claims.claims(app, state=None)     # 行の並び（`owner` を足して返す）
                                  quest_claims.claim_of(app, quest_id, state=None)   # その依頼の行か None
                                  quest_claims.urgent(app)                 # 急ぎの行の並び（`owner` を足して返す）
@@ -27,6 +29,9 @@ MOD どうしは import しない（TECH.md §3.2.3）ので、ここで仲介�
 """
 import sys
 
+from . import window_call, window_entries, window_put
+from . import state as _state_mod       # `claims(app, state=)` の引数と名前を分ける
+
 STORE_ATTR = "_instantale_quest_claims"
 
 AIMING = "aiming"
@@ -34,34 +39,17 @@ DONE = "done"
 
 
 def _store():
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"claims": {}, "urgent": {}, "errors": []}
-        setattr(sys, STORE_ATTR, store)
-    store.setdefault("claims", {})
-    store.setdefault("urgent", {})
-    store.setdefault("errors", [])
-    return store
-
-
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
+    return _state_mod.process_store(STORE_ATTR, {"claims": {}, "urgent": {}, "errors": []})
 
 
 def declare(owner, ctx, fn):
     """`owner` が狙っている・片付けた依頼の行を返す関数を登録する。同じ持ち主の登録は差し替える。"""
-    _store()["claims"][str(owner)] = (ctx, fn)
+    window_put(_store()["claims"], owner, (ctx, fn))
 
 
 def declare_urgent(owner, ctx, fn):
     """`owner` が急ぎとする依頼の行を返す関数を登録する。同じ持ち主の登録は差し替える。"""
-    _store()["urgent"][str(owner)] = (ctx, fn)
+    window_put(_store()["urgent"], owner, (ctx, fn))
 
 
 def withdraw(owner):
@@ -74,14 +62,9 @@ def withdraw(owner):
 def _rows(kind, app):
     store = _store()
     out = []
-    for owner, (ctx, fn) in list(store[kind].items()):
-        if not _alive(ctx):
-            continue
-        try:
-            got = fn(app)
-        except Exception as exc:
-            store["errors"].append("{} {}: {}: {}".format(kind, owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
+    for owner, (_ctx, fn) in window_entries(store[kind]):
+        ok, got = window_call(store, "{} {}".format(kind, owner), fn, app)
+        if not ok:
             continue
         for row in got or ():
             if not isinstance(row, dict) or row.get("quest") in (None, ""):
@@ -118,8 +101,8 @@ def urgent(app):
 def owners():
     """いま数えている登録の持ち主（片付ける側・急ぎを置く側）。ログ用。"""
     store = _store()
-    return ([owner for owner, (ctx, _fn) in store["claims"].items() if _alive(ctx)],
-            [owner for owner, (ctx, _fn) in store["urgent"].items() if _alive(ctx)])
+    return ([owner for owner, _entry in window_entries(store["claims"])],
+            [owner for owner, _entry in window_entries(store["urgent"])])
 
 
 def reset():

@@ -31,25 +31,45 @@ sys.modules[NAME] = MOD
 spec.loader.exec_module(MOD)
 OA = sys.modules[NAME + ".openai_side"]
 CL = sys.modules[NAME + ".claude_side"]
+UR = sys.modules[NAME + ".user_role"]
+# user role の補いはローダの窓口 `llm.on_request` に載るので、この検査の Ctx では載せずに呼ばれたかだけ控える。
+# 中身は末尾で別に確かめる。
+UR_INSTALL = UR.install
+UR_CALLS = []
+UR.install = UR_CALLS.append
 for key, spec_ in manifest["settings"].items():
     assert getattr(MOD, key) == spec_["default"], key
     if spec_["type"] == "choice":
         assert spec_["default"] in spec_["values"], key
-# モデルの一覧は、off 以外すべてに表示名（Claude Haiku 5.5 の形）を付ける
-spec_ = manifest["settings"]["CLAUDE_MODEL"]
-named = set(spec_["value_labels"])
-assert named == set(spec_["values"]) - {MOD.OFF}, set(spec_["values"]) ^ named
-assert all(label.startswith("Claude ") for label in spec_["value_labels"].values())
-# 一覧に載せるのはゲームの一覧（main_026）に無いモデルだけ。OpenAI の一覧は外した（全部ゲームの一覧に入った）
-GAME_CLAUDE = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5", "claude-sonnet-5",
-               "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-haiku-4-5-20251001"}
-assert not set(spec_["values"]) & GAME_CLAUDE, set(spec_["values"]) & GAME_CLAUDE
-assert "OPENAI_MODEL" not in manifest["settings"] and not hasattr(MOD, "OPENAI_MODEL")
+# 一覧に載せるのはゲームの一覧（main_026 の hud_option の cloud_model_name_list）に無いモデルだけ
+GAME_LISTS = {
+    "OPENAI_MODEL": ("GPT-", {"gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-sol",
+                              "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini",
+                              "gpt-5.4-nano", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano"}),
+    "CLAUDE_MODEL": ("Claude ", {"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5",
+                                 "claude-sonnet-5", "claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-4-6",
+                                 "claude-haiku-4-5", "claude-haiku-4-5-20251001"}),
+    "GEMINI_MODEL": ("Gemini ", {"gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3-flash-preview",
+                                 "gemini-3.1-flash-lite", "gemma-4-31b-it", "gemma-4-26b-a4b-it"}),
+}
+assert set(GAME_LISTS) == set(MOD.MODEL_LISTS)
+for key, (head, game) in GAME_LISTS.items():
+    spec_ = manifest["settings"][key]
+    # off 以外すべてに表示名（Claude Haiku 5.5 の形）を付ける
+    named = set(spec_["value_labels"])
+    assert named == set(spec_["values"]) - {MOD.OFF}, (key, set(spec_["values"]) ^ named)
+    assert all(label.startswith(head) for label in spec_["value_labels"].values()), key
+    assert spec_["values"][0] == MOD.OFF and spec_["default"] == MOD.OFF, key
+    assert not set(spec_["values"]) & game, (key, set(spec_["values"]) & game)
+assert "gpt-6.1-terra" in manifest["settings"]["OPENAI_MODEL"]["values"]
+assert "claude-fable-5-2" in manifest["settings"]["CLAUDE_MODEL"]["values"]
 
 
 class Ctx(object):
     generation = "gen1"
     mod_dir = folder
+    # 本物の `ctx.mod_name` と同じく mod のフォルダ名（窓口に名乗る持ち主）
+    mod_name = os.path.basename(folder)
 
     def __init__(self):
         self.hooks = {}
@@ -163,6 +183,23 @@ sent = ctx.hooks[OA.POST](orig, OPENAI, "/responses",
 assert sent == {"model": "gpt-5.5", "reasoning": {"effort": "low"}}, sent
 MOD.OPENAI_EFFORT, MOD.OPENAI_CUSTOM = "keep", ""
 
+# 一覧（OPENAI_MODEL）で選んでも差し替える。欄の名前が優先する
+MOD.OPENAI_CUSTOM, MOD.OPENAI_MODEL = "", "gpt-6.1-terra"
+ctx = Ctx()
+MOD.apply(ctx)
+sent = ctx.hooks[OA.POST](orig, OPENAI, "/responses",
+                          body={"model": "gpt-6.1-sol", "input": [], "reasoning": {"effort": "low"}})
+assert sent == {"model": "gpt-6.1-terra", "input": [], "reasoning": {"effort": "low"}}, sent
+sent = ctx.hooks[OA.POST](orig, OPENAI, "/responses",
+                          body={"model": "gpt-6-luna", "input": [], "reasoning": {"effort": "none"}})
+assert sent["reasoning"] == {"effort": "none"}, "Terra は none を受ける"
+assert OA.takes_cache_options("gpt-6.1-terra")
+MOD.OPENAI_CUSTOM = "gpt-6-luna"
+ctx = Ctx()
+MOD.apply(ctx)
+assert ctx.hooks[OA.POST](orig, OPENAI, "/responses", body={"model": "gpt-5.5"})["model"] == "gpt-6-luna"
+MOD.OPENAI_MODEL, MOD.OPENAI_CUSTOM = "off", ""
+
 # 名前を書いていなければ OpenAI の送信を包まない（タイトル画面の包みは、前の1行を外すために残る）。
 # Claude は文法が大きすぎるときの迂回のために包み、型の無い要求は本文をそのまま渡す
 assert MOD.OPENAI_CUSTOM == ""
@@ -244,6 +281,16 @@ assert CL.traits("claude-haiku-4-5")["sampling"] is False
 fixed = {"model": "x", "temperature": 0.5, "output_config": {"effort": "high"}}
 CL.fix(fixed, "claude-haiku-4-5", "low")
 assert fixed == {"model": "claude-haiku-4-5", "temperature": 0.5}, fixed
+
+# Fable 5.2 は 5.1 と同じ。前方一致で claude-fable-5 の行（強制ツール指定を通す）に当てない
+for target in ("claude-fable-5-2",):
+    assert CL.traits(target) == CL.STRICT, target
+    fixed = {"model": "x", "thinking": {"type": "disabled"}, "tool_choice": {"type": "tool", "name": "q"},
+             "temperature": 0.7}
+    CL.fix(fixed, target, "low")
+    assert fixed == {"model": target, "tool_choice": {"type": "auto"}, "output_config": {"effort": "low"}}, fixed
+assert CL.traits("claude-fable-5")["no_forced"] is False
+assert CL.sent_effort("claude-fable-5-2", "keep", "claude-sonnet-5") == "high（既定）"
 
 # 知らない名前はいちばん厳しい側
 assert CL.traits("claude-someday-9") == CL.STRICT
@@ -391,7 +438,9 @@ assert "prompt_cache_options" not in ask(SHARED + "一回目", model="gpt-6-luna
 # ---------------------------------------------------------------- タイトル画面の1行
 # 出すのは、API キーでクラウドを使っていて、そのプロバイダを差し替えているときだけ
 NAMES = MOD.model_names(folder)
-assert NAMES == {"claude-haiku-5-5": "Claude Haiku 5.5", "claude-opus-5": "Claude Opus 5"}, NAMES
+assert NAMES["claude-haiku-5-5"] == "Claude Haiku 5.5" and NAMES["gpt-6.1-terra"] == "GPT-6.1 Terra", NAMES
+assert NAMES["gemini-4-hydrogen"] == "Gemini 4 Hydrogen", NAMES
+assert len(NAMES) == sum(len(manifest["settings"][k]["value_labels"]) for k in MOD.MODEL_LISTS), NAMES
 cloud = {"inference": "cloud_api_key", "provider": "Claude API", "model": "claude-sonnet-5"}
 t = MOD.title_text(cloud, "gpt-6-luna", "claude-haiku-5-5", NAMES, claude_effort="medium")
 assert t == "LLM: Claude Haiku 5.5 / effort: medium", t
@@ -421,6 +470,21 @@ assert MOD.title_text(dict(cloud, provider="Gemini API(Experimental)"), "gpt-6-l
 assert MOD.title_text(None, "gpt-6-luna", None, NAMES) is None
 t = MOD.title_text(dict(openai_cloud, model="gpt-6-sol"), "gpt-6-luna", None, NAMES)
 assert t == "LLM: gpt-6-luna / effort: none", "ゲームの一覧の GPT-6 系も none を組む（main_026）"
+t = MOD.title_text(openai_cloud, "gpt-6.1-terra", None, NAMES)
+assert t == "LLM: GPT-6.1 Terra / effort: none", "Terra は none を受ける"
+# Gemini: ゲームは 3.5 Flash などで thinking_budget 0 を組む（実機）。受ける先には budget 0、受けない先には最も浅い段階
+gemini_cloud = dict(cloud, provider="Gemini API(Experimental)", model="gemini-3.5-flash")
+t = MOD.title_text(gemini_cloud, None, None, NAMES, gemini_target="gemini-4-argon")
+assert t == "LLM: Gemini 4 Argon / effort: low", t
+t = MOD.title_text(gemini_cloud, None, None, NAMES, gemini_target="gemini-4-hydrogen")
+assert t == "LLM: Gemini 4 Hydrogen / effort: budget 0", t
+t = MOD.title_text(gemini_cloud, None, None, NAMES, gemini_target="gemini-3.5-flash-lite")
+assert t == "LLM: Gemini 3.5 Flash-Lite / effort: minimal", "3.5 Flash-Lite は budget 0 を断る"
+t = MOD.title_text(gemini_cloud, None, None, NAMES, gemini_target="gemini-4-carbon", gemini_effort="xhigh")
+assert t == "LLM: Gemini 4 Carbon / effort: high", "xhigh を受けるのは Hydrogen だけ"
+t = MOD.title_text(dict(gemini_cloud, model="gemma-4-31b-it"), None, None, NAMES, gemini_target="gemini-4-hydrogen")
+assert t == "LLM: Gemini 4 Hydrogen / effort: low", "ゲームの Gemma は minimal を組む。Hydrogen は受けないので low"
+assert MOD.title_text(gemini_cloud, None, "claude-haiku-5-5", NAMES) is None, "Gemini を差し替えていなければ出さない"
 
 # 差し替えていないときも出す（既定はオフ）。ゲームが選んだモデルと、ゲームが組む推論量
 U = dict(unswapped=True)
@@ -438,7 +502,13 @@ assert MOD.title_text(dict(openai_cloud, model="gpt-4.1"), None, None, NAMES, **
 t = MOD.title_text(cloud, None, "claude-haiku-5-5", NAMES, claude_effort="medium", **U)
 assert t == "LLM: Claude Haiku 5.5 / effort: medium", "差し替えているときは今までどおり"
 assert MOD.title_text(dict(cloud, inference="local"), None, None, NAMES, **U) is None
-assert MOD.title_text(dict(cloud, provider="Gemini API(Experimental)"), None, None, NAMES, **U) is None
+t = MOD.title_text(gemini_cloud, None, None, NAMES, gemini_effort="high", **U)
+assert t == "LLM: gemini-3.5-flash / effort: budget 0", "Gemini も差し替えないときはゲームの値"
+t = MOD.title_text(dict(gemini_cloud, model="gemini-3.1-pro-preview"), None, None, NAMES, **U)
+assert t == "LLM: gemini-3.1-pro-preview / effort: low", "3.1 Pro はゲームが low を組む"
+t = MOD.title_text(dict(gemini_cloud, model="gemma-4-31b-it"), None, None, NAMES, **U)
+assert t == "LLM: gemma-4-31b-it / effort: minimal", t
+assert MOD.title_text(dict(cloud, provider="Alibaba Cloud"), None, None, NAMES, **U) is None
 assert MOD.title_text(dict(cloud, model=None), None, None, NAMES, **U) is None, "モデルが読めなければ出さない"
 assert MOD.TITLE_MODEL_UNSWAPPED is False, "既定は出さない"
 
@@ -664,5 +734,265 @@ assert parsed[0]["skills"][0] == {"max_uses": 1, "effects": [{"type": "status", 
 assert any("clamped to the type's range: 0->1, 9->5" in line for line in ctx.lines), ctx.lines
 MOD.CLAUDE_MODEL, MOD.CLAUDE_CACHE = "claude-opus-5-5", "5m"
 
+# ---------------------------------------------------------------- Gemini
+GM = sys.modules[NAME + ".gemini_side"]
+
+
+class GenaiClient(object):
+    """google.genai の BaseApiClient の代わり。宛先は `_http_options.base_url` と `vertexai` で決まる。"""
+
+    def __init__(self, base_url, vertexai=False):
+        self._http_options = {"base_url": base_url}
+        self.vertexai = vertexai
+
+
+GEMINI = GenaiClient("https://generativelanguage.googleapis.com/")
+VERTEX = GenaiClient("https://us-central1-aiplatform.googleapis.com/", vertexai=True)
+
+
+def genai_orig(self, http_method, path, request_dict, http_options=None):
+    return path, request_dict
+
+
+# ゲームが Gemma を選んだときの本文（SDK 1.52 の形: generationConfig の中の thinkingConfig は snake_case）
+def game_request(level="minimal"):
+    return {"contents": [{"role": "user", "parts": [{"text": "やあ"}]}],
+            "systemInstruction": {"parts": [{"text": "決まり"}]},
+            "generationConfig": {"temperature": 0.7, "maxOutputTokens": 8000,
+                                 "responseMimeType": "application/json",
+                                 "thinkingConfig": {"thinking_level": level}}}
+
+
+# 差し替えなし（既定）は包まない
+assert MOD.GEMINI_MODEL == "off"
+ctx = Ctx()
+MOD.apply(ctx)
+assert GM.STREAMED not in ctx.hooks and GM.REQUEST not in ctx.hooks
+
+MOD.GEMINI_MODEL = "gemini-4-argon"
+ctx = Ctx()
+MOD.apply(ctx)
+streamed, request = ctx.hooks[GM.STREAMED], ctx.hooks[GM.REQUEST]
+original = game_request()
+path, sent = streamed(genai_orig, GEMINI, "post", "models/gemini-3.5-flash:streamGenerateContent?alt=sse",
+                      original, None)
+assert path == "models/gemini-4-argon:streamGenerateContent?alt=sse", path
+assert sent["generationConfig"]["thinkingConfig"] == {"thinking_level": "low"}, "Gemini 4 は minimal を受けない"
+assert sent["generationConfig"]["temperature"] == 0.7 and sent["contents"] == original["contents"]
+assert original["generationConfig"]["thinkingConfig"] == {"thinking_level": "minimal"}, "呼び出し側は変えない"
+assert any("[gemini] gemini-3.5-flash -> gemini-4-argon" in line and "thinking_level minimal->low" in line
+           for line in ctx.lines), ctx.lines
+# 一括の generateContent も同じ。生成以外のパスと Vertex AI 宛ては触らない
+path, sent = request(genai_orig, GEMINI, "post", "models/gemini-3.5-flash:generateContent", game_request(), None)
+assert path == "models/gemini-4-argon:generateContent", path
+count = game_request()
+assert request(genai_orig, GEMINI, "post", "models/gemini-3.5-flash:countTokens", count, None) == \
+    ("models/gemini-3.5-flash:countTokens", count)
+assert streamed(genai_orig, VERTEX, "post", "models/gemini-3.5-flash:streamGenerateContent?alt=sse",
+                count, None)[0].startswith("models/gemini-3.5-flash")
+# ゲームが 3.1 Pro で送る LOW（列挙型の大文字）はそのまま通す
+path, sent = streamed(genai_orig, GEMINI, "post", "models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
+                      game_request("LOW"), None)
+assert sent["generationConfig"]["thinkingConfig"] == {"thinking_level": "LOW"}, sent
+
+# 段階の寄せ方: 受けない段階は近い端へ。minimal を受けるモデルはそのまま
+assert GM.fit_level("gemini-3.6-flash", "minimal") == "minimal"
+assert GM.fit_level("gemini-3.8-flash", "minimal") == "low"
+assert GM.fit_level("gemini-4-hydrogen", "xhigh") == "xhigh"
+assert GM.fit_level("gemini-4-carbon", "xhigh") == "high"
+assert GM.fit_level("gemini-someday-9", "minimal") == "low", "知らない名前は新しい世代の幅"
+assert GM.fit_level("gemini-4-argon", "weird") == "weird", "読めない値はそのまま"
+assert GM.traits("gemini-3.5-flash-lite") != GM.traits("gemini-3.5-flash"), "長い名前を先に引く"
+# 段階の指定は差し替えるときだけ効く
+fixed = game_request()
+assert GM.fix(fixed, "gemini-4-hydrogen", "xhigh") == ["thinking_level minimal->xhigh"]
+# 思考の上限 0（ゲームで 3.5 Flash などを選んだとき。実機）は、受ける先には keep でそのまま送る
+# （Hydrogen・3.6 Flash は受けて思考せずに答えた。実測）。受けない先・測れていない先には最も浅い段階で送る
+fixed = {"generationConfig": {"thinkingConfig": {"thinking_budget": 0}}}
+assert GM.fix(fixed, "gemini-4-hydrogen", "keep") == [] and fixed["generationConfig"]["thinkingConfig"] == {
+    "thinking_budget": 0}, fixed
+for target, level in (("gemini-3.5-flash-lite", "minimal"), ("gemini-4-argon", "low"), ("gemini-3.8-flash", "low"),
+                      ("gemini-someday-9", "low")):
+    fixed = {"generationConfig": {"thinkingConfig": {"thinking_budget": 0}}}
+    assert GM.fix(fixed, target, "keep") == ["-thinking_budget 0", "thinking_level None->" + level], (target, fixed)
+    assert fixed["generationConfig"]["thinkingConfig"] == {"thinking_level": level}, (target, fixed)
+fixed = {"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 1}}
+assert GM.fix(fixed, "gemini-4-argon", "medium") == ["-thinking_budget 0", "thinking_level None->medium"], fixed
+assert fixed["generationConfig"] == {"thinkingConfig": {"thinking_level": "medium"}, "temperature": 1}, fixed
+# 段階の指定が無い本文には、指定があるときだけ足す。Gemma には触らない
+fixed = {"contents": []}
+assert GM.fix(fixed, "gemini-4-argon", "keep") == [] and fixed == {"contents": []}
+GM.fix(fixed, "gemini-4-argon", "high")
+assert fixed["generationConfig"] == {"thinkingConfig": {"thinking_level": "high"}}, fixed
+fixed = game_request()
+assert GM.fix(fixed, "gemma-4-31b-it", "high") == [] and fixed == game_request()
+# 差し替え先がゲームの選択と同じで直すものも無ければ、本文はそのまま
+MOD.GEMINI_MODEL = "gemini-3.6-flash"
+ctx = Ctx()
+MOD.apply(ctx)
+same = game_request()
+assert ctx.hooks[GM.STREAMED](genai_orig, GEMINI, "post", "models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+                              same, None)[1] is same
+MOD.GEMINI_MODEL = "off"
+
+
+# -- user role の補い（元の 406_user_role_fix） ------------------------------
+# 差し替えの設定と関わりなく、いつも仕掛ける（切る設定は無い。v1.24.0 で USER_ROLE_FIX を外した）
+assert not hasattr(MOD, "USER_ROLE_FIX")
+assert "USER_ROLE_FIX" not in manifest["settings"]
+del UR_CALLS[:]
+ctx = Ctx()
+MOD.apply(ctx)
+assert UR_CALLS == [ctx], UR_CALLS
+UR.install = UR_INSTALL
+
+SYSTEM = {"role": "system", "content": "s"}
+# system の直後へ足し、元の並びは壊さない
+message = [SYSTEM, {"role": "assistant", "content": "a"}]
+rewritten = UR.rewrite("shop_item_generator_ordinary", message)
+assert rewritten == [SYSTEM, {"role": "user", "content": "＜売買する＞"}, {"role": "assistant", "content": "a"}], rewritten
+assert message == [SYSTEM, {"role": "assistant", "content": "a"}], "元の message は書き換えない"
+assert UR.rewrite("epilogue_generator", [SYSTEM]) == [
+    SYSTEM, {"role": "user", "content": "＜エピローグを生成する＞"}]
+# system が無ければ末尾へ
+rewritten = UR.rewrite("free_facility_summary", [{"role": "assistant", "content": "a"}])
+assert rewritten[-1] == {"role": "user", "content": "＜行動記録を要約する＞"}, rewritten
+# user が既にある・対象外のリクエスト・message が空なら触らない
+assert UR.rewrite("epilogue_pre_evaluator", [SYSTEM, {"role": "user", "content": "u"}]) is None
+assert UR.rewrite("conversation_facilitator", [SYSTEM]) is None
+assert UR.rewrite("epilogue_pre_evaluator", []) is None
+assert UR.rewrite(None, [SYSTEM]) is None
+assert set(UR.USER_TEXTS) == {"shop_item_generator_ordinary", "epilogue_pre_evaluator",
+                              "epilogue_generator", "free_facility_summary"}
+# リクエストの言語で札を選ぶ。英語は英語の札（lang/en.json）、日本語・省略は日本語の札のまま、
+# 表に無い言語は英語の札（TECH.md §5.17）
+assert UR.rewrite("shop_item_generator_ordinary", [SYSTEM], "en") == [
+    SYSTEM, {"role": "user", "content": "<Trade>"}]
+assert UR.rewrite("free_facility_summary", [SYSTEM], "en")[-1]["content"] == "<Summarize the action log>"
+for lang in ("ja", None):
+    assert UR.rewrite("epilogue_pre_evaluator", [SYSTEM], lang)[-1]["content"] == "＜エピローグを評価する＞", lang
+assert UR.rewrite("epilogue_pre_evaluator", [SYSTEM], "ru")[-1]["content"] == "<Evaluate the epilogue>"
+UR_EN = json.load(io.open(os.path.join(folder, "lang", "en.json"), encoding="utf-8"))
+assert all(UR_EN.get(text) for text in list(UR.USER_TEXTS.values()) + list(UR.TAIL_USER_TEXTS.values())), UR_EN
+assert UR.user_text_for("conversation_facilitator", "en") is None
+
+# 家族になろうの返事: 最後の発言が user でなければ末尾へボタンの文言を足す。元の message は書き換えない
+FAMILY = "conversation_become_family_response"
+family = [{"role": "user", "content": "指示"}, {"role": "user", "content": "<行動: 話しかける>"},
+          {"role": "assistant", "content": "発言"}]
+rewritten = UR.rewrite_tail(FAMILY, family)
+assert rewritten == family + [{"role": "user", "content": "家族になろう"}], rewritten
+assert len(family) == 3, "元の message は書き換えない"
+assert UR.rewrite_tail(FAMILY, family, "en")[-1] == {"role": "user", "content": "Let's be family."}
+for lang in ("ja", None):
+    assert UR.rewrite_tail(FAMILY, family, lang)[-1]["content"] == "家族になろう", lang
+assert UR.rewrite_tail(FAMILY, family, "ru")[-1]["content"] == "Let's be family."
+assert UR.rewrite_tail(FAMILY, [SYSTEM])[-1]["content"] == "家族になろう", "system で終わっても足す"
+# 末尾が user・対象外・空・list でないなら触らない
+assert UR.rewrite_tail(FAMILY, family + [{"role": "user", "content": "u"}]) is None
+assert UR.rewrite_tail("conversation_recruitment_response", family) is None
+assert UR.rewrite_tail(FAMILY, []) is None
+assert UR.rewrite_tail(FAMILY, None) is None
+assert UR.rewrite_tail(None, family) is None
+assert not set(UR.TAIL_USER_TEXTS) & set(UR.USER_TEXTS)
+
+# 送り口はローダの窓口 `llm.on_request` が包む。窓口の見張り（watch_aliases）は立てずに、
+# 包みの関数を直に取り出して呼ぶ。届くのは llm_manager の send_request と send_request_with_no_structure
+# 補うのは Gemini・Claude の送信モジュールが在るときだけ。ローカル・GPT 系には足さない
+MANAGER_TARGET = "scripts.llm.llm_manager:send_request"
+watched = []
+UR_llm = UR.llm
+saved = (UR_llm.watch_aliases, UR_llm.request_modules, UR_llm.is_local_runtime)
+try:
+    UR_llm.reset_requests()
+    UR_llm.watch_aliases = lambda ctx_, targets, install, **kw: watched.append((targets, install, kw))
+    ctx = Ctx()
+    UR.install(ctx)
+    assert UR_llm.request_owners() == [Ctx.mod_name], UR_llm.request_owners()
+    (targets, install, kw), = watched
+    assert MANAGER_TARGET in targets, targets
+    for target in targets:
+        install(target)
+    send = ctx.hooks[MANAGER_TARGET]
+    ns_send = ctx.hooks[MANAGER_TARGET + "_with_no_structure"]
+    battle_send = ctx.hooks["scripts.llm.llm_manager_battle:send_request"]
+    sent = []
+
+    def manager_orig(*args, **kwargs):
+        sent.append((args, kwargs))
+        return "reply"
+
+    for modules, local, added in ((["scripts.llm.llm_request_claude"], False, True),
+                                  (["scripts.llm.llm_request_gemini"], False, True),
+                                  (["scripts.llm.llm_request_openai"], False, False),
+                                  (["scripts.llm.llm_request_claude"], True, False)):
+        del sent[:]
+        del ctx.lines[:]
+        UR_llm.request_modules = lambda modules=modules: list(modules)
+        UR_llm.is_local_runtime = lambda local=local: local
+        assert send(manager_orig, "epilogue_generator", [SYSTEM]) == "reply"
+        (args, _kwargs), = sent
+        assert (len(args[1]) == 2) is added, (modules, local, args)
+        assert bool(ctx.lines) is added, ctx.lines
+        if added:
+            assert ctx.lines == ["cloud model override: inserted user role for epilogue_generator"], ctx.lines
+    # キーワードで来た message も来た側のまま差し替える。ほかの送り口と対象外の頼みには当てない
+    UR_llm.request_modules = lambda: ["scripts.llm.llm_request_claude"]
+    UR_llm.is_local_runtime = lambda: False
+    del sent[:]
+    send(manager_orig, manager_name="epilogue_generator", message=[SYSTEM], x=2)
+    (args, kwargs), = sent
+    assert args == () and kwargs == {"manager_name": "epilogue_generator", "x": 2,
+                                     "message": [SYSTEM, {"role": "user", "content": "＜エピローグを生成する＞"}]}, kwargs
+    del sent[:]
+    battle_send(manager_orig, "epilogue_generator", [SYSTEM])
+    send(manager_orig, "conversation_facilitator", [SYSTEM])
+    assert [len(args[1]) for args, _kwargs in sent] == [1, 1], sent
+    # 英語のモジュールの送り口で来たリクエストには英語の札を足す（Request.lang）
+    english_send = ctx.hooks.get("scripts.llm.english.llm_manager:send_request")
+    assert english_send is not None, sorted(ctx.hooks)
+    del sent[:]
+    english_send(manager_orig, "epilogue_generator", [SYSTEM])
+    (args, _kwargs), = sent
+    assert args[1] == [SYSTEM, {"role": "user", "content": "<Generate the epilogue>"}], args
+    # user role の無い4件は send_request だけ。構造なしの送り口では足さない（前に包んでいた範囲のまま）
+    del sent[:]
+    ns_send(manager_orig, "epilogue_generator", [SYSTEM])
+    (args, _kwargs), = sent
+    assert args[1] == [SYSTEM], args
+    # 家族になろうの返事は構造なしの送り口で、プロバイダを問わず末尾へ足す（ローカル・GPT 系も）
+    for modules, local in ((["scripts.llm.llm_request_gemini"], False),
+                           (["scripts.llm.llm_request_openai"], False),
+                           (["scripts.llm.llm_request_claude"], True)):
+        del sent[:]
+        del ctx.lines[:]
+        UR_llm.request_modules = lambda modules=modules: list(modules)
+        UR_llm.is_local_runtime = lambda local=local: local
+        ns_send(manager_orig, FAMILY, family)
+        (args, _kwargs), = sent
+        assert args[1] == family + [{"role": "user", "content": "家族になろう"}], (modules, local, args)
+        assert ctx.lines == ["cloud model override: appended user turn for " + FAMILY], ctx.lines
+    english_ns = ctx.hooks.get("scripts.llm.english.llm_manager:send_request_with_no_structure")
+    assert english_ns is not None, sorted(ctx.hooks)
+    del sent[:]
+    english_ns(manager_orig, FAMILY, family)
+    (args, _kwargs), = sent
+    assert args[1][-1] == {"role": "user", "content": "Let's be family."}, args
+    # 末尾がもう user なら素通し。戦闘の送り口には当てない
+    del sent[:]
+    ns_send(manager_orig, FAMILY, family + [{"role": "user", "content": "u"}])
+    battle_send(manager_orig, FAMILY, family)
+    assert [len(args[1]) for args, _kwargs in sent] == [4, 3], sent
+finally:
+    UR_llm.watch_aliases, UR_llm.request_modules, UR_llm.is_local_runtime = saved
+    UR_llm.reset_requests()
+
+
+# 英語表示では「既定」の印が英語になる（日本語は原文のまま）
+from instantale_modloader import i18n  # noqa: E402
+assert CL.default_effort("claude-opus-5-5") == "medium（既定）" and CL.default_effort("my-claude") == "既定"
+with i18n.override("en"):
+    assert CL.default_effort("claude-opus-5-5") == "medium (default)", CL.default_effort("claude-opus-5-5")
+    assert CL.default_effort("my-claude") == "Default"
 
 print("ok")

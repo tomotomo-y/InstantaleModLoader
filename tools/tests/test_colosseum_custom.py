@@ -45,7 +45,7 @@ def check(name, cond, detail=""):
 
 
 class Facility(object):
-    def __init__(self, name="漆黒斗技場", facility_type="colosseum", config=None,
+    def __init__(self, name="闘技場J161", facility_type="colosseum", config=None,
                  description="石造りの闘技場。"):
         self.id = "161"
         self.name = name
@@ -94,20 +94,36 @@ class FakeUI(object):
         return getattr(self._real, name)
 
 
-class FakeLLM(object):
+def watch_now(ctx, targets, install, **kw):
     """`llm.watch_aliases` の代わり。見張らずに、その場で全部の送り口へ当てる。"""
+    for target in targets:
+        install(target)
+    return []
+
+
+class FakeLLM(object):
+    """MOD から見た `llm`。見張りだけ `watch_now` に替え、ほかは本物（窓口 `on_request` ほか）。"""
 
     def watch_aliases(self, ctx, targets, install, **kw):
-        for target in targets:
-            install(target)
-        return []
+        return watch_now(ctx, targets, install, **kw)
+
+    def __getattr__(self, name):
+        return getattr(ml.llm, name)
 
 
 class FakeCtx(object):
+    _seq = 0
+
     _mod = "334_colosseum_custom"
+    # 窓口に名乗る持ち主の名前（本物は apply() の間フォルダ名を返す）。
+    mod_name = _mod
 
     def __init__(self, out_dir):
         self.out_dir = out_dir
+        # 世代は apply() ごとに違う（本物の `ctx.generation`）。ローダの窓口の包みは世代ごとに1枚なので
+        # （`text_filters.install`）、ここが同じ値だと作り直した ctx に包みが渡らない。
+        FakeCtx._seq += 1
+        self.generation = FakeCtx._seq
         self.hooks = {}
         self.errors = []
         self.logs = []
@@ -158,6 +174,16 @@ DEFEAT_LOG = []
 defeat._write = DEFEAT_LOG.append
 
 
+def apply_now(module, ctx):
+    """`apply()` を通す。送り口の窓口（`llm.on_request`）は登録のときに送り口を包むので、見張りはその場で当てる形に替える。"""
+    plain_watch = ml.llm.watch_aliases
+    ml.llm.watch_aliases = watch_now
+    try:
+        module.apply(ctx)
+    finally:
+        ml.llm.watch_aliases = plain_watch
+
+
 def fresh(app):
     shutil.rmtree(OUT_DIR, ignore_errors=True)
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -169,7 +195,7 @@ def fresh(app):
     defeat.ui = module.ui
     del DEFEAT_LOG[:]
     ctx = FakeCtx(OUT_DIR)
-    module.apply(ctx)
+    apply_now(module, ctx)
     hook = ctx.hooks["__main__:InstantaleApp.add_text"]
     app.add_text = lambda context: hook(App.add_text, app, context)
     return module, ctx, manifest
@@ -364,7 +390,7 @@ module_next.ui = FakeUI(app, ml.ui)
 module_next.llm = FakeLLM()
 module_next.RANK_CAP = 40
 ctx_next = FakeCtx(OUT_DIR)
-module_next.apply(ctx_next)
+apply_now(module_next, ctx_next)
 check("当て直しの後の包みからも窓が見える",
       ctx_next.hooks["scripts.functions:get_enemy_exp_lvl"](enemy_level, "normal", 58) == 41,
       seen)
@@ -375,6 +401,9 @@ ctx_next.hooks["__main__:BattleStartManager.start_battle"](lambda self: None, Ma
 check("閉じた窓は前の世代の包みからも閉じて見える",
       lvl(enemy_level, "normal", 58) == 59 and seen["difficulty"] == 58, seen)
 check("当て直しの後も例外を漏らさない", not ctx_next.errors, ctx_next.errors)
+# 窓口（battles・text_filters ほか）の登録は持ち主ごとに1つで、当て直した世代が持っている。
+# 以降の検査は前の世代の module の設定を変えて見るので、当て直してから続ける（本番は前の世代が用済みになる）。
+module, ctx, manifest = fresh(app)
 module.RANK_CAP = 0
 
 # ---------------------------------------------------------------- 相手の顔ぶれ
@@ -440,6 +469,36 @@ _result, gained = win(app, ctx, text="ほうびとして{}Gを渡された。")
 check("目印の無い文は書き換えない（所持金も触らない）",
       gained == 359 and app.texts[-1] == "ほうびとして359Gを渡された。",
       (gained, app.texts[-1]))
+
+# 英語表示: ゲームは原文を `tr` に通した文を出す。形はローダの `i18n.game_shapes` で作る
+import re as _re                                        # noqa: E402
+import types as _types                                  # noqa: E402
+saved_languages = sys.modules.get("scripts.languages")
+languages = _types.ModuleType("scripts.languages")
+languages.language = "en"
+
+
+def fake_tr(text):
+    found = _re.fullmatch(r"報酬として(\d+)Gを貰った。", text)
+    return "You received {}G as a reward.".format(found.group(1)) if found else text
+
+
+languages.tr = fake_tr
+sys.modules["scripts.languages"] = languages
+try:
+    app.texts = []
+    _result, gained = win(app, ctx, text="You received {}G as a reward.")
+    check("英語の文の額も書き換え、所持金も揃う",
+          gained == 718 and app.texts[-1] == "You received 718G as a reward.", (gained, app.texts[-1]))
+    app.texts = []
+    _result, gained = win(app, ctx, text="You were handed {}G.")
+    check("英語でも形の違う文は書き換えない", gained == 359 and app.texts[-1] == "You were handed 359G.",
+          (gained, app.texts[-1]))
+finally:
+    if saved_languages is None:
+        sys.modules.pop("scripts.languages", None)
+    else:
+        sys.modules["scripts.languages"] = saved_languages
 module.REWARD_SCALE = 1.0
 
 module.REWARD_PER_LEVEL = 0.02       # レベル20 → 1 + 0.02*19 = 1.38
@@ -454,6 +513,11 @@ arena.config["enemy_data"] = {"4": {"data": {"name": "闘士", "rank": 58}}}
 app.texts = []
 _result, gained = win(app, ctx)
 check("相手の格に連動", gained == int(round(359 * 1.58)), gained)
+# 読み込みの後に戦った相手は数の鍵で貯まる（GAME.md §2.11）。試合の直後はこちらを引く。
+arena.config["enemy_data"] = {4: {"data": {"name": "闘士", "rank": 58}}}
+app.texts = []
+_result, gained = win(app, ctx)
+check("相手の格に連動（数の鍵）", gained == int(round(359 * 1.58)), gained)
 module.REWARD_PER_RANK = 0.0
 arena.config["enemy_data"] = {}
 
@@ -603,6 +667,22 @@ hook(lambda self: "checked", battle)
 check("ゲームが戻さなければ控えた値で戻す", app.party.get("player") is app.player, app.party)
 check("手で戻したことは WARN で残る", any("put back by hand" in line for line in DEFEAT_LOG))
 
+
+class BrokenEnd(FakeEnd):
+    """終わり方そのものが落ちる（ゲーム側の例外）。"""
+
+    def execute(self, choice_text):
+        raise RuntimeError("the ending failed")
+
+
+battle = fall_in_arena(BrokenEnd)
+hook(lambda self: "checked", battle)
+check("終わり方が落ちたら敵の一覧を戻す", list(app.current_enemy_dict) == ["黄金の蒐集家"],
+      app.current_enemy_dict)
+check("  → 主人公を預かりから引き上げて一覧へ戻す",
+      app.party.get("player") is app.player and "player" not in app.escaped_member_in_battle,
+      (app.party, app.escaped_member_in_battle))
+
 print("倒れた仲間も連れて戻る")
 
 
@@ -670,6 +750,39 @@ check("預かりに置き去りにしない", "87" not in app.escaped_member_in_
 check("勝った試合でも居場所と体力が戻る",
       jacob.location == "arena" and jacob.current_hp == 1,
       (jacob.location, jacob.current_hp))
+
+
+# 逃げた試合の前の処理で手配度の見張りが投げても、預けた仲間は後の処理で戻す
+# （窓口は前の処理の例外を握り、同じ持ち主の後の処理へ渡る memo が空になる）。
+class BrokenGuard(dict):
+    def __setitem__(self, key, value):
+        raise RuntimeError("broken guard")
+
+
+jacob = Member("ジェイコブ")
+ctx.hooks["__main__:ColosseumMatchStart.execute"](
+    lambda self, choice: None, Manager(app), "申し込む")
+app.in_colosseum_battle = 1
+app.escaped_member_in_battle = {}
+app.party = {"player": app.player, "87": jacob}
+jacob.current_hp = -20
+ctx.hooks["__main__:InstantaleApp.remove_party_member"](game_loses_track, app, "87")
+saved_no_wanted = module.NO_WANTED_ON_ESCAPE
+errors_before = len(ctx.errors)
+module.NO_WANTED_ON_ESCAPE = True
+getattr(sys, module.STATE_STORE_ATTR)["lawful_guard"] = BrokenGuard()
+try:
+    ctx.hooks["__main__:BattleEndManager.end_phase"](lambda self: None, Manager(app))
+finally:
+    module.NO_WANTED_ON_ESCAPE = saved_no_wanted
+    getattr(sys, module.STATE_STORE_ATTR)["lawful_guard"] = None
+check("手配度の見張りが投げても、逃げた試合で倒れた仲間を戻す",
+      app.party.get("87") is jacob and "87" not in app.escaped_member_in_battle,
+      (app.party, app.escaped_member_in_battle))
+check("  → 見張りの失敗は1行残す",
+      ctx.errors[errors_before:] == ["colosseum: cannot arm the lawfulness watch"],
+      ctx.errors[errors_before:])
+del ctx.errors[errors_before:]
 
 print("負けて切り上げても手配されない")
 
@@ -819,6 +932,14 @@ check("釣り合っていれば普通の口上",
       app.texts and "命がいくつあっても" not in app.texts[-1], app.texts)
 check("格の言い換えが入る（58 は歴戦の猛者）",
       app.texts and "歴戦の猛者" in app.texts[-1], app.texts)
+app.texts = []
+with ml.i18n.override("en"):
+    ctx.hooks["__main__:EntryColosseumMatchManager.method"](
+        lambda self: None, Manager(app))
+check("英語では口上も格の言い換えも英語（lang/en.json。TECH.md §5.17）",
+      app.texts == ["Receptionist: \"Your next opponent is a battle-hardened veteran. "
+                    "Just right for testing your skill.\""], app.texts)
+check("格の言い換えは原文で持つ（ログにも原文）", module.rank_word(58) == "歴戦の猛者")
 
 module.ANNOUNCE_RANK = False
 app.texts = []
@@ -828,7 +949,7 @@ check("切れば何も言わない", not app.texts, app.texts)
 module.ANNOUNCE_RANK = True
 
 print("闘技場でない施設・値が読めないとき")
-app.player.location = Facility(name="霧隠れの宿", facility_type="inn", config={})
+app.player.location = Facility(name="宿J255", facility_type="inn", config={})
 app.texts = []
 ctx.hooks["__main__:EntryColosseumMatchManager.method"](
     lambda self: None, Manager(app))
@@ -930,6 +1051,195 @@ check("足した回はログに残る",
       "nonlethal: referee_player_attack_new_new (referee)" in lines
       and "nonlethal: guard_battle_summarizer (summary)" in lines, lines)
 check("例外を漏らさない（描写）", not ctx.errors, ctx.errors)
+
+# ---------------------------------------------------------------- 主人公と同じ名前
+print("相手の名前が主人公や仲間と重ならない")
+arena = Facility(config={"current_phase": 0, "enemy_data": {}})
+app = App(Player(arena))
+app.player.name = "ロラン・ベルク"
+ally = Player(arena)
+ally.name = "リュウ"
+app.party = {"player": app.player, "95": ally}
+module, ctx, manifest = fresh(app)
+
+
+def named(name):
+    def orig(self, enemy_id):
+        return {"type": "normal", "data": {"name": name, "rank": 30}}
+    return ctx.hooks["__main__:ColosseumMatchStart.generate_enemy_data"](orig, Manager(app), "0")
+
+
+check("主人公と同じ名前は改名する",
+      named("ロラン・ベルク")["data"]["name"] == "ロラン・ベルクの名を騙る闘士")
+check("中黒と空白の違いも同じ名前に数える",
+      named("ロラン ベルク")["data"]["name"] != "ロラン ベルク")
+check("仲間と同じ名前も改名する", named("リュウ")["data"]["name"] == "リュウの名を騙る闘士")
+check("重ならない名前はそのまま", named("白金の騎士")["data"]["name"] == "白金の騎士")
+check("改名を記録する", "same name as the party" in io.open(os.path.join(OUT_DIR, module.LOG_BASENAME), encoding="utf-8").read())
+told = generate(ctx, arena, 30)["location"]
+check("生成の頼みに一行の名前を伝える",
+      "闘士の名前に 「ロラン・ベルク」「リュウ」 を使ってはならない" in told.description,
+      told.description)
+check("頼みに足した文は施設に残らない", "闘士の名前に" not in arena.description, arena.description)
+check("足すのは1度だけ", module.with_note(told, "闘士の名前に X", "闘士の名前に") is told)
+
+print("窓口 defeat: ゲームが末尾へ戻した主人公を先頭へ並べ直す")
+app.party = {"95": ally, "player": app.player}
+defeat._state()["removed_player"] = app.player
+defeat._ensure_player_back(app)
+check("主人公が一覧の先頭へ戻る", list(app.party) == ["player", "95"], list(app.party))
+check("並べ直しを記録する", any("moved to the front" in line for line in DEFEAT_LOG), DEFEAT_LOG)
+
+# ---------------------------------------------------------------- 日本語の字（前の版と同じ）
+print("日本語の頼みに足す文は前の版（1.24.0 の英語対応の前）と同じ字")
+#: 前の版の定数の字（`git show` で読んだ前の版の `NONLETHAL_NOTE` / `NONLETHAL_SUMMARY_NOTE` をそのまま写した）。
+OLD_NONLETHAL_NOTE = (
+    "\n\n【闘技場の試合】\n"
+    "これは観客の前で行う闘技場の試合で、殺し合いではない。"
+    "これは描写の言葉づかいだけの指示で、攻撃・ダメージ・効果の判定は普段どおり出すこと。"
+    "試合の決着はゲームが体力で判定する。"
+    "体力が残っている者を描写の中で倒したり、試合を止めたり、決着させたりしない"
+    "（戦闘ログにそう書かれていても、体力が残っていれば試合は続いている）。"
+    "体力が尽きた者も死なず、気を失う・降参する・膝をついて退く・担ぎ出されるなどして試合から退く。"
+    "絶命・惨殺・致命傷・遺体の描写はしない。")
+OLD_NONLETHAL_SUMMARY_NOTE = (
+    "\n\n【闘技場の試合】\n"
+    "これは観客の前で行う闘技場の試合で、殺し合いではない。"
+    "敗れた者も死なず、気を失う・降参する・担ぎ出されるなどして退いた。"
+    "絶命・惨殺・致命傷・遺体の描写はしない。")
+check("審判の一文が前の版と同じ字", module.NONLETHAL_NOTE == OLD_NONLETHAL_NOTE)
+check("要約の一文が前の版と同じ字", module.NONLETHAL_SUMMARY_NOTE == OLD_NONLETHAL_SUMMARY_NOTE)
+check("印は前の版と同じ字", module.NONLETHAL_MARK == "【闘技場の試合】")
+check("既出の闘士の一文が前の版と同じ字",
+      module.variety_note(["黄金の断罪者、アウレリウス", "ヴィオラ"])
+      == "この闘技場には既に 「黄金の断罪者、アウレリウス」「ヴィオラ」 が出場している。"
+         "名前も出自も戦い方もこれらとは重ならない、別の闘士を作ること。")
+check("頭の句は前の版と同じ字", module.note_head(module.VARIETY_NOTE) == module.VARIETY_HEAD == "この闘技場には既に"
+      and module.note_head(module.OWN_NAMES_NOTE) == module.OWN_NAMES_HEAD == "闘士の名前に")
+
+# ---------------------------------------------------------------- 英語表示
+print("英語表示: 審判と要約の英語の頼みには英語の一文を足す")
+arena = Facility(config={"current_phase": 4, "enemy_data": {}})
+app = App(Player(arena))
+module, ctx, manifest = fresh(app)
+module.NONLETHAL_NARRATION = True
+EN_BATTLE_SEND = "scripts.llm.english.llm_manager_battle:send_request"
+EN_MANAGER_SEND = "scripts.llm.english.llm_manager:send_request_with_no_structure"
+check("英語の送り口にも窓口が立つ", EN_BATTLE_SEND in ctx.hooks and EN_MANAGER_SEND in ctx.hooks, sorted(ctx.hooks))
+EN_NOTE = module.t(module.NONLETHAL_TEXT, _lang="en")
+EN_SUMMARY = module.t(module.NONLETHAL_SUMMARY_TEXT, _lang="en")
+EN_MARK = module.t(module.NONLETHAL_MARK, _lang="en")
+
+
+def en_ask():
+    """英語の審判の頼みの実物の形（英語表示の実機の記録の見出し）。"""
+    return [{"role": "system", "content": "You are the referee."},
+            {"role": "user", "content": "【Overall Instructions】\n...\n【Combat Log So Far】\nThe blade falls."}]
+
+
+check("英語の一文は英語の印で始まり、日本語を含まない",
+      EN_NOTE.startswith(EN_MARK + "\n") and EN_SUMMARY.startswith(EN_MARK + "\n")
+      and EN_MARK == "【Colosseum Match】"
+      and not any("぀" <= ch <= "ヿ" for ch in EN_NOTE + EN_SUMMARY), (EN_NOTE, EN_SUMMARY))
+app.in_battle = app.in_colosseum_battle = 1
+got = sent(ctx.hooks[EN_BATTLE_SEND], "referee_player_attack_new_new", en_ask())
+check("英語の審判の最後の user に、空行で区切って英語の一文を足す",
+      got[-1]["content"] == en_ask()[-1]["content"] + "\n\n" + EN_NOTE, got[-1]["content"])
+check("英語の頼みに日本語の一文は足さない", module.NONLETHAL_MARK not in got[-1]["content"])
+check("英語の印があれば二重に足さない", sent(ctx.hooks[EN_BATTLE_SEND], "referee_npc", got) is got)
+# 英語表示の試合の締めは、日本語用の関数のプロンプトを英語の送り口で送る（151_ が貸す）。
+ja_body = [{"role": "user", "content": "【戦闘のログ】\nAll enemies defeated.\n"}]
+escaped = sent(ctx.hooks[EN_MANAGER_SEND], "guard_battle_summarizer", ja_body)
+check("英語の送り口の締めには英語の一文を足す（本文が日本語の関数の物でも）",
+      escaped[-1]["content"] == ja_body[-1]["content"] + "\n\n" + EN_SUMMARY, escaped[-1]["content"])
+same = sent(ctx.hooks["scripts.llm.llm_manager_battle:send_request"], "referee_player_attack_new_new", ask())
+check("日本語の送り口は前と同じ日本語の一文", same[-1]["content"] == "手" + OLD_NONLETHAL_NOTE, same[-1]["content"])
+app.in_colosseum_battle = 0
+check("英語でも闘技場の外の審判には足さない",
+      sent(ctx.hooks[EN_BATTLE_SEND], "referee_player_attack_new_new", en_ask())[-1]["content"]
+      == en_ask()[-1]["content"])
+check("例外を漏らさない（英語の描写）", not ctx.errors, ctx.errors)
+
+print("英語表示: 相手を作る頼みに足す文と改名は英語")
+CATALOG_PATH = os.path.join(RUNTIME_DIR, "mods", "331_facility_investment", "catalog.py")
+_spec = importlib.util.spec_from_file_location("facility_investment_catalog_for_334", CATALOG_PATH)
+catalog331 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(catalog331)
+for lang in ("ja", "en"):
+    names = ["Morvane the Hollow Maw", "黄金の断罪者、アウレリウス"]
+    check("331 と同じ一文（{}）".format(lang),
+          module.variety_note(names, lang) == catalog331.arena_variety_note(names, lang),
+          (module.variety_note(names, lang), catalog331.arena_variety_note(names, lang)))
+    check("331 と同じ頭の句（{}）".format(lang),
+          module.note_head(module.VARIETY_NOTE, lang) == catalog331.arena_variety_head(lang))
+check("英語の一文",
+      module.variety_note(["Morvane the Hollow Maw", "Ghast"], "en")
+      == 'This colosseum has already featured "Morvane the Hollow Maw", "Ghast". '
+         "Create a different fighter whose name, origin, and fighting style overlap with none of them.",
+      module.variety_note(["Morvane the Hollow Maw", "Ghast"], "en"))
+arena = Facility(name="The Maw", config={"current_phase": 2, "enemy_data": {
+    "1": {"data": {"name": "Morvane the Hollow Maw", "rank": 30}}}},
+    description="Crowspire's greatest entertainment is its pit.")
+app = App(Player(arena))
+app.player.name = "Veyra Ashgrove"
+app.party = {"player": app.player}
+module, ctx, manifest = fresh(app)
+with ml.i18n.override("en"):
+    told = generate(ctx, arena, 44)["location"].description
+    renamed = named("Veyra Ashgrove")["data"]["name"]
+check("英語のプロンプトには英語の一文を足す",
+      told == "Crowspire's greatest entertainment is its pit.\n"
+              'This colosseum has already featured "Morvane the Hollow Maw". '
+              "Create a different fighter whose name, origin, and fighting style overlap with none of them.\n"
+              'The fighter must not be named "Veyra Ashgrove" (these are the names of the challenger\'s party).',
+      told)
+check("英語の世界では改名も英語（施設に保存される名前）", renamed == "The False Veyra Ashgrove", renamed)
+with ml.i18n.override("en"):
+    varied = module.vary_location(arena, ["Morvane the Hollow Maw"], "en")
+    check("英語の一文が入っていれば二重に足さない（331 が先に足した形）",
+          module.vary_location(varied, ["Ghast"], "en") is varied)
+check("日本語の一文は英語の一文の印にならない（言語ごとに見分ける）",
+      module.vary_location(varied, ["Ghast"], "ja") is not varied)
+
+print("英語表示: 151_ が足した英語の関数と日本語用の関数の両方を包んでも、組み直しは1回")
+_fake_modules = {}
+for _name, _fn in (("scripts.llm.llm_manager", lambda *a, **k: None),
+                   ("scripts.llm.english.llm_manager", lambda *a, **k: None)):
+    _module = sys.modules.get(_name)
+    _fake_modules[_name] = _module
+    _new = _types.ModuleType(_name)
+    _new.colosseum_enemy_generator = _fn
+    _new.colosseum_battle_summarizer = _fn
+    sys.modules[_name] = _new
+try:
+    arena = Facility(config={"current_phase": 0, "enemy_data": {}})
+    app = App(Player(arena))
+    module, ctx, manifest = fresh(app)
+    EN_GEN = "scripts.llm.english.llm_manager:colosseum_enemy_generator"
+    check("英語の関数も包む", EN_GEN in ctx.hooks
+          and "scripts.llm.english.llm_manager:colosseum_battle_summarizer" in ctx.hooks, sorted(ctx.hooks))
+    module.RANK_START_SCALE = 0.5
+    getattr(sys, module.STATE_STORE_ATTR)["window"] = None     # 前の節で開いた試合の窓（sys に残る）を閉じる
+    seen = {}
+
+    def game_generator(location=None, area=None, world=None, npc_difficulty_level=None):
+        seen.update(location=location, difficulty=npc_difficulty_level)
+        return {"data": {"name": "闘士", "rank": npc_difficulty_level}}
+
+    def lent_generator(*args, **kwargs):
+        """151_ の関数の形: 日本語用の（包まれた）関数を呼ぶ。"""
+        return ctx.hooks["scripts.llm.llm_manager:colosseum_enemy_generator"](game_generator, *args, **kwargs)
+
+    ctx.hooks[EN_GEN](lent_generator, arena, {"name": "街"}, {"name": "世界"}, 30)
+    check("格の組み直しは1回（30 の半分の 15）", seen["difficulty"] == 15, seen)
+    module.RANK_START_SCALE = 1.0
+    check("例外を漏らさない（二重の包み）", not ctx.errors, ctx.errors)
+finally:
+    for _name, _module in _fake_modules.items():
+        if _module is None:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _module
 
 if failures:
     print("FAILED: " + ", ".join(failures))

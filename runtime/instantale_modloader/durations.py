@@ -36,10 +36,26 @@ MOD ごとに `elapse_days` を包むのをやめ、ローダが1枚だけ包ん
 その注入で適用されなかった MOD（切った・apply に失敗した）のぶんは、
 ローダの `boot()` が最後に `forget` で外す。`unload()` は全部外す。
 """
+import re
 import sys
 
-from . import gates, log_exc
+from . import _kinds, arrivals, frames, gates, i18n, log_exc, state
 
+#: 街を移ったときにゲームが `life_log` へ書く記録（exe の定数。徒歩 3ヵ月・馬車 14日間に決め打ち）。
+#: 日数の範囲（`day_start` / `day_end`）は実際の値で入るので、文だけを範囲に合わせる（VERIFICATION.md §3.126）。
+#: 直近の記録は街を移るたびに見直すので、直した後の「13ヵ月」「114日間」の中に当たらないよう、数字の直後は除く。
+TRAVEL_RECORD_MARK = "<旅の記録>"
+TRAVEL_RECORD_DAYS = re.compile(r"(?<!\d)(3ヵ月|14日間)(の時間をかけて)")
+TRAVEL_RECORD_LOOK_BACK = 4
+TRAVEL_RECORD_OWNER = "(durations)"
+
+#: 旅の記録の文のゲームの正規表現の訳の表（`pattern_dict`）の原文と、文の中の日数の言い方を訳の表で引く原文。
+#: 日本語表示でない世界の記録は `i18n.game_patterns` でその言語の形を見分け、日数の言い方を
+#: `i18n.game_translations` の「Nヵ月」「N日」の訳で書き替える（TECH.md §3.3.3）。
+TRAVEL_RECORD_FORMS = (
+    (r"<旅の記録>(.+)は徒歩で、3ヵ月の時間をかけて「(.+)」から「(.+)」へと移動した。", "3ヵ月"),
+    (r"<旅の記録>(.+)は馬車を利用し、14日間の時間をかけて「(.+)」から「(.+)」へと移動した。", "14日"),
+)
 
 #: 関所を立てた行を最後に書いた中身。同じなら繰り返さない。
 #: 関所は boot ごとに立て直すので、遅れて当て直す boot のたびに同じ行が並んでいた。
@@ -87,14 +103,9 @@ INN_STAY_AGE_BONUS = ((50, 3), (40, 2), (30, 1))
 
 _ATTR = "_instantale_durations"
 
-
-def _registry():
-    """`{種類: (持ち主, 関数)}`。`sys` に置いて注入し直しをまたぐ。"""
-    found = getattr(sys, _ATTR, None)
-    if not isinstance(found, dict):
-        found = {}
-        setattr(sys, _ATTR, found)
-    return found
+#: `{種類: (持ち主, 関数)}` の登録簿（`_kinds`。`combat` / `equipment` と同じ形）。
+_by_kind = _kinds.KindRegistry(_ATTR, "durations")
+_registry = _by_kind.table
 
 
 def declare(kind, fn, owner="", write=None):
@@ -103,16 +114,7 @@ def declare(kind, fn, owner="", write=None):
     `fn(app)` は答えの辞書か、**「ゲームのままでよい」なら None** を返す
     （None のときはここの既定へ落ちる）。
     """
-    if not callable(fn):
-        raise TypeError("declare() needs a callable, got {!r}".format(type(fn)))
-    registry = _registry()
-    previous = registry.get(str(kind))
-    registry[str(kind)] = (str(owner or ""), fn)
-    before = previous[0] if previous else None
-    if write and before and before != str(owner or ""):
-        write("durations: {!r} is now decided by {!r} (was {!r})".format(
-            kind, owner, before))
-    return before
+    return _by_kind.declare(kind, fn, owner, write)
 
 
 #: `forget(owner)` のときに一緒に呼ぶ片付け。`prices` が自分のぶんを足す。
@@ -132,12 +134,11 @@ def forget(owner, write=None):
 
     日数送りの望み（`claim_days`）も、`on_forget` で足された片付けも一緒に外す。
     """
-    registry = _registry()
-    gone = [kind for kind, (who, _fn) in registry.items() if who == str(owner)]
-    for kind in gone:
-        registry.pop(kind, None)
+    gone = _by_kind.drop(owner)
     if _claims().pop(str(owner), None) is not None:
         gone.append("days")
+    if _quest_travels().pop(str(owner), None) is not None:
+        gone.append("quest_travel")
     for cleaner in list(_CLEANERS):
         try:
             gone.extend(cleaner(str(owner)) or [])
@@ -154,15 +155,14 @@ def owners():
     ローダの `boot()` が、今回適用されなかった MOD のぶんを `forget` するのに使う
     （登録簿は注入をまたいで残るので、切った MOD の旧い関数に聞き続けないように）。
     """
-    names = {who for who, _fn in _registry().values()}
+    names = _by_kind.owners()
     names.update(_claims())
+    names.update(_quest_travels())
     return sorted(names)
 
 
-def source_of(kind):
-    """その種類を決めている MOD の名前。誰も置いていなければ `""`（ゲームの式）。"""
-    entry = _registry().get(str(kind))
-    return entry[0] if entry else ""
+#: その種類を決めている MOD の名前。誰も置いていなければ `""`（ゲームの式）。
+source_of = _by_kind.source_of
 
 
 def ask(kind, app, write=None, **context):
@@ -327,6 +327,47 @@ def training_days(app, activity, write=None):
 
 
 # --------------------------------------------------------------------------
+# 片付けるとそのまま移動する依頼
+# --------------------------------------------------------------------------
+# 道中の依頼（`307_` / `325_`）は、片付けた後で別の土地へ移動し、そこで日数が進む。
+# 依頼の後に日数を進める MOD は、そういう依頼に日数を重ねないよう、ここに聞く。
+_QUEST_TRAVEL_ATTR = "_instantale_durations_quest_travels"
+
+
+def _quest_travels():
+    """`{持ち主: fn}`。`sys` に置いて注入し直しをまたぐ。
+
+    `_kinds.OwnerRegistry` にしないのは、鍵が `str(owner)` で None の持ち主が `"None"` になるため
+    （あちらは `str(owner or "")`）。
+    """
+    return state.process_store(_QUEST_TRAVEL_ATTR, {})
+
+
+def declare_quest_travel(owner, fn):
+    """片付けると移動する依頼かを答える関数を置く。同じ持ち主の登録は差し替える。
+
+    `fn(app, quest_id)` は真偽を返す。依頼が片付く前（`QuestEndManager.execute` の前）に呼ばれる。
+    `quest_id` は読めなければ None。
+    """
+    if not callable(fn):
+        raise TypeError("declare_quest_travel() needs a callable, got {!r}".format(type(fn)))
+    _quest_travels()[str(owner)] = fn
+
+
+def quest_travels(app, quest_id, write=None):
+    """この依頼を片付けると移動するか。誰も置いていなければ False。例外は握って WARN を残す。"""
+    for owner, fn in list(_quest_travels().items()):
+        try:
+            if fn(app, quest_id):
+                return True
+        except Exception as exc:
+            if write:
+                write("WARN durations: the quest travel check of {!r} raised {}: {}".format(
+                    owner, type(exc).__name__, exc))
+    return False
+
+
+# --------------------------------------------------------------------------
 # 日数送り（`elapse_days`）の関所
 # --------------------------------------------------------------------------
 # 期間の**値**は上の窓口で決まるが、それをゲームへ当てる（`elapse_days` に渡る
@@ -408,17 +449,12 @@ def _measure(call):
         except (TypeError, ValueError):
             pass
     granted = call.granted
-    number = isinstance(granted, (int, float)) and not isinstance(granted, bool)
-    call.moved = max(0, int(granted)) if number else 0
+    call.moved = max(0, int(granted)) if frames.is_number(granted) else 0
 
 
 def _claims():
     """`{持ち主: {"wish", "note", "write", "seq"}}`。`sys` に置いて注入し直しをまたぐ。"""
-    found = getattr(sys, _CLAIMS_ATTR, None)
-    if not isinstance(found, dict):
-        found = {}
-        setattr(sys, _CLAIMS_ATTR, found)
-    return found
+    return state.process_store(_CLAIMS_ATTR, {})
 
 
 def claim_days(owner, wish, note=None, write=None):
@@ -548,6 +584,87 @@ def gate():
     return done if isinstance(done, dict) else None
 
 
+def days_wording(days):
+    """ゲームの文の書き方に合わせた日数。30日の倍数は「Nヵ月」、ほかは「N日間」。"""
+    return "{}ヵ月".format(days // 30) if days % 30 == 0 else "{}日間".format(days)
+
+
+def _wording_key(days):
+    """日数の言い方を訳の表で引く原文（30日の倍数は「Nヵ月」、ほかは「N日」）。"""
+    return "{}ヵ月".format(days // 30) if days % 30 == 0 else "{}日".format(days)
+
+
+def _translated_record(content, days, lang):
+    """言語 `lang` の旅の記録の文を、日数 `days` の言い方に書き替えた文。旅の記録でない・書き替えられないなら None。
+
+    `content` が日本語の原文の形なら、先にゲームの訳の表でその言語の文にしてから書き替える
+    （日数を書き替えた日本語の文はゲームの訳の表に当たらず、日本語のまま画面に出るため）。
+    ゲームは記録の末尾に改行を付けて書くので、改行を除いた本文で見分け、直した文に付け戻す
+    （前の版は改行ごと `fullmatch` に掛けて外れ、英語の世界の記録を1件も直していなかった。VERIFICATION.md §3.152）。
+    """
+    body = content.rstrip("\r\n")
+    tail = content[len(body):]
+    for pattern, phrase in TRAVEL_RECORD_FORMS:
+        regexes = i18n.game_patterns(pattern)
+        if regexes[0].fullmatch(body):
+            text = i18n.game_translations(body).get(lang)
+        elif any(regex.fullmatch(body) for regex in regexes[1:]):
+            text = body
+        else:
+            continue
+        old = i18n.game_translations(phrase).get(lang)
+        new = i18n.game_translations(_wording_key(days)).get(lang)
+        if not text or not old or not new:
+            return None
+        place = re.compile(r"(?<!\d)" + re.escape(old) + r"(?!\d)")
+        changed, count = place.subn(lambda _m: new, text, count=1)
+        return changed + tail if count else None
+    return None
+
+
+def correct_travel_records(app, write=None):
+    """主人公と仲間の新しい旅の記録の文を、記録の日数の範囲に合わせる。直した件数を返す。
+
+    日本語表示でない世界では、その言語の記録の文（`TRAVEL_RECORD_FORMS` のゲームの訳）も直す。
+    """
+    party = getattr(app, "party", None)
+    members = list(party.values()) if isinstance(party, dict) else []
+    player = getattr(app, "player", None)
+    if player is not None and not any(member is player for member in members):
+        members.append(player)
+    lang = i18n.locale()
+    fixed = 0
+    for member in members:
+        logs = getattr(member, "life_log", None)
+        if not isinstance(logs, list):
+            continue
+        for entry in logs[-TRAVEL_RECORD_LOOK_BACK:]:
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if not isinstance(content, str):
+                continue
+            japanese = TRAVEL_RECORD_MARK in content
+            if not japanese and lang == i18n.SOURCE_LANG:
+                continue
+            start, end = entry.get("day_start"), entry.get("day_end")
+            if not isinstance(start, int) or not isinstance(end, int) or end <= start:
+                continue
+            wording = days_wording(end - start)
+            changed = content
+            if japanese:
+                changed = TRAVEL_RECORD_DAYS.sub(lambda m: wording + m.group(2), content)
+            if lang != i18n.SOURCE_LANG and (changed != content or not japanese):
+                translated = _translated_record(content, end - start, lang)
+                if translated is not None:
+                    changed = translated
+                    wording = i18n.game_translations(_wording_key(end - start)).get(lang) or wording
+            if changed != content:
+                entry["content"] = changed
+                fixed += 1
+    if fixed and write:
+        write("durations: {} travel record(s) now say {}".format(fixed, wording))
+    return fixed
+
+
 def install(ctx, write=None):
     """日数送りの関所を立てる。包んだ対象の名前を返す。
 
@@ -580,8 +697,7 @@ def install(ctx, write=None):
         def invoke():
             granted = days
             try:
-                if _claims() and isinstance(days, (int, float)) \
-                        and not isinstance(days, bool) and int(days) > 0:
+                if _claims() and frames.is_number(days) and int(days) > 0:
                     granted = resolve_days(self, int(days), write=write)
             except Exception:
                 log_exc("durations: cannot decide the days")
@@ -596,6 +712,11 @@ def install(ctx, write=None):
 
     ctx.wrap(DAYS_TARGET, required=False)(elapse_days)
     setattr(sys, _GATE_ATTR, {"generation": generation, "targets": [DAYS_TARGET]})
+
+    def travel_records(call):
+        correct_travel_records(call.app, write)
+
+    arrivals.on(TRAVEL_RECORD_OWNER, ctx, (arrivals.AREA,), after=travel_records, write=write)
     global _gate_written
     if write and _gate_written != DAYS_TARGET:
         _gate_written = DAYS_TARGET

@@ -5,11 +5,17 @@
 街の案内文は `321_area_chronicle` が実行中だけ書き換えるので、実行時の `Area.descriptions` ではなく
 セーブの辞書の素の文を読む（VERIFICATION.md §3.98「元の案内文を読む」）。
 """
+from instantale_modloader import frames, i18n, prompts
+
 from . import rules
 
 TOWN_SIZES = ("village", "town", "city")
-OVERVIEW_LIMIT = 6000
-LIFE_LOG_LIMIT = 4000
+#: 材料の上限（字）。None は切らない（版8。窓に収まる根拠は VERIFICATION.md §3.95）。
+#: 世界の設定・経歴はゲームの欄、人生の記録はゲームがまとめ直すので伸びすぎない。
+#: 功績だけは全部の街をつなぐうえ依頼ごとに増え続けるので、新しい方を残して切る。
+OVERVIEW_LIMIT = None
+PROFILE_LIMIT = None
+LIFE_LOG_LIMIT = None
 ACHIEVEMENT_LIMIT = 3000
 RECENT_EVENTS = 5
 
@@ -91,7 +97,9 @@ TREND_SYSTEM = """あなたはこの世界の情勢を動かす語り手です�
 #: 世界の生成（`create_world_overview`）の頼みに足す段。【注意】の前に入れる（無ければ末尾）。
 #: 地理の説明（`structure_description`）と拠点の概要文（`settlement_overview` → 街の案内文）に書かせる。
 #: 世界の概要には書かせない（`145_fix_world_overview` が入力どおりの文に差し替えるため）。
-WORLD_ORGANIZATIONS = """【勢力】
+#: 段は足す先のプロンプトの言語の文にする（`lang/<言語>.json`。表に無い言語は英語。TECH.md §5.17）。
+#: 1行目が見出しで、足し済みかの印にもする。
+WORLD_ORGANIZATIONS = i18n.mark("""【勢力】
 - この世界の世界観に沿った組織を2〜4つ設ける。数は世界観に合わせて決める
 - 組織とは、国・教団・企業・結社・一族など、固有の名前を持つ一つのまとまり。同じ仕事や身分の人々をまとめた呼び名（〜屋・〜業者など）は組織にしない
 - 冒険者（またはそれに当たる人々）とそのギルド・組合は組織にしない。ギルドに組織のような名前を付けない
@@ -99,18 +107,35 @@ WORLD_ORGANIZATIONS = """【勢力】
 - 手順2の地理の説明（structure_description）の後半に、各組織の名前・性格・力の及ぶ地域・組織どうしの関係（対立・協力・緊張など）を書く
 - 各エリアの拠点の概要文に、その拠点で力を持つ組織の名前を書く。どの組織にも属さない拠点があってもよい
 - 組織はこの世界の住人が知っている存在として書く
-"""
+""")
+#: 世界の生成の頼みの、足す先の目印（日本語）。ほかの言語の形はローダが地図から引き直す（`prompts.candidates`。TECH.md §5.18）。
+STRUCTURE_HEAD = "【構造のルール】"
 NOTICE_HEAD = "【注意】"
+WORLD_MANAGER = "create_world_overview"
 
 
-def with_world_organizations(text):
-    """世界の生成の頼み文に【勢力】の段を足した文。足す先が無ければ None。足し済みなら None。"""
-    if not isinstance(text, str) or "【構造のルール】" not in text or "【勢力】" in text:
+def heads_in(marker, lang):
+    """目印 `marker` を言語 `lang` のプロンプトで探す形（探す順）。日本語は目印そのものだけ（前の版と同じ）。"""
+    if not lang or lang == "ja":
+        return [marker]
+    return prompts.candidates(marker, lang, WORLD_MANAGER, exact=True)
+
+
+def with_world_organizations(text, lang="ja"):
+    """世界の生成の頼み文に【勢力】の段を足した文。足す先が無ければ None。足し済みなら None。
+
+    `lang` は頼み文の言語。段と目印をその言語の形で引く（前の版は日本語の目印だけで、英語の頼みには足さなかった）。
+    """
+    if not isinstance(text, str) or not any(head in text for head in heads_in(STRUCTURE_HEAD, lang)):
         return None
-    at = text.find(NOTICE_HEAD)
-    if at < 0:
-        return text.rstrip() + "\n\n" + WORLD_ORGANIZATIONS
-    return text[:at] + WORLD_ORGANIZATIONS + "\n" + text[at:]
+    block = rules.prompt_text(WORLD_ORGANIZATIONS, lang or "ja")
+    if block.split("\n", 1)[0] in text:
+        return None
+    found = [at for at in (text.find(head) for head in heads_in(NOTICE_HEAD, lang)) if at >= 0]
+    if not found:
+        return text.rstrip() + "\n\n" + block
+    at = found[0]
+    return text[:at] + block + "\n" + text[at:]
 
 
 def towns_of(save_data_dict):
@@ -134,14 +159,13 @@ def world_data_of(save_data_dict):
     return data if isinstance(data, dict) else {}
 
 
-def _cut(text, limit):
-    text = str(text or "").strip()
-    return text if len(text) <= limit else text[:limit] + "…"
+#: strip して limit 字で切り「…」を付ける（ローダの `frames.short`。limit が None なら切らない）。
+_cut = frames.short
 
 
 def _tail(text, limit):
     text = str(text or "").strip()
-    return text if len(text) <= limit else "…" + text[-limit:]
+    return text if limit is None or len(text) <= limit else "…" + text[-limit:]
 
 
 def extract_material(save_data_dict):
@@ -162,8 +186,17 @@ def extract_material(save_data_dict):
     return "\n".join(lines)
 
 
+#: 抽出のプロンプトの根拠の長さ（`EXTRACT_SYSTEM` の中の言い方）。英語の材料では日本語の1字がおよそ2.5字に当たる見積もりで
+#: 長さだけを替える（プロンプトの文は日本語のまま。TECH.md §5.3）。表に無い言語は英語の値（`rules.prompt_pick`。
+#: 前の版は日本語の値だった）。
+EVIDENCE_LENGTH = "10〜60字"
+EVIDENCE_LENGTHS = {"ja": EVIDENCE_LENGTH, "en": "25〜150字"}
+
+
 def extract_messages(material):
-    return [{"role": "system", "content": EXTRACT_SYSTEM},
+    length = rules.prompt_pick(EVIDENCE_LENGTHS)
+    system = EXTRACT_SYSTEM if length == EVIDENCE_LENGTH else EXTRACT_SYSTEM.replace(EVIDENCE_LENGTH, length)
+    return [{"role": "system", "content": system},
             {"role": "user", "content": material}]
 
 
@@ -201,7 +234,7 @@ def standing_material(save_data_dict, ledger, *, player_name, profile, lawfulnes
     world = world_data_of(save_data_dict)
     lines = ["【世界の設定】", _cut(world.get("overview"), OVERVIEW_LIMIT), "",
              factions_block(ledger, towns), "",
-             "【主人公】{}".format(player_name), _cut(profile, 1500) or "（経歴の記述なし）"]
+             "【主人公】{}".format(player_name), _cut(profile, PROFILE_LIMIT) or "（経歴の記述なし）"]
     wanted = ["- {}: {}".format(names[t], v) for t, v in sorted(lawfulness.items())
               if t in names and isinstance(v, (int, float)) and v < 0]
     lines += ["", "【手配度が 0 未満の街】"] + (wanted or ["なし"])
@@ -227,7 +260,7 @@ def adjust_material(save_data_dict, ledger, baseline, records, *, player_name, p
     world = world_data_of(save_data_dict)
     lines = ["【世界の設定】", _cut(world.get("overview"), OVERVIEW_LIMIT), "",
              factions_block(ledger, towns), "",
-             "【主人公】{}".format(player_name), _cut(profile, 1500) or "（経歴の記述なし）", ""]
+             "【主人公】{}".format(player_name), _cut(profile, PROFILE_LIMIT) or "（経歴の記述なし）", ""]
     for faction in ledger.get("factions") or []:
         score, facts = baseline.get(faction["id"], (0, {}))
         held = [t for t, row in (ledger.get("towns") or {}).items() if row.get("faction") == faction["id"]]
@@ -277,7 +310,7 @@ open: faction が別の勢力のときだけ、その勢力の者だと周りに
 - 反感や不満が書かれていなければ dissenter にしない
 - dissenter の反感は、その街の勢力そのもの、またはその勢力の役人・教え・やり方・要求に向いたもの（態度や行いに表れていればよい）。【勢力】のどれでもない組織や個人への恨みは数えない
 - 一覧のすべての住人について1つずつ書く"""
-PERSON_PROFILE_LIMIT = 400
+PERSON_PROFILE_LIMIT = None
 
 
 def home_of(save_data_dict, npc_id):
@@ -365,7 +398,8 @@ def trend_material(save_data_dict, ledger, *, incidents, standings):
     world = world_data_of(save_data_dict)
     lines = ["【世界の設定】", _cut(world.get("overview"), OVERVIEW_LIMIT), "",
              factions_block(ledger, towns)]
-    recent = [event.get("rumor") for event in (ledger.get("events") or [])[-RECENT_EVENTS:]
+    # 噂は台帳に全文で書いてある。頼みに入れるときだけ切る（`rules.rumor_for_prompt`）
+    recent = [rules.rumor_for_prompt(event.get("rumor")) for event in (ledger.get("events") or [])[-RECENT_EVENTS:]
               if event.get("rumor")]
     lines += ["", "【これまでの情勢（古い順）】"] + (["- " + r for r in recent] or ["なし"])
     lines += ["", "【前回からの街の出来事】"] + (incidents or ["なし"])

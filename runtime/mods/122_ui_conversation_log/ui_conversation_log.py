@@ -94,8 +94,13 @@ import json
 import sys
 import weakref
 
-from instantale_modloader import frames, ui
+# `hud` は MOD の中で HUD の部品を指す名前に使っているので、窓口は hud_window の名で引く。
+from instantale_modloader import frames, i18n, loads, panels, ui
+from instantale_modloader import hud as hud_window
 from instantale_modloader.state import world_filename, world_key
+
+#: 画面の文の訳（`lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
 
 # ---------------------------------------------------------------- 設定
 # ここの定数は `mod.json` の "settings" と対で持つ（既定値が2箇所にある。
@@ -143,7 +148,13 @@ FONT_SCALE = 1.0
 # ボタンの文字（絵柄に「文字」を選んだときだけ使う）。
 LABEL_OPEN = "記録"
 
+#: 訳を引く原文（`LABEL_OPEN` の既定と同じ文字列）。設定の値がこの形のときだけ引く。
+DEFAULT_LABEL_OPEN_TEXT = i18n.mark("記録")
+
 # ---------------------------------------------------------------- 実装
+# `out/conversation_log.log` に出す診断。
+# 本文そのものは `state/` の側に残るので、
+# こちらは「どこへ置いたか」「拾えたか」だけ。
 LOG_BASENAME = "conversation_log.log"
 
 # 世界ごとの控えを置くフォルダ（`state/` の下）。
@@ -182,7 +193,7 @@ MAX_UP = 6
 RESETTLE_DELAY = 0.35
 
 # 読む窓の見た目。
-VIEW_TITLE = "会話ログ"
+VIEW_TITLE = i18n.mark("会話ログ")
 VIEW_SIZE_HINT = (0.86, 0.86)
 VIEW_PAD = 12
 VIEW_BG = (0.06, 0.06, 0.08, 0.96)
@@ -194,7 +205,7 @@ VIEW_LINE_HEIGHT = 1.5
 VIEW_BORDER_WIDTH = 1.5
 VIEW_BORDER_ALPHA = 0.8
 VIEW_CLOSE = "×"
-VIEW_EMPTY = "まだ記録がありません。"
+VIEW_EMPTY = i18n.mark("まだ記録がありません。")
 
 # Label 1枚に入れる文字数の上限と、その間隔（px）。
 # 1枚に全部入れない（`view_blocks` の説明。
@@ -205,10 +216,6 @@ VIEW_GAP = 8
 # 窓を開くときに組む文字数の上限。
 # あふれるのは古いほう。
 VIEW_MAX_CHARS = 200000
-
-# `out/conversation_log.log` に出す診断。
-# 本文そのものは `state/` の側に残るので、
-# こちらは「どこへ置いたか」「拾えたか」だけ。
 
 # `113_ui_text_expand` が HUD に控えているボタン。
 # 名指しで引くのはここだけで、見つからなければ
@@ -280,7 +287,14 @@ def view_blocks(entries):
             current = block if not current else current + "\n\n" + block
     if current:
         chunks.append(current)
-    return chunks or [VIEW_EMPTY]
+    return chunks or [t(VIEW_EMPTY)]
+
+
+def open_label():
+    """文字のボタンに出す字。既定のままなら画面の言語で引き、手で書いた字は書いたまま出す。"""
+    if LABEL_OPEN == DEFAULT_LABEL_OPEN_TEXT:
+        return t(DEFAULT_LABEL_OPEN_TEXT)
+    return LABEL_OPEN
 
 
 def apply(ctx):
@@ -295,12 +309,22 @@ def apply(ctx):
         store = {
             "buckets": {},    # 世界名 -> 控えた本文（新しいものが後ろ）
             "lines": {},      # 世界名 -> ファイルに在る行数（畳み直しの判断に使う）
-            "view": None,     # 開いている窓（Kivy のウィジェット一式）
+            "view": None,     # 開いている窓（ModalView。`panels.Toggle` が持つ）
+            "opened": None,   # 開いている窓の中の部品（本文の列・ScrollView・世界）
             "world": None,    # 直前に本文を控えた世界（窓に出す相手）
             "hud": None,
             "anchor": None,
         }
         setattr(sys, STATE_STORE_ATTR, store)
+    if isinstance(store.get("view"), dict):
+        # 窓を部品ごと辞書に包んで "view" に置いていた前の注入の控え。窓と部品に分け直す。
+        store["opened"] = store["view"]
+        store["view"] = store["opened"].get("view")
+    # この注入が結んだ手の印。`store` は注入をまたいで残るので印にならない。
+    # 塗り直し（本文の1文字ごと）のたびに結び直さず、前の注入の手だけを付け替えるのに使う。
+    injection = object()
+    # 窓口（`loads` / `hud`）に名乗る持ち主の名前。
+    owner = ctx.mod_name or "122_ui_conversation_log"
     note = ctx.logger(LOG_BASENAME)
     warn_once = ctx.warner("conversation log")
 
@@ -515,7 +539,7 @@ def apply(ctx):
     def make_button(hud, label):
         """ボタンを1枚作る（背景消し・フォント写し・大きさはローダの作法）。"""
         button = ui.make_icon_button(
-            text="" if ICON != AS_TEXT else LABEL_OPEN,
+            text="" if ICON != AS_TEXT else open_label(),
             size=BUTTON_SIZE, square=(ICON != AS_TEXT),
             font_name=frames.text_of(label, "font_name"),
             pos_hint=(dict(CORNERS.get(BUTTON_CORNER, {}))
@@ -567,6 +591,9 @@ def apply(ctx):
         注入し直したときは前の手を外してから結ぶ。
         """
         previous = frames.attr(other, FOLLOW_ATTR, None)
+        if (getattr(previous, "log_injection", None) is injection
+                and getattr(previous, "log_button", None) is button):
+            return            # この注入がこのボタンのために結んだ手が付いたまま
         if previous is not None:
             try:
                 other.unbind(pos=previous, size=previous)
@@ -577,6 +604,8 @@ def apply(ctx):
             guarded(lambda: (match_size(button, other),
                              place_beside(button, other),
                              paint_icon(button)))
+        moved.log_injection = injection
+        moved.log_button = button
 
         try:
             other.bind(pos=moved, size=moved)
@@ -661,22 +690,27 @@ def apply(ctx):
 
         # 押下先の付け替え。
         # 注入し直したとき、古い注入の窓を開き続けないため。
+        # 塗り直しは本文の1文字ごとに来るので、この注入がこの HUD 用に結んだ手が付いたままなら結び直さない。
         previous = frames.attr(button, CALLBACK_ATTR)
-        if previous is not frames.MISSING and previous is not None:
+        if not (getattr(previous, "log_injection", None) is injection
+                and getattr(previous, "log_hud", None) is hud):
+            if previous is not frames.MISSING and previous is not None:
+                try:
+                    button.unbind(on_release=previous)
+                except Exception:
+                    pass
+
+            def callback(_instance=None, _hud=hud):
+                return guarded(lambda: toggle_view(_hud))
+            callback.log_injection = injection
+            callback.log_hud = hud
+
             try:
-                button.unbind(on_release=previous)
+                button.bind(on_release=callback)
+                setattr(button, CALLBACK_ATTR, callback)
             except Exception:
-                pass
-
-        def callback(_instance=None, _hud=hud):
-            return guarded(lambda: toggle_view(_hud))
-
-        try:
-            button.bind(on_release=callback)
-            setattr(button, CALLBACK_ATTR, callback)
-        except Exception:
-            ctx.log_exc("conversation log: could not bind the button")
-            return
+                ctx.log_exc("conversation log: could not bind the button")
+                return
         place_button(hud, button)
 
     # -- 読む窓 --------------------------------------------------------------
@@ -700,24 +734,23 @@ def apply(ctx):
             key = world_key(app) if app is not None else "_"
         return key, load_bucket(key)
 
+    # 読む窓は1枚だけ持ち、もう一度押したら閉じる（ローダの `panels.Toggle`）。
+    # 窓そのものは store["view"]、中の部品は store["opened"] に置く。
+    view_toggle = panels.Toggle(store, "view",
+                                log_exc=lambda text: ctx.log_exc("conversation log: " + text))
+
     def toggle_view(hud):
-        if store.get("view") is not None:
-            close_view()
-            return
-        open_view(hud)
+        # `Toggle` は第1引数が None なら開かない。窓を開く相手はアプリではなく HUD なので HUD を渡す。
+        view_toggle.toggle(hud, open_view)
 
     def close_view():
-        view = store.get("view")
-        store["view"] = None
-        if not isinstance(view, dict):
-            return
-        try:
-            view["view"].dismiss()
-        except Exception:
-            ctx.log_exc("conversation log: could not close the window")
+        view_toggle.close()
 
-    def open_view(hud):
-        """読む窓を1枚開く。ゲームのウィジェットは1つも動かさない。"""
+    def open_view(hud, on_dismiss):
+        """読む窓を1枚開いて返す。ゲームのウィジェットは1つも動かさない。
+
+        開けなければ None。`view.open()` が投げたら `panels.Toggle` が記録して入れ物を空に戻す。
+        """
         try:
             from kivy.uix.modalview import ModalView
             from kivy.uix.boxlayout import BoxLayout
@@ -773,7 +806,7 @@ def apply(ctx):
         head_height = upx(BUTTON_SIZE)
         header = BoxLayout(orientation="horizontal", size_hint_y=None,
                            height=head_height, spacing=upx(VIEW_PAD))
-        title = Label(text=VIEW_TITLE, halign="left", valign="middle")
+        title = Label(text=t(VIEW_TITLE), halign="left", valign="middle")
         close = Button(text=VIEW_CLOSE, size_hint=(None, None),
                        size=(head_height, head_height))
         for widget in (title, close):
@@ -803,25 +836,27 @@ def apply(ctx):
         root.add_widget(header)
         root.add_widget(scroll)
         view.add_widget(root)
-        view.bind(on_dismiss=lambda *_args: store.update({"view": None}))
         opened = {"view": view, "column": column, "scroll": scroll, "key": key,
                   "font_name": font_name, "font_size": font_size, "chunks": [],
                   "empty": not entries}
-        store["view"] = opened
+
+        def dismissed(*args):
+            on_dismiss(*args)
+            if store.get("opened") is opened:
+                store["opened"] = None
+
+        view.bind(on_dismiss=dismissed)
         chunks = view_blocks(entries)
         for chunk in chunks:
             add_chunk(opened, chunk)
-        try:
-            view.open()
-        except Exception:
-            store["view"] = None
-            ctx.log_exc("conversation log: could not open the window")
-            return
+        view.open()
+        store["opened"] = opened
         # 開いた直後はいちばん下（＝最新）を出す。
         # 中身の高さが決まるのは次のフレームなので、そこで寄せる。
         schedule(lambda: soft_set(scroll, "scroll_y", 0))
         note("opened the window with {} entr(y/ies) for {!r} in {} label(s)".format(
             len(entries), key, len(chunks)))
+        return view
 
     def add_chunk(opened, text):
         """本文の塊を1枚の Label にして窓の下へ足す。
@@ -861,8 +896,9 @@ def apply(ctx):
         下まで読んでいた（`scroll_y` が 0 付近）ときだけ下へ追う。
         途中を読んでいる人の位置を動かすと、本文が来るたびに読みかけの行が飛ぶ。
         """
-        opened = store.get("view")
-        if not isinstance(opened, dict) or opened.get("key") != key:
+        opened = store.get("opened")
+        if (not isinstance(opened, dict) or store.get("view") is None
+                or opened.get("view") is not store.get("view") or opened.get("key") != key):
             return
         entries = store["buckets"].get(key) or []
         block = entry_block(entries[-1]) if entries else ""
@@ -898,8 +934,8 @@ def apply(ctx):
         # 113 は窓が変わると枠を組み直し、次のフレームでボタンを置き直す。
         # その場で並べると古い座標の隣に付くので、こちらも次のフレームに回し、
         # レイアウトが1フレームで終わらないビルドのためにもう一度当てる。
-        schedule(lambda: guarded(lambda: upkeep(hud)))
-        schedule(lambda: guarded(lambda: upkeep(hud)), RESETTLE_DELAY)
+        schedule(lambda: upkeep(hud))
+        schedule(lambda: upkeep(hud), RESETTLE_DELAY)
 
     #: 窓の大きさが変わったら塗り直す。結ぶのは1本だけ（ローダの語彙）。
     watch_window = ui.window_watcher(ctx, on_window_resize, WINDOW_ATTR, "conversation log")
@@ -914,25 +950,31 @@ def apply(ctx):
     # `index == -1` が「新しい本文」の合図で、`context` がその全文（GAME.md §2.3）。
     # 控えてからゲームに渡す。
     # 打ち出しの側で何が起きても、流れた本文は残る。
+    # `add_text_display(self, dt, context, index=-1)`。位置は self を除いて数える。
     @ctx.wrap("__main__:InstantaleApp.add_text_display", required=False, safe=True)
-    def add_text_display(orig, self, dt, context, index=-1):
-        if index == -1:
+    def add_text_display(orig, self, *args, **kwargs):
+        if frames.arg(args, kwargs, "index", 2, -1) == -1:
+            context = frames.arg(args, kwargs, "context", 1)
             guarded(lambda: record(self, context))
-        return orig(self, dt, context, index)
+        return orig(self, *args, **kwargs)
 
     # ボタンを保つ。
-    # どちらも塗り直しの合図で、ゲームに先に仕事をさせてから触る。
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_display_text", safe=True)
-    def update_display_text(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
+    # 本文と選択肢の塗り直しが合図で、ゲームに先に仕事をさせてから触る（ローダの窓口 `hud` の after）。
+    hud_window.on(owner, ctx, (hud_window.TEXT, hud_window.BUTTONS),
+                  after=lambda call: upkeep(call.obj), write=note)
 
-    @ctx.wrap("scripts.hud.new_hud:InstanTaleHUD.update_button_texts", safe=True)
-    def update_button_texts(orig, self, instance=None, value=None, *args, **kwargs):
-        result = orig(self, instance, value, *args, **kwargs)
-        upkeep(self)
-        return result
+    # 新しい主人公を始めたら、その世界の控えをメモリからも捨てる。ファイルはローダが退避する（TECH.md §5.4）。
+    # 捨てないと、窓に前の主人公の本文が出続け、畳み直し（`compact`）でファイルへ書き戻される。
+    def new_game_before(call):
+        world = getattr(call, "world", None)
+        if not world:
+            return
+        dropped = len(store["buckets"].pop(world, None) or [])
+        store["lines"].pop(world, None)
+        if dropped:
+            note("new game in {!r}: dropped {} entr(y/ies) of the previous playthrough".format(world, dropped))
+
+    loads.on(owner, ctx, (loads.NEW_GAME,), before=new_game_before, write=note)
 
     ctx.log("conversation log: keeping the last {} message(s) in {} ({} button, "
             "{} icon); notes go to out/{}".format(

@@ -106,8 +106,21 @@ REST_PROMPT = ("今プレイヤーキャラのエリスはこのエリアで数�
 #: 錨（`の宿泊` / `の滞在`）に当たらない宿泊まわりの文（実文言は未読）。
 UNKNOWN_PROMPT = "エリスはこの宿で長い休息をとった。その滞在を描写せよ。"
 
-#: LLM へ出ていく本文が通るローダの仕掛け先（ローカル経路の入口）。
-CHAT_TARGET = "llama_cpp_runtime_completion:LlamaCppClient.chat"
+#: ゲームの頼みが通る送り口（日本語用と英語のモジュール）。ローダの窓口がここに包みを立てる。
+JA_SEND = "scripts.llm.llm_manager:send_request"
+EN_SEND = "scripts.llm.english.llm_manager:send_request"
+
+
+def watch_now(ctx, targets, install, **kw):
+    """`llm.watch_aliases` の代わり。見張らずに、その場で全部の送り口へ当てる。"""
+    for target in targets:
+        install(target)
+    return []
+
+
+def window_owners(ctx):
+    """この MOD が窓口（`prompts.window`）に置いた登録の持ち主の名前。"""
+    return [owner for owner in ml.llm.request_owners() if owner.startswith(ctx.mod_name + "@prompts")]
 
 #: 素の宿泊期間（実測: 20代=3ヵ月・31歳=4ヵ月）。
 #: 既定の偽プレイヤーは25歳。
@@ -264,6 +277,10 @@ class JustSetButtonToNormalPhase:
 class InstantaleApp:
     def __init__(self):
         self.player = Player()
+        # 人物が揃った世界。窓口 choices は人物が居ないと宣言型のボタンを組まない（`choices.ready`）。
+        world = type("World", (), {})()
+        world.characters = {"1": object()}
+        self.world = world
         self.buttons = []
         self.display_button_map = None
         self.to_display_buttons = []
@@ -275,26 +292,30 @@ class InstantaleApp:
         self.day = 0
         self.elapsed = []
         self.sent = []
-        self.chat_hook = None
+        #: プロンプトの言語 → ゲームの送り口（`send_request`）に立った窓口の包み。無ければ素通し。
+        self.send_hooks = {}
+        #: 送るプロンプトの言語（英語表示のゲームは英語のモジュールの送り口を通る）。
+        self.prompt_lang = "ja"
 
-    def send_prompt(self, prompt):
-        """LLM へ本文を送る（`LlamaCppClient.chat` の経路を偽物で再現）。
+    def send_prompt(self, prompt, manager="vacation_rest_overview_generator"):
+        """LLM へ本文を送る（ゲームの `send_request` の経路を偽物で再現）。
 
-        ローダの `llm.wrap_outgoing` が仕掛けたフックを通す。
+        ローダの窓口（`prompts.window`）が送り口に立てた包みを通す。
         **送られた messages をそのまま控える**ので、書き換えの有無が読める。
         """
         messages = [{"role": "system", "content": "あなたはゲームマスターである。"},
                     {"role": "user", "content": prompt}]
         sent = self.sent
 
-        def orig(_self, _model, msgs, _format=None, *args, **kwargs):
+        def orig(_manager_name, msgs, *args, **kwargs):
             sent.append(msgs)
             return None
 
-        if self.chat_hook is None:
-            orig(None, None, messages)
+        hook = self.send_hooks.get(self.prompt_lang)
+        if hook is None:
+            orig(manager, messages)
         else:
-            self.chat_hook(orig, object(), "model", messages, None)
+            hook(orig, manager, messages)
         return self.sent[-1][1]["content"]
 
     def add_text(self, context):
@@ -387,6 +408,15 @@ class FakeCtx:
         # ここが同じ値だと 2本目以降の apply() で関所が立たない（durations.install）。
         FakeCtx._seq += 1
         self.generation = FakeCtx._seq
+        # 本物の ctx.mod_name と同じく MOD のフォルダ名（窓口に名乗る持ち主名）
+        self.mod_name = os.path.basename(os.path.dirname(MOD))
+        # `modnpc` の控え（宿の主への指示文の口）の置き場。本番と同じく out とは別のフォルダ
+        self.state_dir = os.path.join(out_dir, "state")
+
+    def state_path(self, *parts):
+        path = os.path.join(self.state_dir, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
 
     def out_path(self, *parts):
         path = os.path.join(self.out_dir, *parts)
@@ -509,7 +539,15 @@ def setup(configure=None, age=25):
     if configure is not None:
         configure(module)
     ctx = FakeCtx(OUT_DIR)
-    module.apply(ctx)
+    # 窓口（`llm.on_request`）の登録は `sys` に残り、偽の ctx は用済みにならないので、前の setup の登録を忘れる。
+    # 送り口の見張りはその場で全部の送り口へ当てる形に替える（見張りのスレッドを立てない）。
+    ml.llm.reset_requests()
+    plain_watch = ml.llm.watch_aliases
+    ml.llm.watch_aliases = watch_now
+    try:
+        module.apply(ctx)
+    finally:
+        ml.llm.watch_aliases = plain_watch
     install(ctx.hooks, (
         ("__main__:InstantaleApp.refresh_choice_buttons", app_cls,
          "refresh_choice_buttons"),
@@ -525,7 +563,7 @@ def setup(configure=None, age=25):
 
     app = app_cls()
     app.player.age = age
-    app.chat_hook = ctx.hooks.get(CHAT_TARGET)
+    app.send_hooks = {"ja": ctx.hooks.get(JA_SEND), "en": ctx.hooks.get(EN_SEND)}
     main.current_app = app
     app.open_inn_menu()
     CLOCK.settle()
@@ -568,11 +606,39 @@ check("背景の quality もゲームのまま", app.backgrounds == ["private_ro
 check("日数送りもゲームのまま（90日）", app.elapsed == [90], app.elapsed)
 check("エラーなし", not ctx.errors, ctx.errors)
 
-print("[ラベル] 部屋のボタンの形を変えても自己検証は通る")
+print("[ラベル] 部屋のボタンの形を変えても注入でエラーを出さない")
 module, ctx, app, choice_cls, start_cls = setup(
     configure=lambda m: setattr(m, "ROOM_BUTTON", "{name}【{price}G】"))
-check("VERIFY FAILED が出ない",
+check("ERROR の行が出ない",
       not [msg for level, msg in ctx.logs if level == "ERROR"], ctx.logs)
+
+# -- 注入時の自己検証から移した確かめ（固定の入力。TECH.md §6.1） -------------------
+print("[計算] ラベルの読み書きと期間の計算（年齢の加算つき）")
+# 通貨の表記は `130_` が差し替えていることがあるので、見本のほうも同じ表記へ通してから突き合わせる。
+check("ラベルから料金を読む", ml.ui.parse_coin(ml.ui.rewrite_coins("個室(1,000G)")) == 1000)
+# テンプレートは既定の形を直に書く（`ROOM_BUTTON` は設定で変えられる）。
+check("テンプレートを埋める",
+      module.fmt("{name}({price}G)", name="大部屋", price=30) == ml.ui.rewrite_coins("大部屋(30G)"))
+check("知らない変数名は残す", module.fmt("{name}と{typo}", name="個室") == "個室と{typo}")
+
+
+def stay_field(choice, age, scaling, key):
+    stay = module.compute_stay(choice, age, scaling)
+    return None if stay is None else stay.get(key)
+
+
+check("デフォルトは None", module.compute_stay("デフォルト", 55, True) is None)
+check("1週間・25歳", module.compute_stay("1週間", 25, True)
+      == {"unit": "week", "count": 1, "months": 1, "days": 7, "length": "1週間"})
+check("1週間・35歳は2週間", stay_field("1週間", 35, True, "length") == "2週間")
+check("2週間・55歳は上限の4週間（28日）", stay_field("2週間", 55, True, "days") == 28)
+check("1ヵ月・42歳は3ヵ月", stay_field("1ヵ月", 42, True, "months") == 3)
+check("3ヵ月・47歳は5ヵ月", stay_field("3ヵ月", 47, True, "months") == 5)
+check("4ヵ月・61歳は上限の6ヵ月", stay_field("4ヵ月", 61, True, "months") == 6)
+check("6ヵ月・20歳は6ヵ月", stay_field("6ヵ月", 20, True, "months") == 6)
+check("加算OFFなら2週間は14日", stay_field("2週間", 55, False, "days") == 14)
+check("年齢が読めなければ加算なし", stay_field("1週間", None, True, "days") == 7)
+check("年齢を読む", module.parse_age("28歳") == 28 and module.parse_age(None) is None)
 
 print("[ラベル] 名前と宿代を変えた部屋だけ表示し直す")
 
@@ -687,6 +753,9 @@ def month6(module):
 module, ctx, app, choice_cls, start_cls = setup(configure=month6)
 check("宿泊のボタンが 6ヵ月 になる", texts_of(app)[0] == "宿泊する(6ヵ月)",
       texts_of(app))
+check("ゲームの一覧（セーブに残る方）の文言はゲームのまま",
+      [entry.get("text") for entry in ml.choices.game_buttons(app)][0] == STAY_TEXT,
+      [entry.get("text") for entry in ml.choices.game_buttons(app)])
 press(app, "宿泊する(6ヵ月)")
 check("部屋ボタンの args の月数も 6（型も int のまま）",
       app.buttons[2]["spec"].args == [6, "private_room"],
@@ -784,6 +853,131 @@ check("暦は動かない（ゲーム任せ）", app.elapsed == [], app.elapsed)
 check("WARN が残る", "no elapse_days call" in read_log())
 start_cls.elapses = True
 
+print("[英語] 既定の形のボタンと文言は画面の言語で引く（lang/en.json。TECH.md §5.17）")
+with ml.i18n.override("en"):
+    module, ctx, app, choice_cls, start_cls = setup(configure=week1, age=31)
+    check("ボタンが英語", texts_of(app)[0] == "Stay for 2 weeks", texts_of(app))
+    press(app, "Stay for 2 weeks")
+    press(app, "個室(100G)")
+    check("文言も英語（期間も英語の呼び名）", "You decided to stay for 2 weeks." in app.texts, app.texts)
+    check("日数は同じ 14日", app.elapsed == [14], app.elapsed)
+    check("期間の値（LLM へ渡る文と記録に入る）は原文のまま",
+          module.compute_stay("1週間", 31, True)["length"] == "2週間")
+    check("月単位の呼び名", module.shown_length("6ヵ月") == "6 months")
+    module.STAY_BUTTON = "{length}だけ泊まる"
+    check("手で書き換えた形は書いたまま（期間も原文）",
+          module.stay_button_text("2週間", 1) == "2週間だけ泊まる")
+check("日本語では原文のまま", module.shown_length("2週間") == "2週間"
+      and module.stay_text_for("2週間") == "2週間泊まることにした。")
+check("日本語では 1 のときも原文の形", module.shown_length("1週間") == "1週間"
+      and module.shown_length("1ヵ月") == "1ヵ月")
+with ml.i18n.override("en"):
+    check("英語の 1 のときは単数", module.shown_length("1週間") == "1 week"
+          and module.shown_length("1ヵ月") == "1 month", module.shown_length("1週間"))
+check("本文に入れる期間の呼び名（英語）", module.prompt_length("2週間", "en") == "2 weeks"
+      and module.prompt_length("1週間", "en") == "1 week" and module.prompt_length("1ヵ月", "en") == "1 month",
+      module.prompt_length("2週間", "en"))
+check("本文に入れる期間の呼び名（日本語は length のまま）", module.prompt_length("2週間") == "2週間"
+      and module.prompt_length("2週間", "ja") == "2週間")
+check("日本語のゲームでは英語の文を宿泊の文と見ない（表が無い）",
+      module.is_stay_text("1ヵ月泊まることにした。")
+      and not module.is_stay_text("You decided to stay for 1 months."))
+
+print("[英語] 英語のゲームが訳して出す「You decided to stay for 1 months.」も実際の期間に直す（i18n.game_patterns）")
+import re as _re  # noqa: E402
+
+BS = chr(92)
+#: ゲームの訳の表の行（`pattern_dict` の実物の形。英語の置き換えは out/language_probe/pattern_dict.json と同じ文）。
+EN_STAY_ROWS = [(_re.compile(r"(\d+)ヵ月泊まることにした。"),
+                 {"ja": BS + "1ヵ月泊まることにした。", "en": "You decided to stay for " + BS + "1 months."})]
+
+
+def fake_tr(text):
+    """ゲームの `tr` の偽物（正規表現の表の先頭から1回置き換える）。"""
+    for compiled, templates in EN_STAY_ROWS:
+        if compiled.search(text):
+            return compiled.sub(templates["en"], text, count=1)
+    return text
+
+
+def english_game():
+    """英語表示のゲームの `scripts.languages` を差し込む。外すときは `sys.modules` から消す。"""
+    languages = types.ModuleType("scripts.languages")
+    languages.language = "en"
+    languages.translate_dict = {}
+    languages.pattern_dict = EN_STAY_ROWS
+    languages.tr = fake_tr
+    sys.modules["scripts.languages"] = languages
+
+
+def english_add_text(app):
+    """本文の1行がゲームの `tr` を通ってから届く形（英語の実機の記録。add_text の窓口には訳した文が来る）。"""
+    hooked = app.add_text
+    app.add_text = lambda context: hooked(fake_tr(context))
+
+
+#: 英語のゲームのプロンプトの実物の形（活動の段の始まり・社交の場面の生成と、社交の締め）。
+EN_SETTER_PROMPT = ("【Overall instructions】\nThe player character 'Eris' has spent several months staying in this area. "
+                    "The way they spent this time has been specified as: Socialize.")
+EN_CLOSING_PROMPT = ("The player character has entered 'Socialize' as the action for one day during several months "
+                     "of vacation spent in this area.")
+#: 錨に当たらない英語の文（休養の描写の英語は未測定）。
+EN_UNKNOWN_PROMPT = "Eris rested at the inn for several months and recovered."
+
+english_game()
+try:
+    module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+    english_add_text(app)
+    check("ボタンは英語の単数", texts_of(app)[0] == "Stay for 1 week", texts_of(app))
+    press(app, "Stay for 1 week")
+    press(app, "個室(100G)")
+    check("訳した文が実際の期間になる", "You decided to stay for 1 week." in app.texts, app.texts)
+    check("ゲームの 1 months は残らない", not any("1 months" in text for text in app.texts), app.texts)
+    check("書き換えがログに残る", "text: 'You decided to stay for 1 months.' -> 'You decided to stay for 1 week.'"
+          in read_log(), read_log()[-400:])
+    check("日数は 7日", app.elapsed == [7], app.elapsed)
+    check("エラーなし", not ctx.errors, ctx.errors)
+
+    print("[英語] 週単位の間だけ、英語のプロンプトの several months を実際の期間に直す")
+    module, ctx, app, choice_cls, start_cls = setup(configure=week1, age=31)
+    app.prompt_lang = "en"          # 英語表示のゲームは英語のモジュールの送り口を通る
+    check("英語のモジュールの送り口にも窓口が立つ", app.send_hooks["en"] is not None)
+    REST_CLS.extra_prompts = (EN_SETTER_PROMPT, EN_CLOSING_PROMPT, EN_UNKNOWN_PROMPT)
+    check("窓の外では素通し", app.send_prompt(EN_SETTER_PROMPT) == EN_SETTER_PROMPT)
+    press(app, "Stay for 2 weeks")
+    press(app, "個室(100G)")
+    press(app, "休養をとる")
+    sent = [msgs[1]["content"] for msgs in app.sent[-4:]]
+    check("日本語の錨は英語のプロンプトでは使わない（日本語の文はそのまま）", sent[0] == REST_PROMPT, sent[0])
+    check("活動の段の始まり: 2 weeks staying in this area",
+          sent[1] == EN_SETTER_PROMPT.replace("several months", "2 weeks"), sent[1])
+    check("社交の締め: 2 weeks of vacation",
+          sent[2] == EN_CLOSING_PROMPT.replace("several months", "2 weeks"), sent[2])
+    check("錨に当たらない英語の文はそのまま", sent[3] == EN_UNKNOWN_PROMPT, sent[3])
+    check("当たらなかった英語の文がログに残る", "kept as is: ...Eris rested at the inn for several months" in read_log(),
+          read_log()[-400:])
+    check("書き換えのログは英語の呼び名", "months -> 2 weeks" in read_log(), read_log()[-400:])
+    REST_CLS.extra_prompts = ()
+    press(app, "宿泊を終える")
+    check("宿泊が終われば素通しに戻る", app.send_prompt(EN_SETTER_PROMPT) == EN_SETTER_PROMPT)
+    check("エラーなし", not ctx.errors, ctx.errors)
+
+    print("[英語] 主人公の活動の記録は、英語の世界でも印が日本語のまま書かれる（英語の実機の記録の形）")
+    check("英語の本文の記録も印で見分ける",
+          module.is_life_memory("<生活の記憶>Eris spent a period of time in self-training...\n"))
+    check("印の無い記録は見ない", not module.is_life_memory("〈Quest Record〉Eris took the quest alone."))
+finally:
+    sys.modules.pop("scripts.languages", None)
+REST_CLS.extra_prompts = ()
+
+print("[英語] 日本語のゲームに戻せば前と同じ（日本語の錨と原文の期間）")
+module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+press(app, "宿泊する(1週間)")
+press(app, "個室(100G)")
+press(app, "休養をとる")
+check("「1週間の宿泊」", "1週間の宿泊" in app.sent[-1][1]["content"], app.sent[-1][1]["content"])
+check("文言も原文", "1週間泊まることにした。" in app.texts, app.texts)
+
 # ================================================================ 年齢
 print("[年齢] 30代は 1週間 → 2週間")
 module, ctx, app, choice_cls, start_cls = setup(configure=week1, age=31)
@@ -833,7 +1027,8 @@ check("読めなかったことがログに残る",
 # ================================================================ AIの描写
 print("[描写] 週単位の間だけ、LLM へ出ていく本文の月数を実際の期間に直す")
 module, ctx, app, choice_cls, start_cls = setup(configure=week1)
-check("ローダの仕掛け口に乗っている", app.chat_hook is not None)
+check("ローダの窓口（後の段）に乗っている", app.send_hooks["ja"] is not None
+      and window_owners(ctx) == [ctx.mod_name + "@prompts:late:*"], window_owners(ctx))
 check("窓の外では素通し", app.send_prompt(REST_PROMPT) == REST_PROMPT)
 press(app, "宿泊する(1週間)")
 press(app, "個室(100G)")
@@ -845,7 +1040,7 @@ check("それ以外の本文はそのまま",
       sent.replace("1週間の宿泊", "数ヵ月の宿泊") == REST_PROMPT, sent)
 check("system 側の本文には触らない",
       app.sent[-1][0]["content"] == "あなたはゲームマスターである。")
-check("書き換えがログに残る", "prompt at chat" in read_log())
+check("書き換えがログに残る", "prompt at vacation_rest_overview_generator: months -> 1週間" in read_log())
 press(app, "宿泊を終える")
 check("宿泊が終われば素通しに戻る", app.send_prompt(REST_PROMPT) == REST_PROMPT)
 check("エラーなし", not ctx.errors, ctx.errors)
@@ -857,6 +1052,38 @@ press(app, "個室(100G)")
 press(app, "休養をとる")
 check("2週間の宿泊", "2週間の宿泊" in app.sent[-1][1]["content"],
       app.sent[-1][1]["content"])
+
+print("[描写] 社交の締めの「数ヵ月の休暇」も直す")
+#: 社交の締めのプロンプト（output_data の記録。VERIFICATION.md §3.147）。
+CLOSING_PROMPT = "今プレイヤーキャラはこのエリアで数ヵ月の休暇におけるある一日の行動として、'他者と交流'を入力した。"
+module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+REST_CLS.extra_prompts = (CLOSING_PROMPT,)
+press(app, "宿泊する(1週間)")
+press(app, "個室(100G)")
+press(app, "休養をとる")
+check("「数ヵ月の休暇」が「1週間の休暇」になる",
+      app.sent[-1][1]["content"] == CLOSING_PROMPT.replace("数ヵ月", "1週間"), app.sent[-1][1]["content"])
+REST_CLS.extra_prompts = ()
+
+print("[描写] 宿泊の途中のセーブを読み込んだ回（宿泊の開始を通らない）も、文だけ直す")
+if hasattr(sys, module.STATE_STORE_ATTR):
+    delattr(sys, module.STATE_STORE_ATTR)     # 起動し直しで控えが消えた形
+module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+app.process_choice(REST_CLS(app, 1, "private_room"))
+sent = app.sent[-1][1]["content"]
+check("「数ヵ月の宿泊」が「1週間の宿泊」になる", "1週間の宿泊" in sent and "数ヵ月" not in sent, sent)
+check("日数には触らない（予算を積まない）", app.elapsed == [] and getattr(sys, module.STATE_STORE_ATTR)["block"] is None,
+      app.elapsed)
+check("文だけ当てたことがログに残る", "the wording only uses 1週間" in read_log())
+check("活動の窓を閉じれば素通しに戻る", app.send_prompt(REST_PROMPT) == REST_PROMPT)
+app.process_choice(REST_CLS(app, 3, "private_room"))
+check("月数が設定と違う宿泊には当てない", app.sent[-1][1]["content"] == REST_PROMPT, app.sent[-1][1]["content"])
+check("エラーなし", not ctx.errors, ctx.errors)
+if hasattr(sys, module.STATE_STORE_ATTR):
+    delattr(sys, module.STATE_STORE_ATTR)
+module, ctx, app, choice_cls, start_cls = setup(configure=month6)
+app.process_choice(REST_CLS(app, 6, "private_room"))
+check("月単位の設定なら読み込んだ回も触らない", app.sent[-1][1]["content"] == REST_PROMPT, app.sent[-1][1]["content"])
 
 print("[描写] 月単位の宿泊では触らない（ゲームの「数ヵ月」で正しい）")
 module, ctx, app, choice_cls, start_cls = setup(configure=month6)
@@ -875,7 +1102,7 @@ def week1_no_llm(module):
 
 
 module, ctx, app, choice_cls, start_cls = setup(configure=week1_no_llm)
-check("仕掛け口に乗らない", app.chat_hook is None)
+check("窓口に乗らない", not window_owners(ctx), window_owners(ctx))
 press(app, "宿泊する(1週間)")
 press(app, "個室(100G)")
 press(app, "休養をとる")
@@ -909,19 +1136,51 @@ TALK = "scripts.llm.llm_manager:conversation_facilitator"
 TALK_AFTER = "scripts.llm.llm_manager:conversation_facilitator_after_retrieval"
 
 
+def install_fake_llm_manager():
+    """宿の主との会話の2本を持つ `scripts.llm.llm_manager` を差し込む。
+
+    指示文の差し替えはローダの `modnpc` の `prompt` の口で、その関所は差し込まれている素の関数の署名で
+    引数を名前に直す。実物の引数の名前を持たせる（recon の signatures.json）。
+    """
+    name = "scripts.llm.llm_manager"
+    module = sys.modules.get(name) or types.ModuleType(name)
+
+    def facilitator(messages, character_life_log, player, character_instance, worldview=None, world_story=None,
+                    area_residency=None, area_achievements=None, response_list=None, negotiate=None,
+                    response_prompt_instruction=None, **kwargs):
+        return "answer"
+
+    def after_retrieval(messages, character_life_log, player, character_instance, worldview=None, world_story=None,
+                        area_residency=None, area_achievements=None, response_list=None,
+                        response_prompt_instruction=None, **kwargs):
+        return "answer"
+    module.conversation_facilitator = facilitator
+    module.conversation_facilitator_after_retrieval = after_retrieval
+    sys.modules[name] = module
+
+
+install_fake_llm_manager()
+
+#: 話している宿の主（`modnpc` の関所は相手の id が引けたときだけ層を呼ぶ）。
+TALK_KEEPER = types.SimpleNamespace(id="9", name="宿の主", profile="宿を営む。")
+
+
 def keeper_talk(ctx, instruction, target=TALK, keyword=False):
     """宿の主との会話の LLM を呼び、届いた指示文を返す。"""
     seen = []
+    at = 10 if target == TALK else 9
 
     def orig(*args, **kwargs):
         seen.append(kwargs["response_prompt_instruction"] if "response_prompt_instruction" in kwargs
-                    else args[10 if target == TALK else 9])
+                    else args[at])
         return "answer"
 
     if keyword:
-        result = ctx.hooks[target](orig, "messages", response_prompt_instruction=instruction)
+        result = ctx.hooks[target](orig, "messages", [], None, character_instance=TALK_KEEPER,
+                                   response_prompt_instruction=instruction)
     else:
-        args = ["a{}".format(i) for i in range(10 if target == TALK else 9)] + [instruction, "last"]
+        args = ["a{}".format(i) for i in range(at)] + [instruction]
+        args[3] = TALK_KEEPER
         result = ctx.hooks[target](orig, *args)
     check("元の関数の答えを返す", result == "answer", result)
     return seen[0]
@@ -988,9 +1247,69 @@ changed = "  - 宿泊をしたいと伝えられた場合: 3ヵ月ごとの料�
 check("そのまま渡す", keeper_talk(ctx, changed) == changed)
 check("当たらなかったことが残る", "WARN keeper: the inn terms did not match" in read_log(), read_log())
 
+print("[宿の主] 日本語の指示文の書き換えは前の版と同じ字")
+module, ctx, app, choice_cls, start_cls = setup(configure=rooms_renamed)
+check("部屋の名前・宿代・期間・犬小屋の句の全文",
+      keeper_talk(ctx, INN_INSTRUCTION)
+      == ("  - 宿泊をしたいと伝えられた場合: casual_responseとして返答を記述。"
+          "1週間単位の宿泊が可能であり、前払いで相部屋20G、個室100G、高級個室1000Gが必要な事を説明する。"
+          "本当にやるならこの会話からではなく手続きをとる必要があること、"
+          "馬房の隅なら5Gで泊まれることも状況に応じて伝えていいが、伝えなくてもいい。"
+          "絶対に値引きや期間の変更はしないし聞かれるまで言及もしない。"),
+      keeper_talk(ctx, INN_INSTRUCTION))
+
+#: 英語の指示文（ゲームの訳の表の正規表現の行の英語。out/language_probe/pattern_dict.json の `\1` に 3 を入れた形）。
+EN_INN_INSTRUCTION = (
+    "  - When told they want lodging: As casual_response, explain that stays are available in units of 3 months, "
+    "and that upfront payment is required: 10G for a simple bunk, 100G for a private room, and 1000G for a luxury "
+    "private room. If they truly wish to stay, they must use the formal procedure (system operation on the player's "
+    "GUI) instead of this conversation. You may also mention, when appropriate, that the doghouse is free, but you "
+    "don't have to. There are absolutely no discounts or changes to the length of stay, and you do not bring this up "
+    "unless asked.")
+
+print("[宿の主・英語] 英語の指示文も今の期間・部屋の名前・宿代に揃える")
+module, ctx, app, choice_cls, start_cls = setup()
+check("素の設定なら英語の指示文も変わらない", keeper_talk(ctx, EN_INN_INSTRUCTION) == EN_INN_INSTRUCTION,
+      keeper_talk(ctx, EN_INN_INSTRUCTION))
+module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+got = keeper_talk(ctx, EN_INN_INSTRUCTION)
+check("1週間の設定で units of 1 week（ほかの字はそのまま）",
+      got == EN_INN_INSTRUCTION.replace("units of 3 months", "units of 1 week"), got)
+module, ctx, app, choice_cls, start_cls = setup(configure=week1, age=31)
+got = keeper_talk(ctx, EN_INN_INSTRUCTION)
+check("年齢の加算まで揃う（2 weeks）", "units of 2 weeks, and" in got, got)
+module, ctx, app, choice_cls, start_cls = setup(configure=month6)
+got = keeper_talk(ctx, EN_INN_INSTRUCTION, target=TALK_AFTER)
+check("月単位も揃う（6 months。_after_retrieval）", "units of 6 months, and" in got, got)
+module, ctx, app, choice_cls, start_cls = setup(configure=rooms_renamed)
+got = keeper_talk(ctx, EN_INN_INSTRUCTION)
+check("変えた部屋は設定の名前と額、素の部屋はゲームの語のまま",
+      "upfront payment is required: 20G for 相部屋, 100G for a private room, and 1000G for a luxury private room. "
+      in got, got)
+check("有料の犬小屋は無料と言わない", "that 馬房の隅 costs 5G, but" in got and "is free" not in got, got)
+check("日本語の文は混ぜない", "宿泊" not in got and "前払い" not in got, got)
+module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+yen = EN_INN_INSTRUCTION.replace("10G", "10 gold").replace("100G", "100 gold").replace("1000G", "1000 gold")
+check("通貨の表記が先に直っていても当たる", "units of 1 week" in keeper_talk(ctx, yen))
+check("英語でも宿の主の文でなければ触らない",
+      keeper_talk(ctx, "  - For small talk or questions: write the reply in casual_response.")
+      == "  - For small talk or questions: write the reply in casual_response.")
+check("エラーなし（英語）", not ctx.errors, ctx.errors)
+
 print("[宿の主] 設定を切れば指示文に触らない")
 module, ctx, app, choice_cls, start_cls = setup(configure=week1_no_llm)
 check("フックを置かない", TALK not in ctx.hooks and TALK_AFTER not in ctx.hooks)
+check("前の注入で積んだ modnpc の層も外す",
+      not [layer for layer in ml.modnpc.layers(ml.modnpc.ANY) if layer.get("owner") == ctx.mod_name],
+      ml.modnpc.layers(ml.modnpc.ANY))
+check("外したことは記録に残る", "unregistered" in read_log(), read_log())
+# ほかの MOD（301 など）の層が残る id でも、自分の層が無ければ「外した」と書かない（注入のたびに並ぶため）。
+ml.modnpc.register("test_other_mod", ml.modnpc.ANY, prompt=lambda info: None)
+try:
+    module, ctx, app, choice_cls, start_cls = setup(configure=week1_no_llm)
+    check("自分の層が無い回は外したと書かない", "unregistered" not in read_log(), read_log())
+finally:
+    ml.modnpc.unregister("test_other_mod", ml.modnpc.ANY)
 
 
 def inn_with_keeper(app):
@@ -1123,6 +1442,69 @@ keeper = inn_with_keeper(app)
 press(app, "宿泊する(1週間)")
 press(app, "個室(100G)")
 check("ゲームの文のまま", "1ヵ月間宿泊させた" in keeper.life_log[-1]["content"], keeper.life_log[-1])
+
+print("[記録] 日本語でない世界は、週単位の宿の主の記録を世界の言語で組み直す（ゲームは部屋の名前だけ訳して書く）")
+EN_WORDS = {"個室": "Private Room", "生活の記憶": "Life Memories"}
+
+
+def english_words_game():
+    """部屋の名前と記録の印を訳す英語表示のゲーム（`english_game` に語の表を足した形）。"""
+    english_game()
+    languages = sys.modules["scripts.languages"]
+    languages.translate_dict = dict(EN_WORDS)
+    languages.tr = lambda text: EN_WORDS.get(text, fake_tr(text))
+
+
+def english_keeper_memory(form):
+    """宿の主の記録を英語の世界の形で書く `write_keeper_memory`（`form` は実物の文を受けて返す）。"""
+    def write(self):
+        real_keeper_write(self)
+        entry = self.app.world.characters["9"].life_log[-1]
+        entry["content"] = form(entry["content"])
+    return write
+
+
+real_keeper_write = start_cls.write_keeper_memory
+# ゲームが訳さずに書いた形（部屋の名前だけ訳）と、`151_` が先に訳した形の両方を組み直す
+EN_KEEPER_FORMS = (
+    ("ゲームの形", lambda text: text.replace("個室", "Private Room")),
+    ("151_ が訳した形", lambda text: "〈Life Memories〉Let エリス stay in the Private Room for 1 month(s).\n"),
+)
+english_words_game()
+try:
+    for label, form in EN_KEEPER_FORMS:
+        module, ctx, app, choice_cls, start_cls = setup(configure=week1)
+        start_cls.write_keeper_memory = english_keeper_memory(form)
+        keeper = inn_with_keeper(app)
+        app.player.name = "エリス"
+        press(app, "Stay for 1 week")
+        press(app, "個室(100G)")
+        entry = keeper.life_log[-1]
+        check("{}: 実際の期間と訳した部屋の名前".format(label),
+              entry["content"] == "〈Life Memories〉Let エリス stay in the Private Room for 1 week.\n", entry)
+        check("{}: 範囲が7日".format(label), (entry["day_start"], entry["day_end"]) == (100, 107), entry)
+        check("{}: エラーなし".format(label), not ctx.errors, ctx.errors)
+    module, ctx, app, choice_cls, start_cls = setup(
+        configure=lambda m: (week1(m), setattr(m, "PRIVATE_NAME", "角部屋")))
+    start_cls.write_keeper_memory = english_keeper_memory(EN_KEEPER_FORMS[0][1])
+    keeper = inn_with_keeper(app)
+    app.player.name = "エリス"
+    press(app, "Stay for 1 week")
+    press(app, "角部屋 (100G)")
+    check("名前を変えた部屋は設定の名前", "in the 角部屋 for 1 week." in keeper.life_log[-1]["content"],
+          keeper.life_log[-1])
+    module, ctx, app, choice_cls, start_cls = setup()
+    start_cls.write_keeper_memory = english_keeper_memory(EN_KEEPER_FORMS[0][1])
+    keeper = inn_with_keeper(app)
+    app.player.name = "エリス"
+    press(app, app.buttons[0]["text"])
+    press(app, "個室(100G)")
+    check("素の設定なら英語の世界でもゲームの文のまま",
+          keeper.life_log[-1]["content"] == "〈生活の記憶〉エリスをPrivate Roomに3ヵ月間宿泊させた。\n",
+          keeper.life_log[-1])
+finally:
+    start_cls.write_keeper_memory = real_keeper_write
+    sys.modules.pop("scripts.languages", None)
 
 # ================================================================ 語彙
 print("[語彙] quality も料金も当たらないビルド（設定は変えてあるのに、何もしない）")

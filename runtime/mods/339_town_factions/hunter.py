@@ -16,37 +16,77 @@
 - 勝ったら刺客は死ぬ（`config['is_dead']`。GAME.md §2.22）。その勢力からの見られ方と、その街の手配度が下がる。
   逃げたら刺客は生きていて、次に同じ勢力の街に着いたときにまた現れる。負けたらゲームオーバー（ゲームのまま）。
   ゲームは依頼の外の戦闘を衛兵との戦闘として扱うので、手配度と戦闘の締めの語りをここで直す（GAME.md §2.20「特定の人物との戦闘」）
+- 第一声・相手の profile に足す文は足す先のプロンプトの言語の文にする（`lang/<言語>.json`。TECH.md §5.17）。
+  会話の記法は世界の言語の記法にする（`i18n.action_text`。TECH.md §5.17）。
+  人物を考えるプロンプトは日本語のまま、項目の言語と出力の言語の指示だけを替える。
+  戦闘の締めのプロンプトの差し替え（`SUMMARY_LINES`）は、ローダの窓口（`prompts.window`。TECH.md §5.18）で
+  日本語の目印から今の言語の文を引き直し、差し替える文もそのプロンプトの言語で入れる。
+  前の版は送り口（`llm.wrap_outgoing`）で日本語の文だけを差し替えていて、英語のプロンプトには当たらなかった
 """
 import random
 import sys
 import time
 
-from instantale_modloader import arrivals, choices, combat, frames, llm, loads, modfacility, npcs, ui
+from instantale_modloader import (arrivals, battles, choices, combat, frames, i18n, llm, loads, modfacility, modnpc, npcs,
+                                  prompts, ui)
+
+#: 画面の文（ボタン・押した字・物語欄の行）の翻訳関数（TECH.md §5.17）。プロンプトと照合の文は通さない。
+t = i18n.translator(__file__)
 
 ARRIVAL_PRIORITY = 20           # 300（0）・911（10）より先に呼び止める
 CLAIM_PRIORITY = 50             # 刺客との会話は「受けて立つ」だけ（窓口 `choices` の `claim`）
-FIGHT_LABEL = "受けて立つ"
-FIGHT_CHOICE = "{name}の挑戦を受けて立つ"
-END_TEXT = "<行動: {name}の挑戦を受けて立ち、戦いになった>"
-APPEAR_TEXT = "{faction}の{title}、{name}が行く手を塞いだ。"
-WIN_TEXT = "{faction}の{title}を討ったことは、{faction}の者たちにもすぐに伝わるだろう。"
-OPENING = ("<状況: {player}が{town}にいると、あなたが行く手を塞いだ。"
-           "あなたは{faction}の{title}として、{faction}の敵である{player}を討ちに来た。{close}>")
-OPENING_FIRST = "名乗りと共に勝負を挑む第一声を述べよ"
+FIGHT_LABEL = i18n.mark("受けて立つ")
+FIGHT_CHOICE = i18n.mark("{name}の挑戦を受けて立つ")
+#: 会話を閉じるときの行動の本文。記法の頭（`<行動: ` / `<Action: `）は世界の言語でローダが付ける（TECH.md §5.17）。
+END_BODY = i18n.mark("{name}の挑戦を受けて立ち、戦いになった")
+END_TEXT = "<行動: " + END_BODY + ">"
+APPEAR_TEXT = i18n.mark("{faction}の{title}、{name}が行く手を塞いだ。")
+WIN_TEXT = i18n.mark("{faction}の{title}を討ったことは、{faction}の者たちにもすぐに伝わるだろう。")
+#: 刺客の肩書きの予備（LLM が肩書きを返さなかったとき）。台帳とプロンプトには原文のまま書き、
+#: 物語欄に出すときだけ、既定と同じなら引く（`shown_title`）。
+DEFAULT_TITLE = i18n.mark("刺客")
+# 第一声・相手の profile に足す文・プロンプトに入る呼び名の予備は、足す先のプロンプトの言語の文にする
+# （`prompt_text`。`lang/<言語>.json`。表に無い言語は英語。v1.24.0 までは英語の文を `*_EN` に別に持っていた）。
+# 英語の肩書きは画面の訳（`{faction}'s {title}`）と同じ形でつなぐ。
+OPENING = i18n.mark("<状況: {player}が{town}にいると、あなたが行く手を塞いだ。"
+                    "あなたは{faction}の{title}として、{faction}の敵である{player}を討ちに来た。{close}>")
+OPENING_FIRST = i18n.mark("名乗りと共に勝負を挑む第一声を述べよ")
 #: 前に戦って逃げられた刺客（同じ人物がまた現れる）。
-OPENING_AGAIN = "あなたは以前にも{player}に勝負を挑んだが、逃げられている。再び相まみえたことを告げ、勝負を挑む第一声を述べよ"
+OPENING_AGAIN = i18n.mark("あなたは以前にも{player}に勝負を挑んだが、逃げられている。再び相まみえたことを告げ、勝負を挑む第一声を述べよ")
 #: 戦闘の締めの頼み（`guard_battle_summarizer`）は、街での戦闘を衛兵との戦闘と決め打ちしている（実機の頼み）。
-#: 刺客との戦闘の間だけ、決め打ちの2文を差し替える。
+#: 刺客との戦闘の間だけ、決め打ちの2文を差し替える。`(ゲームの文の日本語の目印, 差し替える文の原文)`。
+#: 目印の今の言語の形は窓口が引き直す（英語の文は手で直した表 `data/prompt_map_fixes.json`）。
+SUMMARY_MANAGER = "guard_battle_summarizer"
 SUMMARY_LINES = (
-    ("プレイヤーキャラはこのエリアで犯罪者として指名手配されている。", "プレイヤーキャラは{faction}から敵とみなされている。"),
+    ("プレイヤーキャラはこのエリアで犯罪者として指名手配されている。",
+     i18n.mark("プレイヤーキャラは{faction}から敵とみなされている。")),
     ("先ほど衛兵に発見されて戦闘が始まり、そして終了した。",
-     "先ほど{faction}の{title}である{name}に勝負を挑まれ、受けて立って戦闘が始まり、そして終了した。"))
-NOTE = ("【刺客】あなたは{faction}の{title}。{faction}の命を受け、{faction}の敵である{player}を討つために来た。"
-        "言葉で引き下がることはなく、話が済めば力ずくで決着をつけるつもりでいる。")
+     i18n.mark("先ほど{faction}の{title}である{name}に勝負を挑まれ、受けて立って戦闘が始まり、そして終了した。")))
+NOTE = i18n.mark("【刺客】あなたは{faction}の{title}。{faction}の命を受け、{faction}の敵である{player}を討つために来た。"
+                 "言葉で引き下がることはなく、話が済めば力ずくで決着をつけるつもりでいる。")
+
+# 前の版は会話の記法の英語（`END_TEXT_EN`）を別に持っていた。今は本文を lang/ から引き、頭はローダが付ける（`end_text`）。
+#: プロンプトに入る呼び名の予備（主人公・街。肩書きの予備は `DEFAULT_TITLE` で、台帳には原文のまま書く）。
+PLAYER_FALLBACK = i18n.mark("旅人")
+TOWN_FALLBACK = i18n.mark("この街")
+#: 刺客の profile の頭（勢力と肩書き）と、来歴の `incident` の刺客の呼び名。
+#: 人物と台帳に書く語なので、引く言語は前の版と同じ今のプロンプトの言語。
+PROFILE_HEAD = i18n.mark("{faction}の{title}。{profile}")
+HUNTER_NAME = i18n.mark("{faction}の{title}")
+#: 肩書きと口調の上限（字）。英語は日本語の1字がおよそ2.5字に当たる見積もり（16 → 40、120 → 300）。
+#: 表に無い言語は英語の値（`prompt_pick`）。
+TITLE_MAX_BY_LANGUAGE = {"ja": 16, "en": 40}
+SPEECH_STYLE_CHARS = {"ja": 120, "en": 300}
+#: 答えの名前と人物の欄を切る字数（言語コード → 欄 → 字数）。日本語の値は前の版の値（ローダの `npcs` の既定）。
+#: 英語の値は `320_` の `TEXT_LIMITS` と同じ（英語の答えが日本語の字数で切れて欠けていたため）。
+#: 名前は立ち絵のフォルダ名になるので上限を残す。表に無い言語は英語の値（日本語より短い字数で切らないため）。
+TEXT_LIMITS = {
+    "ja": {"name": 24, "profile": 400, "personality": 400, "look_description": 400},
+    "en": {"name": 40, "profile": 900, "personality": 500, "look_description": 600},
+}
 MANAGER_NAME = "mod_town_factions_hunter"
 COMPOSE_TIMEOUT = 90.0
 COMPOSE_MAX_TOKENS = 900
-NAME_MAX = 24
 TITLE_MAX = 16
 TAKEN_NAMES_MAX = 20
 #: ゲームが人物の難易度を切る上限（`scripts.functions.clamp_npc_difficulty_value`。10-21 に実測）
@@ -59,10 +99,7 @@ WAITING_TTL = IDLE_TIMEOUT + 10.0
 FIGHT_KEYS = ("npc", "faction", "area", "wanted", "faction_name", "title", "name", "base_hp")
 BATTLE_CLS = "BattleStartManager"
 SPECIFIC_ENEMY = "specific"
-BUSY_FLAGS = ("in_battle", "in_boss_battle", "in_colosseum_battle", "in_conversation",
-              "in_free_input", "in_action_in_conversation")
-CATEGORIES = ("young man", "young woman", "teenage boy", "teenage girl",
-              "middle-aged man", "middle-aged woman", "old man", "old woman")
+CATEGORIES = npcs.LOOK_CATEGORIES   # 立ち絵の見た目の種類（ローダの npcs が持つ）
 
 PROMPT = (
     "あなたはゲームの世界で、ある勢力が主人公のもとへ差し向ける刺客の人物を1人考える係です。\n"
@@ -75,42 +112,71 @@ PROMPT = (
     "既にいる人物（名前をかぶらせない）: {taken}\n"
     "\n"
     "次の項目を考えてください。\n"
-    "- title: 日本語。勢力の中での役職や肩書き。勢力の種類と説明に合わせる（例の形式:「異端審問官」「回収官」「執行人」）\n"
-    "- name: 日本語。この人物の名前。役職は含めない\n"
-    "- profile: 日本語。経歴と、勢力の命で主人公を討ちに来た経緯。2〜3文\n"
-    "- personality: 日本語。性格。1〜2文\n"
-    "- speech_style: 日本語。口調の特徴。1文\n"
-    "- look_description: 日本語。見た目。1〜2文\n"
+    "- title: {language}。勢力の中での役職や肩書き。勢力の種類と説明に合わせる（例の形式:「異端審問官」「回収官」「執行人」）\n"
+    "- name: {language}。この人物の名前。役職は含めない\n"
+    "- profile: {language}。経歴と、勢力の命で主人公を討ちに来た経緯。2〜3文\n"
+    "- personality: {language}。性格。1〜2文\n"
+    "- speech_style: {language}。口調の特徴。1文\n"
+    "- look_description: {language}。見た目。1〜2文\n"
     "- category: 英語。次のどれか1つ: {categories}\n"
     "- look: 英語。外見を表す短い句を5つ、カンマ区切り。1つ目は category と同じ語にする\n"
 )
 
 
-def clean_text(value, limit=400):
-    if not isinstance(value, str):
-        return ""
-    return " ".join(value.split())[:limit]
+clean_text = npcs.clean_text
 
 
-def clean_name(value, limit=NAME_MAX):
-    """名前はそのままファイルパスになる（GAME.md §2.15）。危ない字は落とす（`320_` と同じ）。"""
-    name = clean_text(value, limit * 2)
-    for bad in "\\/:*?\"<>|":
-        name = name.replace(bad, "")
-    return name.strip()[:limit]
+clean_name = npcs.clean_name
 
 
-def clean_category(value):
-    text = clean_text(value, 40).lower().strip()
-    for known in CATEGORIES:
-        if known in text:
-            return known
-    return CATEGORIES[0]
+clean_category = npcs.clean_category
 
 
-def clean_look(value, category):
-    tokens = [token.strip() for token in clean_text(value, 240).split(",")]
-    return [category] + [token for token in tokens if token and token.lower() != category][:7]
+clean_look = npcs.clean_look
+
+
+def end_text(name, lang=None):
+    """刺客の会話を閉じるときの end_text。`lang` を省けば世界の言語。本文の訳の無い言語は英語。"""
+    lang = lang or i18n.context().world
+    return i18n.action_text(t(END_BODY, name=name, _lang=lang), lang)
+
+
+def prompt_text(text, lang=None):
+    """ゲームのプロンプトに足す文 `text`（原文）の、言語 `lang`（省けば今のプロンプトの言語）の形（埋めない）。
+
+    第一声・会話の notes では、`lang` にリクエストの言語を渡す。表に無い言語は英語（TECH.md §5.17）。
+    """
+    return t(text, _lang=lang or llm.prompt_language())
+
+
+def prompt_pick(table, lang=None):
+    """言語ごとの値の表（字数）から言語 `lang`（省けば今のプロンプトの言語）の値。表に無い言語は英語の値。"""
+    return t.pick(table, _lang=lang or llm.prompt_language())
+
+
+def text_limit(field, lang=None):
+    """答えの欄 `field` を切る字数。`lang` を省けば今のプロンプトの言語。"""
+    return prompt_pick(TEXT_LIMITS, lang)[field]
+
+
+def prompt_title(title, lang=None):
+    """プロンプトに入れる肩書き。既定の予備（`DEFAULT_TITLE`）のときだけ言語 `lang` の語にする。"""
+    return prompt_text(DEFAULT_TITLE, lang) if title == DEFAULT_TITLE else title
+
+
+def summary_lines(fight, lang="ja"):
+    """刺客との戦闘の締めの頼みで差し替える `(ゲームの文の日本語の目印, 埋めた文)` の並び。
+
+    文は言語 `lang`（足す先のプロンプトの言語）の形で引き、肩書きは `prompt_title` で同じ言語にする。
+    """
+    title = prompt_title(fight["title"], lang)
+    return [(old, prompt_text(new, lang).format(faction=fight["faction_name"], title=title, name=fight["name"]))
+            for old, new in SUMMARY_LINES]
+
+
+def shown_title(title):
+    """物語欄に出す肩書き。既定の予備（`DEFAULT_TITLE`）のときだけ画面の言葉で引く（LLM が付けた肩書きは書いたまま）。"""
+    return t(DEFAULT_TITLE) if title == DEFAULT_TITLE else title
 
 
 def install(env):
@@ -122,22 +188,23 @@ def install(env):
     screen = ui.Screen(ctx, write, tag="hunter")
     rng = getattr(env, "rng", None) or random.Random()
     owner = env.owner + ":hunter"
-    state = {"opening": None, "fight": None, "waiting": None, "making": False, "accepting": False}
+    state = {"fight": None, "waiting": None, "making": False, "accepting": False}
     arrivals.install(ctx, write)
+    # 刺客が起こした会話の第一声の差し替えは、ローダの第一声の予約（`arrivals.opening`）に預ける（TECH.md §3.3.21）。
+    arrivals.install_opening(ctx, write)
 
     # ------------------------------------------------------------ 読む
     def character(app, npc_id):
         return ui.character_of(app, npc_id)
 
     def alive(app, npc_id):
+        """引ける人物で、死の印が無い（人物が引けなければ生きていないとみなす）。"""
         found = character(app, npc_id)
-        config = getattr(found, "config", None)
-        return found is not None and not (isinstance(config, dict) and config.get("is_dead"))
+        return found is not None and not npcs.is_dead(found)
 
     def place_of(app):
         """`(土地, 土地の id, 施設の id)`。読めなければ None。"""
-        player = getattr(app, "player", None)
-        facility = getattr(player, "location", None)
+        facility = ui.current_facility(app)     # ロード直後の施設 id の文字列も引き当てる
         facility_id = getattr(facility, "id", None)
         area = ui.current_area(app)
         area_id = ui.area_id_of(area)
@@ -153,21 +220,11 @@ def install(env):
         except Exception:
             ctx.log_exc("town factions: get_area_average_difficulty failed")
             value = None
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not frames.is_number(value):
             return 20
         return min(DIFFICULTY_MAX, max(1, int(round(value))))
 
-    def exp_level_for(difficulty):
-        """経験値レベル。ゲーム自身の対応表で引く（呼べなければ近似。`320_` / `336_` と同じ）。"""
-        table = getattr(sys.modules.get("scripts.functions"), "get_npc_exp_level", None)
-        if callable(table):
-            try:
-                level = table(difficulty)
-                if isinstance(level, int) and not isinstance(level, bool):
-                    return min(100, max(1, level))
-            except Exception:
-                ctx.log_exc("town factions: get_npc_exp_level failed")
-        return min(100, max(1, difficulty + 5))
+    exp_level_for = npcs.exp_level
 
     def faction_here(app, ledger):
         """いまの街の勢力 `(勢力, 段階)`。勢力の街でなければ `(None, None)`。"""
@@ -181,8 +238,7 @@ def install(env):
         row = (ledger.get("standing") or {}).get(faction_id) or {}
         return faction, rules.standing_stage(row.get("score", 0))
 
-    def busy(app):
-        return [flag for flag in BUSY_FLAGS if getattr(app, flag, False)]
+    busy = ui.busy_flags                # 立っている忙しさの旗（ゲームの旗の表はローダの ui.BUSY_FLAGS）
 
     def waiting_now():
         """呼び止めを待っている刺客の id。待っていなければ None（取りやめ・時間切れで戻らなかった印は古くなったら捨てる）。"""
@@ -333,11 +389,11 @@ def install(env):
         for attr in ("original_ability_scores", "ability_scores"):
             scores = getattr(made, attr, None)
             if isinstance(scores, dict):
-                setattr(made, attr, {k: int(round(v * boost)) if isinstance(v, (int, float)) and not isinstance(v, bool)
+                setattr(made, attr, {k: int(round(v * boost)) if frames.is_number(v)
                                      else v for k, v in scores.items()})
         for attr in ("original_max_hp", "max_hp", "attack_power", "magic_power"):
             value = getattr(made, attr, None)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if frames.is_number(value):
                 setattr(made, attr, int(round(value * boost)))
         if isinstance(getattr(made, "max_hp", None), int):
             made.current_hp = made.max_hp
@@ -349,46 +405,44 @@ def install(env):
              "speech_style": (str, ...), "look_description": (str, ...), "category": (str, ...),
              "look": (str, ...)},
             label="faction hunter")
-        player = getattr(getattr(app, "player", None), "name", "") or "主人公"
+        player = ui.player_name(app, "主人公")
         standing = (ledger.get("standing") or {}).get(faction["id"]) or {}
-        title_line = "勢力の者たちは主人公を「{}」と呼んでいる。".format(standing["title"]) \
+        # 勢力内での呼び名は台帳には全文。プロンプトに入れるときだけ切る（`rules.title_for_prompt`）
+        title_line = "勢力の者たちは主人公を「{}」と呼んでいる。".format(rules.title_for_prompt(standing["title"])) \
             if standing.get("title") else ""
-        taken = list(npcs_names(app))[-TAKEN_NAMES_MAX:]
+        # 頼みに見せる既存の名前も、答えを弾く判定（下）と同じ集め方にする（`modnpc.names_in_use`）
+        taken = list(modnpc.names_in_use(app))[-TAKEN_NAMES_MAX:]
+        # プロンプトは日本語のまま。項目の言語の名前と出力の言語の指示だけを今のプロンプトの言語にする（TECH.md §5.3）
         prompt = PROMPT.format(
             faction=faction["name"], kind=faction.get("kind") or "勢力", note=faction.get("note") or "",
             player=player, title_line=title_line, town=getattr(area, "name", "") or "",
-            notes=clean_text(area_notes(area), 600), difficulty=difficulty,
-            taken="、".join(taken) or "なし", categories=", ".join(CATEGORIES))
-        data = llm.ask(ctx, MANAGER_NAME, [{"role": "user", "content": prompt}], timeout=COMPOSE_TIMEOUT,
-                       structure=structure, max_tokens=COMPOSE_MAX_TOKENS, label="faction hunter", write=write)
+            notes=clean_text(area_notes(area), None), difficulty=difficulty,     # 街の様子は材料なので切らない
+            taken="、".join(taken) or "なし", categories=", ".join(CATEGORIES),
+            language=llm.language_name())
+        data = llm.ask(ctx, MANAGER_NAME, llm.add_language_rule([{"role": "user", "content": prompt}]),
+                       timeout=COMPOSE_TIMEOUT, structure=structure, max_tokens=COMPOSE_MAX_TOKENS,
+                       label="faction hunter", write=write)
         if not isinstance(data, dict):
             return None
-        name = clean_name(data.get("name"))
-        title = clean_name(data.get("title"), TITLE_MAX) or "刺客"
-        if not name or name in npcs_names(app):
+        name = clean_name(data.get("name"), text_limit("name"))
+        title = clean_name(data.get("title"), prompt_pick(TITLE_MAX_BY_LANGUAGE)) or "刺客"
+        # かぶりは実行時の名簿・セーブの素データ・MOD の人物まで見る（`modnpc.names_in_use`）。
+        # 名簿だけだと、まだ実体になっていない人や 330/331 の主と同じ名前ができ、名前で引く所で別人に当たる
+        if not name or name in modnpc.names_in_use(app):        # 答えを待つ間に増えた名前も見る
             write("hunter: unusable name {!r}".format(data.get("name")))
             return None
         category = clean_category(data.get("category"))
         return {"name": name, "title": title,
-                "profile": "{}の{}。{}".format(faction["name"], title, clean_text(data.get("profile"))),
-                "personality": clean_text(data.get("personality")),
-                "speech_style": clean_text(data.get("speech_style"), 120),
-                "look_description": clean_text(data.get("look_description")),
+                "profile": prompt_text(PROFILE_HEAD).format(
+                    faction=faction["name"], title=prompt_title(title),
+                    profile=clean_text(data.get("profile"), text_limit("profile"))),
+                "personality": clean_text(data.get("personality"), text_limit("personality")),
+                "speech_style": clean_text(data.get("speech_style"), prompt_pick(SPEECH_STYLE_CHARS)),
+                "look_description": clean_text(data.get("look_description"), text_limit("look_description")),
                 "category": category, "look": clean_look(data.get("look"), category),
                 "job": "adventure", "age": 30, "experience_level": exp_level_for(difficulty)}
 
-    def npcs_names(app):
-        characters = getattr(getattr(app, "world", None), "characters", None)
-        return [name for name in (getattr(c, "name", None) for c in (characters or {}).values())
-                if isinstance(name, str) and name]
-
-    def area_notes(area):
-        notes = getattr(area, "descriptions", None)
-        if isinstance(notes, dict):
-            for key in ("overview", "area_description", "facilities"):
-                if isinstance(notes.get(key), str) and notes[key].strip():
-                    return notes[key]
-        return ""
+    area_notes = npcs.area_notes
 
     # ------------------------------------------------------------ 呼び止める
     def launch(app, npc_id):
@@ -450,49 +504,46 @@ def install(env):
                 worlds.save(key)
             name = row.get("name") or ui.character_name(app, npc_id)
             area = ui.current_area(app)
-            state["opening"] = {"npc": npc_id, "at": _now(), "town": getattr(area, "name", "") or "",
-                                "faction": faction.get("name", ""), "title": row.get("title") or "刺客",
-                                "again": again}
-            screen.say(app, APPEAR_TEXT.format(faction=faction.get("name", ""), title=row.get("title") or "刺客",
-                                               name=name))
+            mark = {"npc": npc_id, "town": getattr(area, "name", "") or "",
+                    "faction": faction.get("name", ""), "title": row.get("title") or "刺客", "again": again}
+            screen.say(app, t(APPEAR_TEXT, faction=faction.get("name", ""),
+                              title=shown_title(row.get("title") or DEFAULT_TITLE), name=name))
+            # 第一声は、この刺客との会話（相手の id が同じ）のときだけ「呼び止めて勝負を挑む」に差し替える。
+            # 始まらなかった会話の予約は、次の会話の始まりで窓口が捨てる（別の相手の第一声を書き替えない）
+            arrivals.opening(app, owner, npc_id, lambda call: opening_text(call, mark), ttl=OPENING_TTL,
+                             write=write)
             write("hunter: {} launch process_choice(ConversationStartManager, {!r})".format(npc_id, name))
             try:
                 app.process_choice(manager_cls(app, npc_id), name)
             except Exception:
                 ctx.log_exc("town factions: cannot start the hunter's conversation")
-                state["opening"] = None
+                arrivals.cancel_opening(owner)
                 arrivals.withdraw(app, owner)
 
         screen.when_idle(app, start, timeout=IDLE_TIMEOUT, cancel_if=gone, tag="hunter")
 
-    @ctx.wrap("scripts.llm.llm_manager:conversation_starter", required=False)
-    def conversation_starter(orig, *args, **kwargs):
-        """刺客が起こした会話のときだけ、開始の合図を「呼び止めて勝負を挑む」に差し替える（`300_` と同じ形）。
+    def opening_text(call, mark):
+        """刺客が起こした会話の第一声（窓口 `arrivals.opening` が差し替えの時に呼ぶ。`300_` と同じ形）。"""
+        # 第一声のプロンプトの言語の文を入れる（`prompt_text`）。言語は窓口が渡すリクエストの言語
+        # （`call.lang`。包んだ第一声の関数のモジュールの言語）。前の版のローダには無いので今のプロンプトの言語
+        lang = getattr(call, "lang", None)
+        player = ui.player_name(call.app, prompt_text(PLAYER_FALLBACK, lang))
+        close = prompt_text(OPENING_AGAIN if mark.get("again") else OPENING_FIRST, lang)
+        text = prompt_text(OPENING, lang).format(
+            player=player, town=mark["town"] or prompt_text(TOWN_FALLBACK, lang),
+            faction=mark["faction"], title=prompt_title(mark["title"], lang), close=close.format(player=player))
+        write("hunter: opening for {} -> {!r}".format(mark["npc"], text[:60]))
+        return text
 
-        引数は受け取った形（位置かキーワード）のまま渡し、`messages` だけを来た側に合わせて差し替える。
-        """
-        mark, state["opening"] = state["opening"], None
-        messages = frames.arg(args, kwargs, "messages", 0)
-        if mark is None or _now() - mark["at"] > OPENING_TTL or not isinstance(messages, list) \
-                or not messages or not isinstance(messages[-1], dict):
-            return orig(*args, **kwargs)
-        app = ui.find_app()
-        player = getattr(getattr(app, "player", None), "name", "") or "旅人"
-        replacement = dict(messages[-1])
-        close = (OPENING_AGAIN if mark.get("again") else OPENING_FIRST).format(player=player)
-        replacement["content"] = OPENING.format(player=player, town=mark["town"] or "この街",
-                                                faction=mark["faction"], title=mark["title"], close=close)
-        write("hunter: opening for {} -> {!r}".format(mark["npc"], replacement["content"][:60]))
-        args, kwargs, _ = frames.replace_arg(args, kwargs, "messages", 0, messages[:-1] + [replacement])
-        return orig(*args, **kwargs)
-
-    def note(app, ledger, npc_id, player):
-        """会話に足す文（`notes` の中から呼ぶ）。刺客でなければ None。"""
+    def note(app, ledger, npc_id, player, lang=None):
+        """会話に足す文（`notes` の中から呼ぶ。`lang` はリクエストの言語）。刺客でなければ None。"""
         row = rules.hunter_of(ledger, npc_id)
         if row is None or row.get("status") not in rules.HUNTER_ALIVE:
             return None
         faction = rules.faction_by_id(ledger, row.get("faction")) or {}
-        return NOTE.format(faction=faction.get("name", ""), title=row.get("title") or "刺客", player=player)
+        return prompt_text(NOTE, lang).format(
+            faction=faction.get("name", ""), title=prompt_title(row.get("title") or DEFAULT_TITLE, lang),
+            player=player)
 
     # ------------------------------------------------------------ 「会話を終了する」を「受けて立つ」に
     # 刺客との会話は、ゲームの「会話を終了する」（spec はそのまま）を「受けて立つ」の文言で出すだけにする
@@ -518,7 +569,7 @@ def install(env):
         if npc_id is None:
             return None
         # 雇うのような会話のボタンも出さない（受けて立つほかに道を残さない）
-        return [choices.Choice(FIGHT_LABEL, on_press=lambda app: accept(app, npc_id, end_entry), base=end_entry)]
+        return [choices.Choice(t(FIGHT_LABEL), on_press=lambda app: accept(app, npc_id, end_entry), base=end_entry)]
 
     def accept(app, npc_id, entry):
         name = ui.character_name(app, npc_id)
@@ -542,7 +593,7 @@ def install(env):
             # 待機表示を解いてから戦闘へ。元の選択肢は塗り直さない（戦闘が自分の選択肢を組む）
             state["accepting"] = False
             screen.busy_off(app, restore=False)
-            screen.start_phase(app, phase, FIGHT_CHOICE.format(name=name))
+            screen.start_phase(app, phase, t(FIGHT_CHOICE, name=name))
 
         def abort(reason):
             write("hunter: could not close the talk ({})".format(reason))
@@ -554,7 +605,8 @@ def install(env):
         # 会話の終了処理が選択肢を組み直して塗るときも覆い直す（`cover_after_refresh`。覆うだけでは 0.8 秒ほど見えた。実機）
         state["accepting"] = True
         screen.busy_on(app)
-        screen.end_conversation(app, entry, fight, end_text=END_TEXT.format(name=name), on_abort=abort)
+        screen.end_conversation(app, entry, fight, end_text=end_text(name),
+                                on_abort=abort)
         return None
 
     # 「受けて立つ」だけにするのは `claim`。ほかの MOD の足すボタンも出ない
@@ -591,16 +643,16 @@ def install(env):
                     priority=CLAIM_PRIORITY, owner=owner)
 
     # ------------------------------------------------------------ 戦闘
-    @ctx.wrap("__main__:BattleStartManager.__init__", required=False, safe=True)
-    def battle_start(orig, self, *args, **kwargs):
-        """刺客との戦闘を見分ける（受けて立った戦闘も、会話の自由行動から入った戦闘も）。"""
-        result = orig(self, *args, **kwargs)
-        app = args[0] if args else kwargs.get("app")
-        enemy_type = args[1] if len(args) > 1 else kwargs.get("enemy_type")
-        content = args[2] if len(args) > 2 else kwargs.get("enemy_content")
+    def battle_start(call):
+        """戦闘を組んだ後（窓口 `battles` の `BUILD` の after。TECH.md §3.3.21）。
+
+        刺客との戦闘を見分ける（受けて立った戦闘も、会話の自由行動から入った戦闘も）。
+        引数（app・enemy_type・enemy_content）は窓口が名前でも位置でも読んで `call` に載せる。
+        """
+        app, enemy_type, content = call.app, call.enemy_type, call.enemy_content
         state["fight"] = None             # 前の戦闘の印を持ち越さない（ゲームオーバーの後など）
         if enemy_type != SPECIFIC_ENEMY or not isinstance(content, (list, tuple)) or app is None:
-            return result
+            return
         ledger = env.ensure(app)
         for npc_id in content:
             row = rules.hunter_of(ledger or {}, npc_id)
@@ -626,7 +678,8 @@ def install(env):
                 worlds.save(key)
             write("hunter: {} fight armed in area {} (wanted {})".format(npc_id, area_id, state["fight"]["wanted"]))
             break
-        return result
+
+    battles.on(owner, ctx, (battles.BUILD,), after=battle_start, write=write)
 
     def party_factor(app):
         companions = len(list(ui.party_member_ids(app)))
@@ -655,7 +708,7 @@ def install(env):
         current = getattr(found, "current_hp", base)
         boosted = int(round(base * factor))
         found.max_hp = boosted
-        if isinstance(current, (int, float)) and not isinstance(current, bool) and current > 0:
+        if frames.is_number(current) and current > 0:
             found.current_hp = max(1, int(round(boosted * min(1.0, current / float(base)))))
         write("hunter: {} hp x{:.2f} for {} companion(s): {} -> {}".format(npc_id, factor, companions, base, boosted))
         return kept
@@ -673,7 +726,7 @@ def install(env):
         found.max_hp = base
         if isinstance(getattr(found, "original_max_hp", None), int):
             found.original_max_hp = base
-        if not won and isinstance(current, (int, float)) and not isinstance(current, bool) and isinstance(top, (int, float)) and top > 0:
+        if not won and frames.is_number(current) and isinstance(top, (int, float)) and top > 0:
             found.current_hp = max(1, int(round(base * max(0.0, min(1.0, current / float(top))))))
 
     def fighting_hunter(app, enemy):
@@ -755,47 +808,46 @@ def install(env):
 
     loads.on(owner, ctx, (loads.LOAD,), after=after_load, write=write)
 
-    def battle_end(orig, self, *args, **kwargs):
+    # 戦闘の終わり（ふつうの戦闘と自由行動からの戦闘。闘技場は刺客と戦わない）は窓口 `battles` に預ける（TECH.md §3.3.21）。
+    def battle_end_before(call):
         try:
-            rearm(getattr(self, "app", None) or ui.find_app(), "battle end")
+            rearm(call.app, "battle end")
         except Exception:
             ctx.log_exc("town factions: cannot re-arm the hunter's fight at the battle end")
-        result = orig(self, *args, **kwargs)
+
+    def battle_end_after(call):
+        """`orig` が返った後だけ（投げた回は印を残す。前と同じ）。`call.end_type` は `orig` の後に読み直した値。"""
         fight, state["fight"] = state["fight"], None
         if fight is not None:
             try:
-                settle(getattr(self, "app", None) or ui.find_app(), fight, getattr(self, "end_type", None))
+                settle(call.app, fight, call.end_type)
             except Exception:
                 ctx.log_exc("town factions: cannot settle the hunter's battle")
-        return result
 
-    for target in ("__main__:BattleEndManager.end_phase", "__main__:BattleEndInFreeAction.end_phase"):
-        ctx.wrap(target, required=False, safe=True)(battle_end)
+    battles.on(owner, ctx, (battles.END_NORMAL, battles.END_FREE), before=battle_end_before,
+               after=battle_end_after, write=write)
 
-    def rewrite_summary(texts, site):
+    # 戦闘の締めの頼みの差し替えはローダの窓口の後の段（`prompts.window(late=True)`。TECH.md §5.18）。
+    # 前の版は送り口（`llm.wrap_outgoing`）で全部の頼みの本文を見ていた。後の段は窓口の書き換えの後に
+    # 登録の新しい順で呼ばれるので、同じ頼みに書き足すほかの MOD との前後は前と同じ
+    summary = prompts.window(owner, ctx, SUMMARY_MANAGER, write=write, late=True)
+
+    @summary.edit
+    def rewrite_summary(p):
         """刺客との戦闘の締めの頼みを、衛兵との戦闘の決め打ちから刺客との勝負に直す（`SUMMARY_LINES`）。"""
         fight = state["fight"]
         if fight is None:
-            return None
-        changed, out = False, []
-        for text in texts:
-            for old, new in SUMMARY_LINES:
-                if old in text:
-                    text = text.replace(old, new.format(faction=fight["faction_name"], title=fight["title"],
-                                                        name=fight["name"]))
-                    changed = True
-            out.append(text)
-        if changed:
-            write("hunter: {} the battle summary told as the hunter's challenge ({})".format(fight["npc"], site))
-        return out if changed else None
-
-    llm.wrap_outgoing(ctx, rewrite_summary, label="town factions hunter")
+            return
+        hits = sum(1 for old, new in summary_lines(fight, p.lang) if p.replace(old, new))
+        if hits:
+            write("hunter: {} the battle summary told as the hunter's challenge ({}@{})".format(
+                fight["npc"], p.manager, p.lang))
 
     def settle(app, fight, end_type):
         npc_id = fight["npc"]
         found = character(app, npc_id)
         hp = getattr(found, "current_hp", None)
-        won = end_type == "won" or (isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 0)
+        won = end_type == "won" or (frames.is_number(hp) and hp <= 0)
         lower_after_fight(found, fight, won)
         key = worlds.playthrough(app)
         cfg = env.cfg()
@@ -818,6 +870,7 @@ def install(env):
                     npc_id, end_type, hp, current, after))
                 return
             row["status"] = rules.HUNTER_DEAD
+            # 印はゲームの人物の config に立てる（刺客は npcs.make_npc で作ったゲームの人物。GAME.md §2.22）
             config = getattr(found, "config", None)
             if isinstance(config, dict):
                 config["is_dead"] = True
@@ -825,7 +878,8 @@ def install(env):
             rules.apply_moves(ledger, moves)
             _written, changed = rules.record_moves(
                 ledger, moves, day=ui.game_day(app), kind=rules.HUNTER,
-                incident="{}の{}".format(faction.get("name", ""), row.get("title") or "刺客"))
+                incident=prompt_text(HUNTER_NAME).format(
+                    faction=faction.get("name", ""), title=prompt_title(row.get("title") or DEFAULT_TITLE)))
             worlds.save(key)
         record = ui.area_record(getattr(app, "player", None), fight["area"])
         current = ui.lawfulness_of(record)
@@ -836,7 +890,8 @@ def install(env):
             npc_id, end_type, moves, current, after, fight["wanted"]))
         if changed:
             env.notify(key)
-        screen.say(app, WIN_TEXT.format(faction=faction.get("name", ""), title=row.get("title") or "刺客"))
+        screen.say(app, t(WIN_TEXT, faction=faction.get("name", ""),
+                          title=shown_title(row.get("title") or DEFAULT_TITLE)))
 
     def after_move(call):
         """施設に着いた後（ローダの窓口 `arrivals`。TECH.md §3.3.21）。"""

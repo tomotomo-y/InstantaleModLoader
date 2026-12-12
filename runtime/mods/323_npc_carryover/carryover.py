@@ -45,13 +45,12 @@ import json
 import os
 import zipfile
 
+import instantale_modloader as _loader
+from instantale_modloader import npcs as _npcs
 from instantale_modloader import saves as _saves
 from instantale_modloader.saves import data_dir, worlds_dir
 
 # 再輸出（下の説明）。
-DATA_VENDOR = _saves.DATA_VENDOR
-SAVE_KEY = _saves.SAVE_KEY
-decode = _saves.decode
 list_worlds = _saves.list_worlds
 read_save = _saves.read_save
 save_path = _saves.save_path
@@ -82,6 +81,32 @@ PENDING_NAME = "pending.json"
 PENDING = "pending"
 PLACED = "placed"
 SKIPPED = "skipped"
+#: 置いた後に、その世界で新しい主人公を始めた予約。置いた周回のセーブはもう無いので、置き直さない。
+ENDED = "ended"
+ENDED_REASON = "新しい主人公で始めたので持ち越さない"
+
+
+def end_reservations(rows, world, when) -> list:
+    """その世界で置いた予約を「終了」にする（新しい主人公を始めたとき）。終えた名前を返す。
+
+    ゲームは新しい主人公のセーブを骨格から組み直すので、置いた NPC は消える（GAME.md §2.32）。
+    置いたまま保存されていない予約は、次のロードで「待機」に戻して置き直す作り（`unsaved`）なので、
+    ここで終えないと前の周回の持ち込みが新しい主人公の世界へ持ち越される。
+    まだ置いていない予約（待機）はどの周回にも入っていないので、そのまま新しい主人公の世界へ置く。
+    """
+    ended = []
+    for row in rows:
+        if row.get("status") == PLACED and row.get("target_world") == world:
+            row["status"] = ENDED
+            row["ended_at"] = when
+            row["reason"] = ENDED_REASON
+            ended.append(str(row.get("name") or row.get("zip") or "?"))
+    return ended
+
+#: 記憶の置き場（`311_` と `403_` の `state/` のフォルダ名）と zip の中の鍵。
+#: 書き出す `tool.py` と取り込む `npc_carryover.py` の両方が読む。
+MEMORY_STORES = (("npc_profiles", "profile"),
+                 ("npc_social_memory", "social"))
 
 #: 置ける施設（`npc_carryover.py` の「誰をどこへ」。実セーブに出る `facility_type`）。
 PLACEABLE_TYPES = ("guild", "inn")
@@ -198,8 +223,6 @@ def image_dir_of(npc, world: str = "", base: str = "") -> str:
     return ""
 
 
-# ---- セーブの読み --------------------------------------------------------
-
 # ---- セーブの中を読む ----------------------------------------------------
 
 def npcs_of(save) -> dict:
@@ -214,11 +237,11 @@ def affinity_of(npc) -> tuple:
     （実セーブで両方あった。103人の世界で str 57 / list 46）。
     配列のときの先頭が関係の側で、2つ目以降は魅力の話なので採らない。
     """
-    player = ((npc or {}).get("relationship") or {}).get("player")
-    if not isinstance(player, dict):
+    player = _npcs.player_row(npc or {})
+    if player is None:
         return None, ""
-    value = player.get("affinity")
-    affinity = value if isinstance(value, int) and not isinstance(value, bool) else None
+    # 数の読み方はローダの1か所（float は切り捨てた int。読めないものとして扱わない）
+    affinity = _npcs.affinity_value(npc)
     text = player.get("affinity_text")
     if isinstance(text, list):
         text = next((item for item in text if isinstance(item, str)), "")
@@ -283,22 +306,10 @@ def location_of(save, npc) -> tuple:
             (facility or {}).get("name") or "")
 
 
-def name_exists(npcs, name: str, except_id: str = None) -> bool:
-    """同じ名前の NPC が居るか。エディタの `NameExists` と同じ完全一致。"""
-    if not name:
-        return False
-    for npc_id, npc in (npcs or {}).items():
-        if except_id is not None and str(npc_id) == str(except_id):
-            continue
-        if isinstance(npc, dict) and npc.get("name") == name:
-            return True
-    return False
-
-
 # ---- エクスポート（zip の書き）------------------------------------------
 
 def export(npc, world: str, npc_id: str, dest: str, extra=None,
-           base: str = "") -> str:
+           base: str = "", image_world: str = "") -> str:
     r"""NPC 1体を zip に書き出す。書けたら書いた場所を返す。
 
     | 引数 | |
@@ -307,6 +318,7 @@ def export(npc, world: str, npc_id: str, dest: str, extra=None,
     | `world` / `npc_id` | 出どころ。取り込み側の表示と記録に使う |
     | `dest` | 書き出す先の zip |
     | `extra` | `carryover.json` に入れる追加分（記憶）。無ければ書かない |
+    | `image_world` | 立ち絵を探す `worlds\` の下のフォルダ名。省けば `world`（世界名とフォルダ名が食い違う世界では道具がフォルダ名を渡す） |
 
     `display_position_in_battle` だけ落とす（エディタの `SanitizeForExport` と
     同じ。戦闘中の並び順は持ち越さない）。
@@ -330,7 +342,7 @@ def export(npc, world: str, npc_id: str, dest: str, extra=None,
     tmp = dest + ".writing"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(NPC_ENTRY, json.dumps(wrapper, ensure_ascii=False, indent=1))
-        for path, arcname in image_files(world, record, base):
+        for path, arcname in image_files(image_world or world, record, base):
             zf.write(path, IMAGE_PREFIX + arcname)
         if extra:
             zf.writestr(EXTRA_ENTRY,
@@ -344,7 +356,8 @@ def image_files(world: str, npc, base: str = "") -> list:
 
     場所は `image_dir_of`（`image_src` の絶対パス由来）。
     """
-    folder = image_dir_of(npc, world, base) if isinstance(npc, dict) else         characters_dir(world, npc or "", base)
+    folder = (image_dir_of(npc, world, base) if isinstance(npc, dict)
+              else characters_dir(world, npc or "", base))
     if not folder:
         return []
     try:
@@ -508,12 +521,26 @@ def pending_path(state_dir: str) -> str:
     return os.path.join(carryover_dir(state_dir), PENDING_NAME)
 
 
-def load_pending(state_dir: str) -> list:
-    """予約の一覧。読めなければ空。"""
+class PendingUnreadable(Exception):
+    """予約のファイルは在るのに読めない（一時的なロック・破損）。"""
+
+
+def load_pending(state_dir: str, strict: bool = False) -> list:
+    """予約の一覧。無ければ空。
+
+    在るのに読めないときは、`strict` なら `PendingUnreadable` を投げ、そうでなければ空。
+    読んだ一覧を次の書き込みの土台にする側は `strict=True` で読み、読めなければ書かない
+    （空に倒した一覧へ1行足して書くと、待機中の予約も置いた記録も全部消える）。
+    BOM 付きの UTF-8 も読む（手で直してエディタが BOM を付けて保存した控え）。
+    """
     try:
-        with io.open(pending_path(state_dir), encoding="utf-8") as fh:
+        with io.open(pending_path(state_dir), encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise PendingUnreadable("{}: {}".format(type(exc).__name__, exc))
         return []
     if isinstance(data, dict):
         data = data.get("pending")
@@ -522,17 +549,12 @@ def load_pending(state_dir: str) -> list:
 
 
 def save_pending(state_dir: str, rows) -> bool:
-    """予約を書き出す。落ちても壊れないように隣に書いてから差し替える。"""
-    path = pending_path(state_dir)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".writing"
-        with io.open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(list(rows), fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        return False
+    """予約を書き出す。落ちても壊れないように隣に書いてから差し替える。
+
+    書き方はローダの `write_json`（TECH.md §3.11.1）。ゲームの中と道具画面の両方から呼ばれ、
+    どちらも `instantale_modloader` を引ける（道具画面は `modtool.add_loader_path` で引く）。
+    """
+    return _loader.write_json(pending_path(state_dir), list(rows), indent=1)
 
 
 def reservation(zip_rel: str, target_world: str, inherit=None) -> dict:

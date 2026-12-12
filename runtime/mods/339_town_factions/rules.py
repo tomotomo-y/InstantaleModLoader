@@ -7,8 +7,35 @@
 LLM に論理は渡さない（`902_city_case` と同じ考え）。
 LLM が決めるのは「設定に何が書いてあるか」「どちらへ動いたか」と文章だけで、
 点数・段・幅・下限はここで決める。
+数の判定と LLM の答えの均しはローダの部品（`frames.is_number`・`llm.whole`）を使う。どちらもゲームを読まない。
 """
 import re
+
+from instantale_modloader import frames, i18n, llm
+
+#: ゲームのプロンプトに足す文のほかの言語の文（`lang/<言語>.json`。表に無い言語は英語。TECH.md §5.17）。
+t = i18n.translator(__file__)
+
+
+def prompt_lang(lang=None):
+    """足す先のプロンプトの言語。`lang` を省けば今のプロンプトの言語（`llm.prompt_language()`）。"""
+    return lang or llm.prompt_language()
+
+
+def prompt_text(text, lang=None):
+    """ゲームのプロンプトに足す文 `text`（原文）の、言語 `lang`（省けば今のプロンプトの言語）の形（埋めない）。"""
+    return t(text, _lang=prompt_lang(lang))
+
+
+def prompt_pick(table, lang=None):
+    """言語ごとの値の表（字数など）から言語 `lang`（省けば今のプロンプトの言語）の値。表に無い言語は英語の値。"""
+    return t.pick(table, _lang=prompt_lang(lang))
+
+
+def prompt_glue(lang=None):
+    """足す文どうしのつなぎ。日本語は区切りなし、ほかの言語は文の間の空白。"""
+    return "" if prompt_lang(lang) == "ja" else " "
+
 
 # ============================================================ 段
 #: 勢力からの主人公の見られ方。点数（-100〜100）を段に読む。
@@ -17,14 +44,18 @@ STANDING_MAX = 100
 #: (この点数より下なら, 段)。最後は上限なし。
 STANDING_BOUNDS = ((-60, -2), (-20, -1), (20, 0), (60, 1))
 #: 勢力どうしの仲（`RELATION_NAMES`）と同じ言葉に揃え、主人公ひとりに合わない「同盟」だけ「盟友」にした（DOC.md §1）。
-STANDING_NAMES = {-2: "敵対", -1: "緊張", 0: "中立", 1: "友好", 2: "盟友"}
+#: 段の名前はプロンプトと LLM の答えの照合（`title_of`）にも使うので原文のまま持ち、画面に出す所でだけ `t()` で引く
+#: （TECH.md §5.17）。`RELATION_NAMES` も同じ。
+STANDING_NAMES = {-2: i18n.mark("敵対"), -1: i18n.mark("緊張"), 0: i18n.mark("中立"), 1: i18n.mark("友好"),
+                  2: i18n.mark("盟友")}
 #: 初回の判定の段を点数に起こすときの値（段の真ん中）。
 STANDING_CENTER = {-2: -80, -1: -40, 0: 0, 1: 40, 2: 80}
 
 #: 勢力どうしの関係の段。
 RELATION_MIN = -2
 RELATION_MAX = 2
-RELATION_NAMES = {-2: "敵対", -1: "緊張", 0: "中立", 1: "友好", 2: "同盟"}
+RELATION_NAMES = {-2: i18n.mark("敵対"), -1: i18n.mark("緊張"), 0: i18n.mark("中立"), 1: i18n.mark("友好"),
+                  2: i18n.mark("同盟")}
 #: 平和な世界観での下限（戦を強制しない）。
 PEACEFUL_FLOOR = -1
 #: 設定に書かれた関係は、同じ向きにこの回数押されて初めて1段動く。
@@ -32,17 +63,19 @@ SETTING_INERTIA = 2
 
 #: 会話に足す構え。NPC の側から見た文で、舞台の物（地形・制度・技術など）を書かない
 #: （どの世界観でも成り立つように。人と人の関係と振る舞いだけ）。
+#: 構えの文はゲームの会話のプロンプト（相手の profile）に入るので、足す先のプロンプトの言語の文にする
+#: （`lang/<言語>.json`。`stance_text`。v1.24.0 までは英語の文の組をここに別に持っていた）。
 STANCE_TEXTS = {
-    -2: "あなたは{faction}に属する者として、{player}を敵とみなしている。"
-        "言葉の端々に敵意と軽蔑がにじみ、{player}の頼みにはまず応じない。",
-    -1: "あなたは{faction}に属する者として、{player}を信用していない。"
-        "用心深く接し、必要以上のことは話さない。",
-    1: "あなたは{faction}に属する者として、{player}に好意を持っている。"
-       "打ち解けた態度で接し、多少の頼みなら快く聞く。",
-    2: "あなたは{faction}に属する者として、{player}を身内も同然に信頼している。"
-       "隠し事をせず、できる限りの便宜を図ろうとする。",
+    -2: i18n.mark("あなたは{faction}に属する者として、{player}を敵とみなしている。"
+                  "言葉の端々に敵意と軽蔑がにじみ、{player}の頼みにはまず応じない。"),
+    -1: i18n.mark("あなたは{faction}に属する者として、{player}を信用していない。"
+                  "用心深く接し、必要以上のことは話さない。"),
+    1: i18n.mark("あなたは{faction}に属する者として、{player}に好意を持っている。"
+                 "打ち解けた態度で接し、多少の頼みなら快く聞く。"),
+    2: i18n.mark("あなたは{faction}に属する者として、{player}を身内も同然に信頼している。"
+                 "隠し事をせず、できる限りの便宜を図ろうとする。"),
 }
-TITLE_TEXT = "{faction}の者たちのあいだで、{player}は「{title}」と呼ばれている。"
+TITLE_TEXT = i18n.mark("{faction}の者たちのあいだで、{player}は「{title}」と呼ばれている。")
 
 # ============================================================ 控えの形
 LEDGER_VERSION = 1
@@ -65,18 +98,8 @@ def empty_ledger():
 
 # ============================================================ 数の均し
 def to_int(value, low, high):
-    """LLM の答えを low〜high の整数に均す。読めなければ None。"""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        value = value.strip().lstrip("+")
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if number != number or number in (float("inf"), float("-inf")):
-        return None
-    return max(low, min(high, int(number)))
+    """LLM の答えを low〜high の整数に均す。読めなければ None（ローダの `llm.whole`。真偽値・NaN・inf も None）。"""
+    return llm.whole(value, low, high)
 
 
 def standing_stage(score):
@@ -93,6 +116,17 @@ def clamp_score(score):
 # ============================================================ 根拠の照合
 _SPACE = re.compile(r"[\s　「」『』\"'“”‘’（）()【】]+")
 EVIDENCE_MIN_CHARS = 4
+#: `EVIDENCE_MIN_CHARS` の言語ごとの値（`prompt_pick` で引く。表に無い言語は英語の値）。
+#: 英語は日本語の1字がおよそ2.5字に当たる見積もりで 10（空白を除いた字数。2語ほど）。
+#: 前の版は表に無い言語を日本語の値に落としていた（言語ごとの値の引き方 `for_language`）。
+EVIDENCE_MIN_CHARS_BY_LANGUAGE = {"ja": EVIDENCE_MIN_CHARS, "en": 10}
+#: 日本語のプロンプトでないか（`prompt_pick` で引く。英語の答えの読みを足す所の切り替え）。
+NOT_JAPANESE = {"ja": False, "en": True}
+
+
+def evidence_min_chars():
+    """根拠の最短の字数（今のプロンプトの言語の値）。"""
+    return prompt_pick(EVIDENCE_MIN_CHARS_BY_LANGUAGE)
 
 
 def normalize(text):
@@ -115,16 +149,36 @@ def evidence_ok(evidence, material):
     pieces = [p for p in pieces if p]
     if not pieces:
         return False
+    least = evidence_min_chars()
     if len(pieces) == 1:
-        return len(pieces[0]) >= EVIDENCE_MIN_CHARS and pieces[0] in flat
-    return max(len(p) for p in pieces) >= EVIDENCE_MIN_CHARS * 2 and all(p in flat for p in pieces)
+        return len(pieces[0]) >= least and pieces[0] in flat
+    return max(len(p) for p in pieces) >= least * 2 and all(p in flat for p in pieces)
 
 
 #: 抽出の name_type で「一般の呼び名」を表す答え。
 GENERAL_NAME = "一般"
+#: 英語表示で、`GENERAL_NAME` と同じに読む答え（出力の言語の指示で訳して返すことがある）。小文字で前方一致。
+GENERAL_NAME_EN = "general"
 #: 「冒険者に当たる人々」を名指しする言い方。
 ADVENTURER_STAND_IN = ("冒険者の代わり", "冒険者に当たる", "冒険者にあたる")
 _SENTENCE = re.compile(r"[。\n]")
+#: 英語の材料の文の区切り（「.」「!」「?」の後ろの空白でも切る）。
+_SENTENCE_EN = re.compile(r"[。\n]|(?<=[.!?])\s+")
+#: 文の区切りの言語ごとの表（`sentences`）。表に無い言語は英語の区切り（`。` と改行でも切る）。
+SENTENCE_PATTERNS = {"ja": _SENTENCE, "en": _SENTENCE_EN}
+
+
+def sentences(material):
+    """材料を文に分ける（今のプロンプトの言語の区切り）。"""
+    return prompt_pick(SENTENCE_PATTERNS).split(str(material or ""))
+
+
+def is_general_name(name_type):
+    """抽出の答えの name_type が一般の呼び名か。日本語でないプロンプトでは英語の答え（`GENERAL_NAME_EN`）も受ける。"""
+    text = str(name_type or "").strip()
+    if text.startswith(GENERAL_NAME):
+        return True
+    return bool(prompt_pick(NOT_JAPANESE)) and text.lower().startswith(GENERAL_NAME_EN)
 
 
 def is_adventurer_stand_in(name, material):
@@ -134,7 +188,7 @@ def is_adventurer_stand_in(name, material):
     または同じ文に「冒険者」があって名前の直前が「ギルド」（「ギルド『〇〇』の支部」）。
     """
     key = normalize(name)
-    for sentence in _SENTENCE.split(str(material or "")):
+    for sentence in sentences(material):
         flat = normalize(sentence)
         if not key or key not in flat:
             continue
@@ -154,9 +208,10 @@ def sentence_naming(material, *names):
     keys = [normalize(name) for name in names]
     if not keys or any(len(key) < NAME_MIN_CHARS for key in keys):
         return None
-    for sentence in _SENTENCE.split(str(material or "")):
+    least = evidence_min_chars()
+    for sentence in sentences(material):
         flat = normalize(sentence)
-        if len(flat) >= EVIDENCE_MIN_CHARS and all(key in flat for key in keys):
+        if len(flat) >= least and all(key in flat for key in keys):
             return sentence.strip()
     return None
 
@@ -182,6 +237,24 @@ def faction_id_of(by_name, text):
     for name, faction_id in by_name.items():
         if key and normalize(name) == key:
             return faction_id
+    return None
+
+
+def town_id_of(text, known_towns, town_names=None):
+    """LLM が返した街を id に引く。引けなければ None。
+
+    頼みでは town_id を求めているが、英語のゲームでは街の名前で返した（2026-12-07 の実機。設計の towns が
+    `['Wightwood']` になり、どの街も勢力に属さなかった）。id で引けなければ名前で引き直す。
+    """
+    text = str(text or "").strip()
+    if text in known_towns:
+        return text
+    key = normalize(text)
+    if not key:
+        return None
+    for town_id, name in (town_names or {}).items():
+        if str(town_id) in known_towns and normalize(name) == key:
+            return str(town_id)
     return None
 
 
@@ -214,7 +287,7 @@ def build_ledger(extracted, material, town_ids, *, day=None, town_names=None):
             # 街の説明から組み立てた呼び名（「〇〇の支配勢力」など）を落とす（2026-10-11 の実機）
             dropped.append("faction {!r}: the name is not in the setting".format(name))
             continue
-        if str(row.get("name_type") or "").strip().startswith(GENERAL_NAME):
+        if is_general_name(row.get("name_type")):
             # 業種・職業の呼び名は勢力にしない（VERIFICATION.md §3.98「勢力は設定に書かれたものだけ」）。
             # 「数えない」と書くだけでは残ったので、勢力ごとに答えさせて落とす
             dropped.append("faction {!r}: a general name, not one organization".format(name))
@@ -241,9 +314,9 @@ def build_ledger(extracted, material, town_ids, *, day=None, town_names=None):
     for row in (extracted or {}).get("towns") or []:
         if not isinstance(row, dict):
             continue
-        town = str(row.get("town_id") or "").strip()
+        town = town_id_of(row.get("town_id"), known_towns, town_names)
         faction_id = faction_id_of(by_name, row.get("faction"))
-        if town not in known_towns or faction_id is None:
+        if town is None or faction_id is None:
             continue
         name = next(f["name"] for f in factions if f["id"] == faction_id)
         evidence = str(row.get("evidence") or "").strip()
@@ -298,10 +371,33 @@ def build_ledger(extracted, material, town_ids, *, day=None, town_names=None):
     return ledger, dropped
 
 
+#: 呼び名を会話の文脈・刺客のプロンプトに入れるときの上限（字）。英語は日本語の1字がおよそ2.5字に当たる見積もりで 50。
+#: 表に無い言語は英語の値（`prompt_pick`）。
+#: 台帳と画面には全文（`TITLE_KEEP_CHARS` まで）を書く。
+TITLE_CHARS = {"ja": 20, "en": 50}
+#: 台帳に書く呼び名の上限（字。言語によらない）。呼び名は短い名前なので、答えが書き続けて長くなったときの用心だけ。
+TITLE_KEEP_CHARS = 200
+#: 英語表示で、段階の名前とみなす答え（`STANDING_NAMES` と `RELATION_NAMES` の画面の訳。小文字で比べる）。
+STAGE_WORDS_EN = ("hostile", "tense", "neutral", "friendly", "ally", "allied")
+
+
+def title_for_prompt(title, lang=None):
+    """会話の文脈・刺客のプロンプトに入れる呼び名（言語 `lang` の `TITLE_CHARS` の字数で切る。行の無い言語は英語の値）。"""
+    return str(title or "")[:prompt_pick(TITLE_CHARS, lang)]
+
+
 def title_of(row):
-    """判定の答えの呼び名。段階の名前（「盟友」など）をそのまま返したものは呼び名にしない（2026-10-11、ローカル）。"""
-    title = str((row or {}).get("title") or "").strip()[:20]
-    return "" if title in STANDING_NAMES.values() else title
+    """判定の答えの呼び名。段階の名前（「盟友」など）をそのまま返したものは呼び名にしない（2026-10-11、ローカル）。
+
+    日本語でないプロンプトでは段階の名前の英語（`STAGE_WORDS_EN`）も呼び名にしない。
+    台帳に書く形なので、プロンプトの字数（`TITLE_CHARS`）では切らない。
+    """
+    title = str((row or {}).get("title") or "").strip()[:TITLE_KEEP_CHARS]
+    if title in STANDING_NAMES.values():
+        return ""
+    if prompt_pick(NOT_JAPANESE) and title.lower() in STAGE_WORDS_EN:
+        return ""
+    return title
 
 
 def apply_initial_standing(ledger, judged):
@@ -318,17 +414,19 @@ def apply_initial_standing(ledger, judged):
         ledger["standing"][faction_id] = {
             "score": STANDING_CENTER[stage], "title": title if stage else "",
             "title_stage": stage if title and stage else None,
-            "reason": str(row.get("reason") or "").strip()[:200]}
+            "reason": str(row.get("reason") or "").strip()}
     return ledger
 
 
-def build_designed_ledger(designed, town_ids, *, day=None, peaceful=False):
+def build_designed_ledger(designed, town_ids, *, day=None, peaceful=False, town_names=None):
     """設計の答え（設定に勢力が無い世界に、後から設けた組織）から台帳を組む。
 
     根拠の照合はしない（設定に無いものを作らせているので）。名前の重複・知らない街・
     二つの組織に属する街（先に挙げた方が勝つ）は捨てる。組織が2つ未満なら status は NONE。
     設計した関係は、設定に書かれた関係と同じく動きにくくする（世界に足した設定として扱う）。
+    `town_names` は街の id → 名前（無くてもよい）。街を名前で返した答えを id に引き直す（`town_id_of`）。
     """
+    town_names = {str(k): str(v) for k, v in (town_names or {}).items()}
     ledger = empty_ledger()
     ledger["made_day"] = day
     ledger["peaceful"] = bool(peaceful)
@@ -346,8 +444,8 @@ def build_designed_ledger(designed, town_ids, *, day=None, peaceful=False):
         factions.append(faction)
         by_name[name] = faction["id"]
         for town in row.get("towns") or []:
-            town = str(town).strip()
-            if town in known_towns and town not in ledger["towns"]:
+            town = town_id_of(town, known_towns, town_names)
+            if town is not None and town not in ledger["towns"]:
                 ledger["towns"][town] = {"faction": faction["id"], "evidence": ""}
     if len(factions) < 2:
         ledger["status"] = NONE
@@ -498,8 +596,8 @@ def town_records(area_history):
         law = row.get("lawfulness")
         records[str(town_id)] = {
             "deeds": [str(t) for t in row.get("achievements") or [] if t],
-            "days": int(days) if isinstance(days, (int, float)) and not isinstance(days, bool) else 0,
-            "law": law if isinstance(law, (int, float)) and not isinstance(law, bool) else None}
+            "days": int(days) if frames.is_number(days) else 0,
+            "law": law if frames.is_number(law) else None}
     return records
 
 
@@ -560,7 +658,7 @@ def apply_adjusted_standing(ledger, baseline, judged):
         ledger["standing"][faction_id] = {
             "score": score if final == stage else STANDING_CENTER[final],
             "title": title if final else "", "title_stage": final if title and final else None,
-            "reason": str(row.get("reason") or "").strip()[:200], "baseline": score,
+            "reason": str(row.get("reason") or "").strip(), "baseline": score,
             "adjust": final - stage}
     return ledger
 
@@ -600,8 +698,7 @@ def gain_ceiling(ledger, faction_id, laws):
     """
     row = (ledger.get("standing") or {}).get(faction_id)
     towns = [t for t, r in (ledger.get("towns") or {}).items() if r.get("faction") == faction_id]
-    found = [laws[t] for t in towns if isinstance(laws, dict) and isinstance(laws.get(t), (int, float))
-             and not isinstance(laws.get(t), bool)]
+    found = [laws[t] for t in towns if isinstance(laws, dict) and frames.is_number(laws.get(t))]
     worst = min(found) if found else None
     if (isinstance(row, dict) and row.get("locked")) \
             or (worst is not None and worst <= HEAVILY_WANTED_AT):
@@ -682,10 +779,11 @@ def apply_moves(ledger, moves):
                 row["locked"] = True
 
 
-def stance_text(ledger, faction_id, player, role=None):
+def stance_text(ledger, faction_id, player, role=None, lang=None):
     """会話に足す構えの文。立場（`role`。既定は一員）で書き分ける。足すことが無ければ空。
 
     一員と他の勢力寄りは、中立なら空。呼び名は判定したときと同じ段のときだけ添える。
+    `lang` は足す先のリクエストの言語（`modnpc` の `info["lang"]`。省けば今のプロンプトの言語）。
     """
     role = role or MEMBER
     if role == INDIFFERENT:
@@ -696,31 +794,41 @@ def stance_text(ledger, faction_id, player, role=None):
         return ""
     stage = standing_stage(row.get("score", 0))
     name = faction["name"]
+    lang = prompt_lang(lang)
+
+    def say(text):
+        return prompt_text(text, lang)
+
+    # 文は足す先のプロンプトの言語で引き（`prompt_text`）、日本語は区切りなし・ほかの言語は空白でつなぐ
+    glue = prompt_glue(lang)
+    # 見られ方は主人公の名前を含む述語なので、ここで名前を埋める
+    view = say(STANDING_VIEWS[stage]).format(player=player)
     if role == FOLLOWER:
-        return FOLLOWER_TEXT.format(faction=name, player=player, view=STANDING_VIEWS[stage]) if stage else ""
+        return say(FOLLOWER_TEXT).format(faction=name, player=player, view=view) if stage else ""
     if role == DISSENTER:
-        text = DISSENTER_TEXT.format(faction=name)
+        text = say(DISSENTER_TEXT).format(faction=name)
         if stage:
-            text += (DISSENTER_COLD if stage < 0 else DISSENTER_WARM).format(
-                faction=name, player=player, view=STANDING_VIEWS[stage])
-        return text + DISSENTER_HIDE
+            text += glue + say(DISSENTER_COLD if stage < 0 else DISSENTER_WARM).format(
+                faction=name, player=player, view=view)
+        return text + glue + say(DISSENTER_HIDE)
     template = STANCE_TEXTS.get(stage)
+    template = say(template) if template else template
     if role == OTHER:
-        text = OTHER_TEXT.format(faction=name)
+        text = say(OTHER_TEXT).format(faction=name)
         if template:
-            text += template.format(faction=name, player=player)
+            text += glue + template.format(faction=name, player=player)
         return text
     if role == OTHER_OPEN:
-        text = OTHER_OPEN_TEXT.format(faction=name)
+        text = say(OTHER_OPEN_TEXT).format(faction=name)
         if not template:
             return text
-        text += template.format(faction=name, player=player)
+        text += glue + template.format(faction=name, player=player)
     elif not template:
         return ""
     else:
         text = template.format(faction=name, player=player)
     if row.get("title") and row.get("title_stage") == stage:
-        text += TITLE_TEXT.format(faction=name, player=player, title=row["title"])
+        text += glue + say(TITLE_TEXT).format(faction=name, player=player, title=title_for_prompt(row["title"], lang))
     return text
 
 
@@ -741,19 +849,31 @@ ROLE_WORDS = {"一員": MEMBER, "構成員": MEMBER, "従う住人": FOLLOWER, "
 #: 見られ方を会話で動かせる立場（その勢力の者として主人公を見ている）。
 JUDGING_ROLES = (MEMBER, OTHER, OTHER_OPEN)
 #: 段ごとの見られ方の言い方（従う住人・面従腹背の文に入れる）。
-STANDING_VIEWS = {-2: "敵とみなしている", -1: "信用していない", 0: "とくに気にしていない",
-                  1: "好意的に見ている", 2: "身内も同然に信頼している"}
-FOLLOWER_TEXT = ("この街を治める{faction}の者たちは、{player}を{view}。"
-                 "あなたは{faction}の一員ではないが、この街で暮らす者としてそれを知っており、{faction}の目を気にしている。")
-DISSENTER_TEXT = "あなたは表向き{faction}に従っているが、内心では{faction}に反感を持っている。"
-DISSENTER_COLD = "{faction}の者たちが{player}を{view}ことは、あなたが{player}を嫌う理由にはならない。"
-DISSENTER_WARM = "{faction}の者たちが{player}を{view}ことは、あなたが{player}に好意を持つ理由にはならない。"
-DISSENTER_HIDE = "人目のある所では本音を出さない。"
-OTHER_TEXT = "あなたはこの街に暮らしているが、心は{faction}の側にあり、それを表には出さない。"
-OTHER_OPEN_TEXT = "あなたは{faction}の者としてこの街にいて、周りもそれを知っている。"
+#: 主人公の名前（`{player}`）を含む述語で、主語の後ろに続く（英語の訳は動詞句。`lang/en.json`）。
+#: 訳で語順が変わるので、名前は見られ方の側に持つ（v1.24.0 までは日本語だけ外側の文が「{player}を」を持っていた）。
+STANDING_VIEWS = {-2: i18n.mark("{player}を敵とみなしている"), -1: i18n.mark("{player}を信用していない"),
+                  0: i18n.mark("{player}をとくに気にしていない"), 1: i18n.mark("{player}を好意的に見ている"),
+                  2: i18n.mark("{player}を身内も同然に信頼している")}
+FOLLOWER_TEXT = i18n.mark("この街を治める{faction}の者たちは、{view}。"
+                          "あなたは{faction}の一員ではないが、この街で暮らす者としてそれを知っており、{faction}の目を気にしている。")
+DISSENTER_TEXT = i18n.mark("あなたは表向き{faction}に従っているが、内心では{faction}に反感を持っている。")
+DISSENTER_COLD = i18n.mark("{faction}の者たちが{view}ことは、あなたが{player}を嫌う理由にはならない。")
+DISSENTER_WARM = i18n.mark("{faction}の者たちが{view}ことは、あなたが{player}に好意を持つ理由にはならない。")
+DISSENTER_HIDE = i18n.mark("人目のある所では本音を出さない。")
+OTHER_TEXT = i18n.mark("あなたはこの街に暮らしているが、心は{faction}の側にあり、それを表には出さない。")
+OTHER_OPEN_TEXT = i18n.mark("あなたは{faction}の者としてこの街にいて、周りもそれを知っている。")
 #: 答えの `open` で「公然」と読む語。
 OPEN_WORDS = ("true", "yes", "はい", "公然", "知られて")
-PERSON_REASON_CHARS = 80
+#: 答えの `open` で「隠している」と読む語。OPEN_WORDS より先に見る（「知られていない」「公然ではない」を公然と読まない）。
+HIDDEN_WORDS = ("false", "いいえ", "ない", "隠", "秘")
+
+
+def read_open(said_open):
+    """答えの `open`（小文字にして前後の空白を落とした文字列）が「公然」か。"""
+    if said_open in ("no", "none", "null") or said_open.startswith("not") \
+            or any(word in said_open for word in HIDDEN_WORDS):
+        return False
+    return any(word in said_open for word in OPEN_WORDS)
 
 
 def person_of(ledger, npc_id):
@@ -806,7 +926,7 @@ def read_people(answer, ledger, town_id, npc_ids):
             problems.append("{}: unreadable role {!r}".format(npc_id, item.get("role")))
             role = FOLLOWER
         said_open = str(item.get("open") or "").strip().lower()
-        is_open = any(word in said_open for word in OPEN_WORDS)
+        is_open = read_open(said_open)
         if faction and faction != town_faction and role != OTHER:
             # 別の勢力との結び付きを答えた（役の選び方より勢力の欄を信じる。役が割れた。2026-10-14、Haiku 5.5）。
             # 一員と答えた者は、隠していると答えなければ公然
@@ -817,7 +937,7 @@ def read_people(answer, ledger, town_id, npc_ids):
             role, faction = FOLLOWER, None
         rows[npc_id] = {"town": str(town_id), "faction": faction if role == OTHER else town_faction,
                         "role": role,
-                        "reason": str(item.get("reason") or "").strip()[:PERSON_REASON_CHARS]}
+                        "reason": str(item.get("reason") or "").strip()}   # 控えだけ（画面にもプロンプトにも出さない）
         if role == OTHER:
             rows[npc_id]["open"] = is_open
     for npc_id in wanted:
@@ -887,6 +1007,17 @@ def add_event(ledger, event):
     del ledger["events"][:-EVENT_LIMIT]
 
 
+#: 情勢の噂を会話の文脈（`RUMOR_NOTE`）と情勢の頼みの材料に入れるときの上限（字）。英語は日本語の1字がおよそ2.5字に当たる見積もりで 500。
+#: 表に無い言語は英語の値（`prompt_pick`）。
+#: 台帳（`events[].rumor`）と画面には全文を書く。
+RUMOR_CHARS = {"ja": 200, "en": 500}
+
+
+def rumor_for_prompt(rumor, lang=None):
+    """プロンプトに入れる噂（言語 `lang` の `RUMOR_CHARS` の字数で切る。行の無い言語は英語の値）。"""
+    return str(rumor or "")[:prompt_pick(RUMOR_CHARS, lang)]
+
+
 # ============================================================ 見られ方の来歴
 #: 来歴の種類。
 TALK, INCIDENT, ECHO, RECONCILE = "talk", "incident", "echo", "reconcile"
@@ -906,6 +1037,7 @@ def record_moves(ledger, moves, *, day, kind, reason="", incident=""):
 
     響き（`echo`）は、上がった勢力（動きの先頭）を `by` に持つ。
     書いた件数を返す（段階が変わったものがあれば `changed` も真）。
+    理由と出来事の呼び名は全文で書く（行き先は勢力の画面の来歴の行だけで、行は中身に合わせて伸びる）。
     """
     source = moves[0][0] if moves else None
     written, changed = 0, False
@@ -915,15 +1047,15 @@ def record_moves(ledger, moves, *, day, kind, reason="", incident=""):
         echo = why == "echo"
         add_history(ledger, {"day": day, "faction": faction_id, "before": before, "after": after,
                              "kind": ECHO if echo else kind, "by": source if echo else None,
-                             "reason": "" if echo else str(reason or "")[:200],
-                             "incident": "" if echo else str(incident or "")[:60]})
+                             "reason": "" if echo else str(reason or ""),
+                             "incident": "" if echo else str(incident or "")})
         written += 1
         changed = changed or standing_stage(before) != standing_stage(after)
     return written, changed
 
 
 def _day(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return value if frames.is_number(value) else None
 
 
 def needs_rewind(ledger, day):
@@ -933,7 +1065,25 @@ def needs_rewind(ledger, day):
     days = [_day(ledger.get("made_day")), _day((ledger.get("trend") or {}).get("last_day"))]
     days += [_day(row.get("day")) for row in ledger.get("events") or [] if isinstance(row, dict)]
     days += [_day(row.get("day")) for row in ledger.get("history") or [] if isinstance(row, dict)]
+    days.append(_day(ledger.get("hunter_day")))
     return any(d is not None and d > day for d in days)
+
+
+def _locked_before(history, index, faction_id):
+    """来歴の `index` 件目の動きの前に、その勢力に敵対の印が付いていたか。
+
+    印は `ENEMY_LOCK_AT` 以下に下がると付き、外すのは和解（`RECONCILE`）だけで、点数が戻っても残る。
+    古い来歴は捨てているので、手がかりが無ければ付いていなかったものとする。
+    """
+    for row in reversed(history[:index]):
+        if row.get("faction") != faction_id:
+            continue
+        if row.get("kind") == RECONCILE:
+            return False
+        after = row.get("after")
+        if isinstance(after, (int, float)) and after <= ENEMY_LOCK_AT:
+            return True
+    return False
 
 
 def rewind(ledger, day):
@@ -950,7 +1100,8 @@ def rewind(ledger, day):
     standing = ledger.get("standing") or {}
     history = [row for row in ledger.get("history") or [] if isinstance(row, dict)]
     keep = []
-    for row in reversed(history):
+    for index in range(len(history) - 1, -1, -1):
+        row = history[index]
         when = _day(row.get("day"))
         if when is None or when <= day:
             keep.append(row)
@@ -962,8 +1113,10 @@ def rewind(ledger, day):
             state["locked"] = True          # 外した印を戻す
         before = row.get("before")
         if isinstance(before, (int, float)):
-            if state.get("score", 0) <= ENEMY_LOCK_AT < before:
-                state.pop("locked", None)   # この動きで付いた印
+            # この動きで付いた印だけ外す（動きの前から付いていた印は、点数が上がっても残っている）
+            if state.get("score", 0) <= ENEMY_LOCK_AT < before \
+                    and not _locked_before(history, index, row.get("faction")):
+                state.pop("locked", None)
             state["score"] = clamp_score(before)
     ledger["history"] = list(reversed(keep))
     relations = ledger.get("relations") or {}
@@ -981,6 +1134,10 @@ def rewind(ledger, day):
     trend = ledger.setdefault("trend", {"last_day": None, "incidents": {}})
     if _day(trend.get("last_day")) is not None and trend["last_day"] > day:
         trend["last_day"] = day
+    # 後の日に現れた刺客の日から数えると次が遅れる。その前の日は残っていないので今日に揃える
+    # （情勢の日と同じ扱い。待つのは長くても1回分の間隔）
+    if _day(ledger.get("hunter_day")) is not None and ledger["hunter_day"] > day:
+        ledger["hunter_day"] = day
     gained = ledger.get("gained") or {}
     for faction_id in [f for f, when in gained.items() if _day(when) is not None and when > day]:
         gained.pop(faction_id, None)
@@ -1080,8 +1237,7 @@ def hunter_target_level(player_level, lawfulness, offset, per_wanted, floor_leve
     `max_above` があれば、主人公のレベル + `max_above` を超えない（土地から決まるレベルより優先する）。
     """
     # レベルは float で来ても切り捨てて使う（`area_difficulty` と揃える）。読めなければ 1
-    player = int(player_level) if isinstance(player_level, (int, float)) and not isinstance(player_level, bool) \
-        and player_level >= 1 else 1
+    player = int(player_level) if frames.is_number(player_level) and player_level >= 1 else 1
     level = player + _whole(offset)
     wanted = _whole(lawfulness)
     if wanted < 0:

@@ -267,6 +267,11 @@ def setup(mode="conversation", override=1.0, reply="「いらっしゃい」", *
     # 偽の ctx を作り直すたびに忘れさせないと、2回目の ctx に包みが渡らない
     from instantale_modloader import gates
     gates.reset_all()
+    # 応答の控えは `sys` に置いて世代をまたぐ。setup は「起動し直し」なので落としてから当てる
+    # （残すと前の筋書きのキャッシュが state/ を消した後まで効く）。
+    store_attr = getattr(mod, "STORE_ATTR", None)
+    if store_attr and hasattr(sys, store_attr):
+        delattr(sys, store_attr)
     mod.apply(ctx)
     hooks = {
         "move": ctx.hooks["__main__:MovePhaseManager.move_phase"],
@@ -677,18 +682,37 @@ clock.tick()
 clock.run_onces()
 original = [{"role": "user", "content": "<行動: 話しかける>"}]
 seen = {}
+# 相手は会話を始めるときに渡した NPC の id で確かめる（ローダの窓口 `arrivals.opening`）。
 hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
-                 original, "life_log", "player")
+                 original, "life_log", "player", app.world.characters["64"])
 check("最後のメッセージが差し替わる",
       "あなたの方から声をかけた" in seen["messages"][-1]["content"],
       seen["messages"][-1]["content"])
+check("  → 施設名と主人公の名前が入る",
+      "テスト宿屋に入ってきたテストプレイヤーに" in seen["messages"][-1]["content"],
+      seen["messages"][-1]["content"])
 check("元の messages は書き換えない",
       original[-1]["content"] == "<行動: 話しかける>", original)
+check("第一声は窓口 arrivals.opening に予約する（自分で包まない）",
+      mod.arrivals.opening_installed() is not None and mod.arrivals.openings() == [], mod.arrivals.openings())
+seen.clear()
+hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
+                 original, "life_log", "player", app.world.characters["64"])
+check("印は1回で使い切る（次の会話は素通し）",
+      seen["messages"][-1]["content"] == "<行動: 話しかける>", seen["messages"])
+
+# 相手が読めない会話（character_instance が無い）は、相手違いと同じく書き替えずに予約を捨てる。
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup()
+do_move(hooks)
+clock.tick()
+clock.run_onces()
 seen.clear()
 hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
                  original, "life_log", "player")
-check("印は1回で使い切る（次の会話は素通し）",
+check("相手が読めない会話は書き替えない",
       seen["messages"][-1]["content"] == "<行動: 話しかける>", seen["messages"])
+check("  → 予約は片付いている", mod.arrivals.openings() == [], mod.arrivals.openings())
 
 # ゲームがキーワード引数で呼んでも、受け取った形のまま messages だけを差し替える（版6）。
 clock = install_fake_kivy()
@@ -698,13 +722,115 @@ clock.tick()
 clock.run_onces()
 seen.clear()
 hooks["starter"](lambda *a, **k: seen.update(args=a, kwargs=k),
-                 messages=original, character_life_log="life_log", player="player")
+                 messages=original, character_life_log="life_log", player="player",
+                 character_instance=app.world.characters["64"])
 check("キーワード引数で呼ばれても最後のメッセージが差し替わる",
       "あなたの方から声をかけた" in seen["kwargs"]["messages"][-1]["content"],
       seen.get("kwargs"))
 check("  → 受け取った形のまま渡す（位置引数に直さない）",
-      seen["args"] == () and sorted(seen["kwargs"]) == ["character_life_log", "messages", "player"],
+      seen["args"] == () and sorted(seen["kwargs"]) == [
+          "character_instance", "character_life_log", "messages", "player"],
       (seen.get("args"), sorted(seen.get("kwargs") or {})))
+
+print("10b. 読み替えはゲームの合図の1行目だけ。ほかの MOD が改行で足した状況は残す")
+# `301_` は modnpc の prompt の口で messages[-1] に「\n<状況: …>」を足す。関所がこのフックより外側の世代では、
+# 足された後の messages がここへ来る。
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup()
+do_move(hooks)
+clock.tick()
+clock.run_onces()
+appended = [{"role": "user", "content": "<行動: 話しかける>\n<状況: 依頼を片付けて戻ってきた>"}]
+seen.clear()
+hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
+                 appended, "life_log", "player", app.world.characters["64"])
+content10b = seen["messages"][-1]["content"]
+check("声をかけた側への読み替えが入る", "あなたの方から声をかけた" in content10b, content10b)
+check("足された状況が残る", "<状況: 依頼を片付けて戻ってきた>" in content10b, content10b)
+check("ゲームの合図は消える", "<行動: 話しかける>" not in content10b, content10b)
+
+print("10c. 起こした会話と別の相手の第一声は書き替えない（印と見届けを捨てる）")
+shutil.rmtree(os.path.join(HERE, os.pardir, os.pardir, "out", "test", "state"),
+              ignore_errors=True)
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup(IGNORE_LIMIT=2, COOLDOWN_VISITS=0)
+app.process_choice_calls = []
+app.player.location = inn
+do_move(hooks)
+clock.tick()
+clock.run_onces()
+check("会話を起こした", len(app.process_choice_calls) == 1, app.process_choice_calls)
+# 起こした会話が始まらないまま、プレイヤーが別の人に話しかけた。
+stranger = Character(name="テストNPC D", id="65")
+seen.clear()
+hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
+                 original, "life_log", "player", stranger)
+check("別の相手の第一声は書き替えない",
+      seen["messages"][-1]["content"] == "<行動: 話しかける>", seen["messages"])
+seen.clear()
+hooks["starter"](lambda messages, *a, **k: seen.setdefault("messages", messages),
+                 original, "life_log", "player", app.world.characters["64"])
+check("印は捨てられている（後の会話も素通し）",
+      seen["messages"][-1]["content"] == "<行動: 話しかける>", seen["messages"])
+# その後プレイヤーが自分から主に話しかけ、返事をせずに閉じても無視とは数えない。
+end_conversation(hooks, replied=False)
+saved10c = ctx.read_json(ctx.state_path(mod.STATE_DIRNAME, __import__(
+    "instantale_modloader.state", fromlist=["state"]).world_filename("テスト世界")), {})
+check("始まらなかった会話の見届けで無視を数えない", "64" not in saved10c, saved10c)
+shutil.rmtree(os.path.join(HERE, os.pardir, os.pardir, "out", "test", "state"),
+              ignore_errors=True)
+
+print("10d. 待ちを取り消した回・待ちきれなかった回は、間引きと申し出を戻す")
+arrivals.reset()
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup(override=1.0, COOLDOWN_VISITS=2)
+app.process_choice_calls = []
+app.player.location = inn
+arrivals._store()["serial"] += 1
+app.is_adding_text = True
+mod.IDLE_TIMEOUT = -1                  # 期限は launch の時点で決まる
+do_move(hooks)
+clock.tick()
+check("待ちきれずに押さない", not app.process_choice_calls, app.process_choice_calls)
+check("待ちきれなかった回は申し出を下げる", arrivals.offers(app) == [], arrivals.offers(app))
+app.is_adding_text = False
+mod.IDLE_TIMEOUT = 30.0
+arrivals._store()["serial"] += 1
+do_move(hooks)
+clock.tick()
+clock.run_onces()
+check("待ちきれなかった回は間引きに数えない（次の到着で話しかける）",
+      len(app.process_choice_calls) == 1, app.process_choice_calls)
+
+# 手が空いてから押すまでの間に取り消した回（4b と同じ売買の窓）。
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup(override=1.0, COOLDOWN_VISITS=2)
+app.process_choice_calls = []
+arrivals._store()["serial"] += 1
+do_move(hooks)
+app.is_popup_window_opened = True
+clock.run_onces()
+check("取り消した回は押さない", not app.process_choice_calls, app.process_choice_calls)
+check("取り消した回は申し出を下げる", arrivals.offers(app) == [], arrivals.offers(app))
+app.is_popup_window_opened = False
+arrivals._store()["serial"] += 1
+do_move(hooks)
+clock.tick()
+clock.run_onces()
+check("取り消した回は間引きに数えない（次の到着で話しかける）",
+      len(app.process_choice_calls) == 1, app.process_choice_calls)
+arrivals.reset()
+
+print("10e. 応答の控えは注入し直しても1つ（WorldStore は apply の外に持つ）")
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup()
+held = getattr(sys, getattr(mod, "STORE_ATTR", "") or "_missing_", None)
+mod.apply(FakeCtx(os.path.join(HERE, os.pardir, os.pardir, "out", "test")))
+again = getattr(sys, getattr(mod, "STORE_ATTR", "") or "_missing_", None)
+check("控えを sys に1つ置く", isinstance(held, dict) and held.get("ignored") is not None, held)
+check("注入し直しても同じ控えを使う",
+      held is not None and again is held and again.get("ignored") is held.get("ignored"),
+      (held, again))
 
 # ============================================================== narration
 print()
@@ -861,8 +987,8 @@ out18 = do_move(hooks)
 check("知らないプロバイダ経由でもセリフが足される",
       "「ようこそ、旅の方」" in out18, out18)
 check("そのプロバイダが呼ばれる", len(gemini_calls) == 1, gemini_calls)
-check("timeout を必ず渡している",
-      bool(gemini_calls) and gemini_calls[0][3] == mod.LINE_TIMEOUT, gemini_calls)
+check("timeout は送り口へ渡さない（llm.ask の目安。VERIFICATION.md §3.101）",
+      bool(gemini_calls) and gemini_calls[0][3] is None, gemini_calls)
 
 print("19. llm_manager の別名があればそちらを先に使う")
 # 送信モジュールを名指しせずに済む本筋の経路（GAME.md §2.12）。
@@ -884,6 +1010,94 @@ out19 = do_move(hooks)
 check("別名経由でセリフが足される", "「いらっしゃい」" in out19, out19)
 check("別名が呼ばれ、送信モジュールは呼ばれない", len(manager_calls) == 1, manager_calls)
 sys.modules.pop(manager_name_mod, None)
+
+# ============================================================== 英語表示
+print()
+print("=== 英語表示（TECH.md §5.3） ===")
+from instantale_modloader import i18n  # noqa: E402
+
+# 17・18 で載せた送信モジュールを外し、setup() の偽の llama_cpp だけにする
+for stale in list(sys.modules):
+    if stale.startswith("scripts.llm.request_llm_inference_"):
+        sys.modules.pop(stale, None)
+
+print("20. 日本語表示の narration のプロンプトは前と同じ文")
+clock = install_fake_kivy()
+mod, ctx, calls, hooks = setup(mode="narration")
+do_move(hooks)
+prompt20 = calls[0][1][0]["content"]
+check("言語の名前・字数・括弧の行が前と同じ",
+      "- 日本語で、セリフだけを1文か2文。全体で60文字以内。\n"
+      "- 鉤括弧「」で括ること。地の文・情景描写・説明・発話者名は書かないこと。\n" in prompt20, prompt20[:300])
+check("出力の言語の指示は足さない", "新しく作る名前は英語で書く" not in prompt20 and len(calls[0][1]) == 2)
+
+print("21. 英語表示の narration は英語で頼み、二重引用符で括る")
+with i18n.override("en"):
+    clock = install_fake_kivy()
+    mod, ctx, calls, hooks = setup(mode="narration", reply="Welcome in, traveler. Mind the step.")
+    out21 = do_move(hooks)
+    prompt21 = calls[0][1][0]["content"]
+    check("言語の名前は英語・字数は英語の値・括弧は二重引用符",
+          "- 英語で、セリフだけを1文か2文。全体で150文字以内。" in prompt21
+          and "二重引用符 \"\" で括ること" in prompt21, prompt21[:300])
+    check("出力の言語の指示を足す", "新しく作る名前は英語で書く" in prompt21, prompt21[-120:])
+    check("セリフは二重引用符で括る", out21.endswith('\n"Welcome in, traveler. Mind the step."'), out21)
+    clock = install_fake_kivy()
+    mod, ctx, calls, hooks = setup(mode="narration", reply="「Welcome.」")
+    out21b = do_move(hooks)
+    check("鉤括弧で返っても二重引用符に直す", out21b.endswith('\n"Welcome."'), out21b)
+
+print("22. 英語のプロンプトの第一声の読み替えは英語の文（言語はリクエストの言語 call.lang）")
+# 英語の世界のゲームは英語のモジュールの第一声の関数を呼ぶ。窓口はそちらにも包みを立て、`call.lang` に "en" を渡す
+english_starter_name = "scripts.llm.english.llm_manager"
+english_starter = types.ModuleType(english_starter_name)
+english_starter.conversation_starter = lambda messages, *a, **k: "en"
+sys.modules[english_starter_name] = english_starter
+try:
+    with i18n.override("en"):
+        clock = install_fake_kivy()
+        mod, ctx, calls, hooks = setup()
+        app.player.location = inn
+        app.process_choice_calls = []
+        do_move(hooks)
+        clock.tick()
+        clock.run_onces()
+        seen22 = {}
+        reserved22 = mod.arrivals._openings()[mod.ARRIVAL_OWNER]["text"]
+        ctx.hooks[english_starter_name + ":conversation_starter"](
+            lambda messages, *a, **k: seen22.setdefault("messages", messages),
+            [{"role": "user", "content": "<Action: Talk>\n<Situation: back from a request>"}],
+            "life_log", "player", app.world.characters["64"])
+        content22 = seen22["messages"][-1]["content"]
+        check("英語の文に差し替わる",
+              content22.startswith("<Situation: テストプレイヤー has just come into テスト宿屋, "
+                                   "and you called out to them first."), content22)
+        check("ゲームの合図は消え、ほかの MOD が足した行は残る",
+              "<Action: Talk>" not in content22 and content22.endswith("\n<Situation: back from a request>"), content22)
+        check("日本語の文は入らない", "声をかけた" not in content22, content22)
+        # 画面が英語でも、日本語用の第一声の関数（日本語のプロンプト。`call.lang` が "ja"）には日本語の文
+        content22b = reserved22(types.SimpleNamespace(app=app, lang="ja"))
+        check("画面が英語でも日本語のプロンプトには日本語の文",
+              "あなたの方から声をかけた" in content22b and "<Situation:" not in content22b, content22b)
+    # 画面が日本語でも、英語のプロンプト（`call.lang` が "en"）には英語の文
+    content22c = reserved22(types.SimpleNamespace(app=app, lang="en"))
+    check("画面が日本語でも英語のプロンプトには英語の文", content22c.startswith("<Situation: "), content22c)
+finally:
+    sys.modules.pop(english_starter_name, None)
+
+print("23. narrator の包みは英語のプロンプトの関数にも当てる（llm.wrap_prompt）")
+english_name = "scripts.llm.english.llm_manager"
+english_module = types.ModuleType(english_name)
+english_module.narrator = lambda *a, **k: "en"
+sys.modules[english_name] = english_module
+try:
+    clock = install_fake_kivy()
+    mod, ctx, calls, hooks = setup(mode="narration")
+    check("英語の narrator も包む", english_name + ":narrator" in ctx.hooks
+          and ctx.hooks[english_name + ":narrator"] is ctx.hooks["scripts.llm.llm_manager:narrator"],
+          sorted(ctx.hooks))
+finally:
+    sys.modules.pop(english_name, None)
 
 print()
 if failures:

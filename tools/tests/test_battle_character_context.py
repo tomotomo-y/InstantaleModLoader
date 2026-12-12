@@ -9,7 +9,8 @@
   追記   … 最後の user message の末尾へ足し、呼び出し元の list / dict は壊さない
   上限   … 1項目ずつの上限と、同行者全員ぶんの合計上限が効く
   控え   … runtime に無い項目だけ `World.generate_character` の保存辞書から補う
-  記録   … `in_battle` が落ちている間に他の戦闘フラグが立っていたら1度だけ残す
+  手番   … 仲間の手番（`referee_npc`）だけ、手番の人物の決まりを塊の末尾に足す
+  英語   … 英語の送り口・審判にも当たり、見出しと地の文は英語の文
 
 ゲームが起動していなくても走るので、mod を編集したらまずこれを通すこと。
 """
@@ -97,6 +98,8 @@ class Ctx(object):
         self.hooks = {}
         self.errors = []
         self.notes = []
+        # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。
+        self.mod_name = os.path.basename(os.path.dirname(MOD_PATH))
 
     def out_path(self, *parts):
         path = os.path.join(self.out_dir, *parts)
@@ -143,10 +146,13 @@ def load_mod():
 
 MOD = load_mod()
 
+from instantale_modloader import llm, loads  # noqa: E402
+
 SEND_TARGET = "scripts.llm.llm_manager_battle:send_request"
 NO_STRUCTURE_TARGET = "scripts.llm.llm_manager_battle:send_request_with_no_structure"
 GENERATE = "__main__:World.generate_character"
-RETURN_TO_TITLE = "__main__:InstantaleApp.return_to_title"
+# タイトルへ戻るのはローダの窓口 `loads` の TITLE が包む。
+RETURN_TO_TITLE = loads.TARGETS[loads.TITLE]
 
 APP = None   # __main__ の属性として ui.find_app() に見つけてもらう
 
@@ -157,6 +163,10 @@ def build(app):
     APP = app
     out_dir = tempfile.mkdtemp(prefix="battle_context_test_")
     ctx = Ctx(out_dir)
+    # 送り口とタイトルへ戻るのはローダの窓口が包む。偽の ctx は世代を持たないので、
+    # 包みの印と登録を忘れさせないと、この ctx に包みが渡らない。
+    llm.reset_requests()
+    loads.reset()
     MOD.apply(ctx)
 
     sent = {}
@@ -340,6 +350,48 @@ for folder in (out_dir, out_dir3, out_dir4):
     shutil.rmtree(folder, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- 仲間の手番の行動者
+# referee_npc(player, combat_log, actor_name, actor, side, party, current_enemy_dict) の中で送り口が呼ばれる
+print("仲間の手番の行動者")
+NPC_TURN = "scripts.llm.llm_manager_battle:referee_npc"
+app = party_of(1, profile="短剣使い。")
+app.player = app.world.characters["player"]
+app.in_battle = True
+ally = app.world.characters["80"]
+wolf = Character(None, "狼")
+ctx, send, sent, out_dir = build(app)
+referee = ctx.hooks.get(NPC_TURN)
+check("referee_npc を包む", referee is not None, sorted(ctx.hooks))
+
+
+def turn(actor_name, actor, manager="referee_npc"):
+    def orig(player, combat_log, actor_name, actor, side, party, enemies):
+        send(manager, user_message())
+        return {"narration": "…"}
+    return referee(orig, app.player, "戦闘開始！", actor_name, actor, "味方陣営", app.party, {"狼1": wolf})
+
+
+turn("同行者0", ally)
+block = appended_block(sent)
+rule = MOD.TURN_RULE.format(actor="同行者0", player="主人公")
+check("仲間の手番は決まりを足す", rule in block, block[-200:])
+check("決まりは塊の末尾", block.endswith(rule), block[-120:])
+check("ログに手番の人物を残す", any("turn of 同行者0" in n for n in ctx.notes), ctx.notes[-1:])
+
+turn("主人公", app.player)
+check("主人公の手には足さない", "【この手番の行動者】" not in appended_block(sent), appended_block(sent)[-120:])
+turn("狼1", wolf)
+check("敵の手には足さない", "【この手番の行動者】" not in appended_block(sent), appended_block(sent)[-120:])
+turn("同行者0", ally, manager="referee_npc_rewrite")
+check("referee_npc の外の審判には足さない", "【この手番の行動者】" not in appended_block(sent),
+      appended_block(sent)[-120:])
+send("referee_npc", user_message())
+check("審判が終われば控えを残さない", "【この手番の行動者】" not in appended_block(sent),
+      appended_block(sent)[-120:])
+check("例外を残さない（手番）", ctx.errors == [], ctx.errors)
+shutil.rmtree(out_dir, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- 他の戦闘フラグ
 print("in_battle が落ちている間の他の戦闘フラグ")
 app = party_of(1, profile="剣士。")
@@ -347,13 +399,129 @@ app.in_battle = False
 app.in_boss_battle = True
 ctx, send, sent, out_dir = build(app)
 send("referee_player_attack_new_new", user_message())
-send("referee_player_attack_new_new", user_message())
-notes = [n for n in ctx.notes if "in_boss_battle is set" in n]
-check("立っていたら記録する", len(notes) == 1, notes)
-check("記録しても足しはしない", MOD.MARKER not in appended_block(sent), sent["message"])
+check("in_battle が落ちていれば足さない", MOD.MARKER not in appended_block(sent), sent["message"])
 check("構造化なしの送り口にも仕掛ける",
       NO_STRUCTURE_TARGET in ctx.hooks, sorted(ctx.hooks))
 shutil.rmtree(out_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- 英語の世界
+# 英語表示ではゲームが scripts.llm.english の送り口と審判を使う（GAME.md §2.12.3）。
+# 窓口 `on_request` は言語別の送り口にも立ち、`req.lang` が "en" になる
+print("英語の世界")
+import re  # noqa: E402
+import types  # noqa: E402
+
+# 英語の見出し・地の文（lang/en.json の文）
+EN_MARKER = "【Party Member Combat Information】"
+EN_MEMBERS_INTRO = "For party members, refer to the following character and equipment information first.\n"
+EN_NO_MEMBERS = "No party members"
+EN_TURN_RULE = ("【Actor This Turn】\n"
+                "Only '{actor}' acts this turn. Write the narration about the action of '{actor}', with '{actor}' "
+                "as the subject. Do not describe attacks or actions by the player ({player}) or other members "
+                "(at most, mention that they are present).")
+
+EN_SEND = "scripts.llm.english.llm_manager_battle:send_request"
+EN_NPC_TURN = "scripts.llm.english.llm_manager_battle:referee_npc"
+saved_en = sys.modules.get("scripts.llm.english.llm_manager_battle")
+fake_en = types.ModuleType("scripts.llm.english.llm_manager_battle")
+fake_en.referee_npc = lambda *a, **k: None
+sys.modules["scripts.llm.english.llm_manager_battle"] = fake_en
+try:
+    app = party_of(1, profile="A wandering duelist.")
+    app.player = app.world.characters["player"]
+    app.in_battle = True
+    ally = app.world.characters["80"]
+    ctx, send, sent, out_dir = build(app)
+    en_sent = {}
+
+    def en_original(manager_name, message, *args, **kwargs):
+        en_sent["message"] = message
+        return "ok"
+
+    def send_en(manager_name, message):
+        return ctx.hooks[EN_SEND](en_original, manager_name, message)
+
+    check("英語の送り口にも窓口が立つ", EN_SEND in ctx.hooks, sorted(ctx.hooks))
+    check("referee_npc の包みは英語のモジュールにも当たる", EN_NPC_TURN in ctx.hooks, sorted(ctx.hooks))
+    english_user = [{"role": "system", "content": "【Premise】You are responsible for managing damage calculation."},
+                    {"role": "user", "content": "【Combat Log So Far】\nBattle start!"}]
+    send_en("referee_player_attack_new_new", english_user)
+    content = en_sent["message"][1]["content"]
+    added = content[len("【Combat Log So Far】\nBattle start!"):]
+    check("英語の送信には英語の見出しと前置き", added.startswith("\n\n" + EN_MARKER + "\n")
+          and EN_MEMBERS_INTRO in added and MOD.MARKER not in added, added[:200])
+    check("英語の塊に日本語の地の文が入らない（名前と値は元のまま）",
+          not re.search("[ぁ-んァ-ン一-龥]", added.replace("同行者0", "")), added)
+    send_en("referee_player_attack_new_new", [{"role": "user", "content": "x" + EN_MARKER}])
+    check("英語の見出しが既に在れば二重に足さない", en_sent["message"][0]["content"] == "x" + EN_MARKER,
+          en_sent["message"])
+
+    def en_turn(actor_name, actor):
+        def orig(player, combat_log, actor_name, actor, side, party, enemies):
+            send_en("referee_npc", english_user)
+            return {"narration": "..."}
+        return ctx.hooks[EN_NPC_TURN](orig, app.player, "Battle start!", actor_name, actor, "味方陣営",
+                                      app.party, {"Gravehound1": Character(None, "Gravehound")})
+
+    en_turn("同行者0", ally)
+    block = en_sent["message"][1]["content"]
+    check("英語の仲間の手番は英語の決まりを塊の末尾に足す",
+          block.endswith(EN_TURN_RULE.format(actor="同行者0", player="主人公"))
+          and "【この手番の行動者】" not in block, block[-300:])
+
+    solo = party_of(0)
+    solo.player = solo.world.characters["player"]
+    solo.in_battle = True
+    ctx2, send2, sent2, out_dir2 = build(solo)
+    ctx2.hooks[EN_SEND](en_original, "referee_npc", english_user)
+    check("英語の送信で仲間が居なければ英語の1行", en_sent["message"][1]["content"].endswith(
+        EN_MARKER + "\n" + EN_NO_MEMBERS), en_sent["message"][1]["content"][-120:])
+    send2("referee_npc", user_message())
+    check("日本語の送信は今までどおり日本語の塊",
+          appended_block(sent2) == MOD.MARKER + "\nパーティーメンバーなし", appended_block(sent2))
+    check("例外を残さない（英語）", ctx.errors == [] and ctx2.errors == [], ctx.errors + ctx2.errors)
+    shutil.rmtree(out_dir, ignore_errors=True)
+    shutil.rmtree(out_dir2, ignore_errors=True)
+
+    # 英語の送信は日本語の字数の 2.5 倍まで載せる（英語の値が無く、日本語の字数で欠けていた）。
+    # 表に無い言語は英語の倍率（TECH.md §5.17。前の版は日本語の値だった）。
+    check("字数: 日本語は今の値、英語と表に無い言語は 2.5 倍",
+          MOD.chars_for(800, "ja") == 800 and MOD.chars_for(800, "en") == 2000
+          and MOD.chars_for(6000, "en") == 15000 and MOD.chars_for(800, "zh-Hant") == 2000)
+    long_en = "word " * 1000
+    big = party_of(3, profile=long_en, personality=long_en, speech_style=long_en,
+                   job=long_en, tactics=long_en, traits=long_en, status=long_en)
+    big.player = big.world.characters["player"]
+    big.in_battle = True
+    big_npc = big.world.characters["80"]
+    big_npc.equipments = {"weapon": "item_0"}
+    big_npc.inventory = {"item_0": {"name": "N" * 500, "description": "d" * 1500}}
+    ctx3, send3, sent3, out_dir3 = build(big)
+    ctx3.hooks[EN_SEND](en_original, "referee_player_attack_new_new", english_user)
+    en_block = en_sent["message"][1]["content"]
+    en_profile = [l for l in en_block.split("\n") if l.startswith("  profile: ")]
+    check("英語: profile は 2.5 倍の上限まで載る",
+          en_profile and len("  profile: ") + 800 + 1 < len(en_profile[0]) <= len("  profile: ") + 2000 + 1,
+          [len(l) for l in en_profile])
+    check("英語: 装備の名前と説明も 2.5 倍の上限で切る",
+          "  weapon: " + "N" * 300 + "…(" + "d" * 1000 + "…)" in en_block, en_block[:400])
+    check("英語: 同行者ぶんの合計は 2.5 倍の上限の中に収まる",
+          MOD.BLOCK_TOTAL_CHARS < len(en_block) <= MOD.BLOCK_TOTAL_CHARS * 2.5 + 400 + len(english_user[1]["content"]),
+          len(en_block))
+    send3("referee_player_attack_new_new", user_message())
+    ja_block = appended_block(sent3)
+    ja_profile = [l for l in ja_block.split("\n") if l.startswith("  profile: ")]
+    check("同じ仲間でも日本語の送信は今の上限で切る",
+          ja_profile and len(ja_profile[0]) <= len("  profile: ") + 800 + 1
+          and "  weapon: " + "N" * 120 + "…(" + "d" * 400 + "…)" in ja_block, ja_block[:400])
+    check("例外を残さない（英語の上限）", ctx3.errors == [], ctx3.errors)
+    shutil.rmtree(out_dir3, ignore_errors=True)
+finally:
+    if saved_en is None:
+        sys.modules.pop("scripts.llm.english.llm_manager_battle", None)
+    else:
+        sys.modules["scripts.llm.english.llm_manager_battle"] = saved_en
 
 
 print()

@@ -10,9 +10,17 @@
 
 Kivy はゲームの中でだけ読む（関数の中で import する）。
 """
-from . import frames, ui
+import math
 
-BG = (0.06, 0.06, 0.08, 1)                # 不透明（0.96 では下の白い字が 4% 透けて読めた。2026-10-13 の実機）
+from . import frames, i18n, ui
+
+#: 画面の文の訳（ローダの表 `lang/<言語>.json`。TECH.md §5.17）。
+t = i18n.translator(__file__)
+
+#: 見出しと中身の1行（`Kit.labeled`）の間の空き。
+HEAD_GAP = i18n.mark("　")
+
+BG =(0.06, 0.06, 0.08, 1)                # 不透明（0.96 では下の白い字が 4% 透けて読めた。2026-10-13 の実機）
 #: 枠の色と太さ。ゲームの画面の枠（能力値の欄・本文の欄）は 2px の灰白（測ると 199,199,199）。
 #: Kivy の `Line` は太さの指定と画面の px がずれた（1.2 で 1px、1.5 で 3px。2026-10-13 の実機）ので、
 #: 枠は4辺を塗りの四角で引く。
@@ -136,9 +144,10 @@ class Kit:
         from kivy.uix.boxlayout import BoxLayout
         from kivy.uix.widget import Widget
         row = BoxLayout(orientation="horizontal", size_hint_y=None, height=self.px(30), spacing=self.px(6))
+        base_color = color
         for index, name in enumerate(names):
-            if colors is not None and index < len(colors):
-                color = colors[index]
+            # 段ごとの色が足りない段は基本の色（前の段の色を引き継がない）
+            color = colors[index] if colors is not None and index < len(colors) else base_color
             cell = BoxLayout(orientation="vertical", spacing=self.px(3))
             bar = Widget(size_hint_y=None, height=self.px(9))
             on = index == current
@@ -166,28 +175,43 @@ class Kit:
             row.add_widget(cell)
         return row
 
-    def head(self, title, *, sub="", sub_scale=BODY, badge=None, caption=""):
-        """札の上段。名前・添え（小さく）・右に見出しつきの段階の札。`badge` は (文字, 色)。"""
+    def head(self, title, *, sub="", sub_scale=BODY, badge=None, caption="", wrap_sub=False):
+        """札の上段。名前・添え（小さく）・右に見出しつきの段階の札。`badge` は (文字, 色)。
+
+        `wrap_sub` が真なら、添えは名前と右の札の間の幅で折り返し、上段の高さは中身に合わせて伸びる
+        （1行に収まる間は偽のときと同じ見た目。右の札の高さは1行のときのまま、上下の中ほどに置く）。
+        偽（既定）なら添えは1行のまま伸び、長いと右の札に重なる。
+        """
         from kivy.uix.boxlayout import BoxLayout
         from kivy.uix.label import Label
         from kivy.uix.widget import Widget
-        row = BoxLayout(orientation="horizontal", size_hint_y=None, height=self.base * NAME * 1.6,
-                        spacing=self.px(12))
+        height = self.base * NAME * 1.6
+        row = BoxLayout(orientation="horizontal", size_hint_y=None, height=height, spacing=self.px(12))
         parts = [self.label(title, NAME, wrap=False)]
+        wrapped = None
         if sub:
-            parts.append(self.label(sub, sub_scale, TEXT if sub_scale >= BODY else DIM, wrap=False))
+            wrapped = self.label(sub, sub_scale, TEXT if sub_scale >= BODY else DIM, wrap=wrap_sub)
+            parts.append(wrapped)
         for widget in parts:
             widget.pos_hint = {"center_y": 0.5}
             row.add_widget(widget)
-        row.add_widget(Widget())
+        if wrap_sub and wrapped is not None:
+            # 添えが残りの幅を取る（空きの Widget を置くと幅を半分ずつ分け合う）。行の高さは添えの高さに合わせる
+            wrapped.bind(height=lambda _w, value: setattr(row, "height", max(height, value)))
+        else:
+            row.add_widget(Widget())
         if badge is not None:
             if caption:
                 note = self.label(caption, TICK, DIM, wrap=False)
                 note.pos_hint = {"center_y": 0.5}
                 row.add_widget(note)
             text, color = badge
-            mark = self._font(Label(text=text, color=color, font_size=self.base, size_hint=(None, 1),
-                                    width=self.px(92)))
+            if wrap_sub:
+                mark = self._font(Label(text=text, color=color, font_size=self.base, size_hint=(None, None),
+                                        width=self.px(92), height=height, pos_hint={"center_y": 0.5}))
+            else:
+                mark = self._font(Label(text=text, color=color, font_size=self.base, size_hint=(None, 1),
+                                        width=self.px(92)))
             row.add_widget(self.framed(mark, color=color))
         return row
 
@@ -221,7 +245,7 @@ class Kit:
 
     def labeled(self, head, text, color=TEXT):
         """見出し（薄い字）と中身の1行。中身が長ければ折り返す。"""
-        return self.label(markup([(head, DIM), ("　" + text, color)]), use_markup=True)
+        return self.label(markup([(head, DIM), (t(HEAD_GAP) + text, color)]), use_markup=True)
 
     def meter(self, ratio, color, left="", right=""):
         """割合の棒（0〜1）と、その下の左右の添え書き。期限や保管している売上のように段の無い量を出す。"""
@@ -319,11 +343,121 @@ def flow_split(heights, room, spacing):
     return len(heights)
 
 
+#: 行の頭に置かない字（禁則処理）。句読点・閉じ括弧・小書きの仮名・長音など。
+NO_LINE_START = "、。，．,.・：；:;？！?!ー～…‥」』）］｝〉》】〕)]}々ゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ％%"
+#: 行の末に置かない字（開き括弧）。
+NO_LINE_END = "「『（［｛〈《【〔([{"
+
+
+def _head(tokens):
+    """空白を飛ばした最初の字。無ければ空文字。"""
+    for token in tokens:
+        if not token.isspace():
+            return token[0]
+    return ""
+
+
+def _tail(tokens):
+    """空白を飛ばした最後の字。無ければ空文字。"""
+    for token in reversed(tokens):
+        if not token.isspace():
+            return token[-1]
+    return ""
+
+
+def _breaks_badly(line, rest):
+    """`line` で行を切ると、次の行の頭か `line` の末が禁則に触れるか。"""
+    head, tail = _head(rest), _tail(line)
+    return bool(head and head in NO_LINE_START) or bool(tail and tail in NO_LINE_END)
+
+
+def _break_tokens(text):
+    """改行してよい所で区切った字の並び。英数字の語はひと続き、空白は1つずつ、ほかの字は1字ずつ。"""
+    out, word = [], ""
+    for ch in text:
+        if ch.isascii() and not ch.isspace():
+            word += ch
+            continue
+        if word:
+            out.append(word)
+            word = ""
+        out.append(ch)
+    if word:
+        out.append(word)
+    return out
+
+
+def break_lines(text, room, measure):
+    """`text` を幅 `room` に収まる行に分ける（禁則処理つき）。`measure(文)` は字の幅。
+
+    行の頭に句読点・閉じ括弧を、行の末に開き括弧を置かない。そうなる所では、前の行の末の字を次の行へ送る（追い出し）。
+    「……！？」」のように続く句読点はまとめて、その前の字と一緒に送る。空白は飛ばして見る。
+    送ると前の行が空になる・次の行が幅を超えるときは送らない（その所だけ禁則を諦める）。
+    1語が幅より長ければ字の単位で切る。元の改行は残す。Kivy 抜きで検査できる。
+    """
+    lines = []
+    for para in text.split("\n"):
+        queue, line = _break_tokens(para), []
+        while queue:
+            token = queue.pop(0)
+            if not line and token.isspace():
+                continue                            # 行の頭の空白は捨てる
+            if measure("".join(line + [token])) <= room:
+                line.append(token)
+                continue
+            if len(token) > 1 and measure(token) > room:
+                queue[:0] = list(token)             # 幅より長い語は字に分けて流し込む
+                continue
+            if not line:
+                line.append(token)                  # 1字でも入らない幅。そのまま置く
+                continue
+            carry = []
+            while len(line) > 1 and _breaks_badly(line, carry + [token]):
+                carry.insert(0, line.pop())
+            if carry and (_breaks_badly(line, carry + [token])
+                          or measure("".join(carry + [token]).lstrip()) > room):
+                line += carry                       # 送っても直らない・次の行が幅を超えるときは送らない
+                carry = []
+            lines.append("".join(line).rstrip())
+            line = carry + [token]
+            while line and line[0].isspace():
+                line.pop(0)
+        lines.append("".join(line).rstrip())
+    return lines
+
+
+def kinsoku(label):
+    """折り返す字の部品（`Kit.label` など、`text_size` の幅で折り返す Label）の行を禁則処理をして組む。
+
+    Kivy は空白の無い文を字の単位で折り返し、「。」や「」」が行の頭に来る。行を自前で組み、改行を入れて渡す。
+    幅・字の大きさ・文が変わるたびに組み直す（後から `text` を替えてもよい）。markup の部品には使わない（印まで幅に数える）。
+    """
+    from kivy.core.text import Label as CoreLabel
+    state = {"plain": label.text, "made": None}
+
+    def redo(*_args):
+        if label.text != state["made"]:
+            state["plain"] = label.text
+        width = label.text_size[0] if label.text_size and label.text_size[0] else label.width
+        pad = list(label.padding) if isinstance(label.padding, (list, tuple)) else [label.padding]
+        room = width - ((pad[0] + pad[2]) if len(pad) == 4 else (pad[0] * 2 if pad else 0)) - 2
+        if room <= 0 or not state["plain"]:
+            return
+        core = CoreLabel(font_name=label.font_name, font_size=label.font_size)
+        state["made"] = "\n".join(break_lines(state["plain"], room, lambda text: core.get_extents(text)[0]))
+        label.text = state["made"]
+    label.bind(text_size=redo, width=redo, font_size=redo, text=redo)
+    redo()
+    return label
+
+
 def open_window(app, title, build, *, subtitle="", on_dismiss=None, size_hint=SIZE_HINT, sound=True,
-                log_exc=None):
+                log_exc=None, subtitle_inline=False):
     """見出し・閉じるボタン・本文の窓を開いて返す。本文は `build(kit)` が返すウィジェット。
 
     `subtitle` は文字列か、`[(文, 色 or None)]` の並び（色の無い片は薄い字）。
+    `subtitle_inline` を真にすると、`subtitle` を見出しの下の行ではなく、見出しの右に続けて同じ行に出す
+    （下の行が無くなる分、本文が縦に広がる）。
     """
     from kivy.uix.boxlayout import BoxLayout
     from kivy.uix.button import Button
@@ -340,17 +474,26 @@ def open_window(app, title, build, *, subtitle="", on_dismiss=None, size_hint=SI
     root = kit.framed(BoxLayout(orientation="vertical", padding=kit.px(20), spacing=kit.px(10)), fill=BG)
     head = BoxLayout(orientation="horizontal", size_hint_y=None, height=kit.base * TITLE * 1.5)
     head.add_widget(kit.label(title, TITLE, wrap=False))
-    head.add_widget(Widget())
+    if isinstance(subtitle, (list, tuple)):
+        pieces = [(text, color if color is not None else DIM) for text, color in subtitle]
+        sub_text, sub_markup = (markup(pieces) if pieces else ""), True
+    else:
+        sub_text, sub_markup = subtitle or "", False
+    if subtitle_inline and sub_text:
+        # 見出しと下端をそろえる（字の大きさが違うので、下に寄せて置く）
+        from kivy.uix.anchorlayout import AnchorLayout
+        side = AnchorLayout(anchor_x="left", anchor_y="bottom", padding=(kit.px(16), 0, 0, kit.base * TITLE * 0.22))
+        side.add_widget(kit.label(sub_text, META, DIM, wrap=False, use_markup=sub_markup))
+        head.add_widget(side)
+    else:
+        head.add_widget(Widget())
     close = kit._font(Button(text="×", size_hint=(None, None), size=(kit.px(36), kit.px(36)),
                              background_color=(0, 0, 0, 0), font_size=kit.base * TITLE))
     close.bind(on_release=lambda *_a: view.dismiss())
     head.add_widget(close)
     root.add_widget(head)
-    if isinstance(subtitle, (list, tuple)) and subtitle:
-        pieces = [(text, color if color is not None else DIM) for text, color in subtitle]
-        root.add_widget(kit.label(markup(pieces), META, DIM, use_markup=True))
-    elif subtitle:
-        root.add_widget(kit.label(subtitle, META, DIM))
+    if sub_text and not subtitle_inline:
+        root.add_widget(kit.label(sub_text, META, DIM, use_markup=sub_markup))
     root.add_widget(build(kit))
     view.add_widget(root)
     if on_dismiss is not None:
@@ -366,3 +509,492 @@ def open_window(app, title, build, *, subtitle="", on_dismiss=None, size_hint=SI
                 if log_exc is not None:
                     log_exc("panels: cannot play the open sound")
     return view
+
+
+# ------------------------------------------------------------ 押すたびに開け閉めする画面
+class Toggle(object):
+    """HUD のボタン（`hudicons.add`）から開く MOD の画面を1枚だけ持ち、もう一度押したら閉じる持ち手。
+
+        view = panels.Toggle(store, log_exc=lambda text: ctx.log_exc("town factions: " + text))
+
+        def opener(app, on_dismiss):
+            return window.open_window(app, view_model(app), write=write, on_dismiss=on_dismiss)
+
+        hudicons.add(ctx, ICON_KEY, view.on_press(opener), ...)
+        view.close()                    # ロードのときなど、開いていれば閉じる
+
+    `store` は画面を置く辞書で、`store[key]` に開いている画面（無ければ None）を持つ。
+    当て直しをまたいで同じ画面を指すように、MOD は `sys` に置いた入れ物を渡す（写しの5本と同じ）。
+    `opener(app, on_dismiss)` は画面を開いて返す。`on_dismiss` を画面が閉じたときに呼ばせると
+    （`open_window(on_dismiss=)` へそのまま渡す）、`store[key]` が空になる。
+
+    `122_` / `317_` / `338_` / `339_` / `350_` の `close_view` / `toggle_view` の写しにそろえた形:
+
+    - 押したとき、開いていれば閉じるだけ。開いていなくて `app` が None なら開かない（317・338・339）
+    - 開くときは、残っている画面を先に閉じる（350 の `open_view`。317 の開き直しもこれで書ける）
+    - 開くのに失敗したら `store[key]` を None に戻し、`log_exc` に1行渡す（317・338・339）
+    - 閉じるのに失敗しても `store[key]` は None にして、`log_exc` に1行渡す（350 は黙って握っていた）
+
+    `log_exc` に渡す文は `"could not open the window"` / `"could not close the window"` で、MOD の名前は
+    付けない（呼び側が頭に付ける）。None ならローダの `log_exc` へ `"panels: "` を付けて渡す。
+    `122_` のように画面を辞書に包んで置いていた写しは、画面そのものを置く形に直して使う。
+    メインスレッドから呼ぶ（画面の開け閉めなので）。
+    """
+
+    def __init__(self, store, key="view", log_exc=None):
+        self.store = store
+        self.key = key
+        self.log_exc = log_exc
+
+    def _log(self, text):
+        if self.log_exc is not None:
+            self.log_exc(text)
+            return
+        from . import log_exc
+        log_exc("panels: " + text)
+
+    def current(self):
+        """開いている画面。無ければ None。"""
+        return self.store.get(self.key)
+
+    def close(self):
+        """開いている画面を閉じる。閉じる画面があったら True。"""
+        view = self.store.get(self.key)
+        self.store[self.key] = None
+        if view is None:
+            return False
+        try:
+            view.dismiss()
+        except Exception:
+            self._log("could not close the window")
+        return True
+
+    def open(self, app, opener):
+        """残っている画面を閉じてから `opener(app, on_dismiss)` で開き、開いた画面を返す。開けなければ None。
+
+        `on_dismiss` は、閉じた画面が今持っている画面のときだけ `store[key]` を空にする
+        （開き直しの後で前の画面の通知が遅れて来ても、新しい画面を手放さないため）。
+        """
+        self.close()
+        box = {"view": None, "gone": False}
+
+        def dismissed(*_args):
+            box["gone"] = True
+            if box["view"] is None or self.store.get(self.key) is box["view"]:
+                self.store[self.key] = None
+
+        try:
+            view = opener(app, dismissed)
+        except Exception:
+            self.store[self.key] = None
+            self._log("could not open the window")
+            return None
+        box["view"] = view
+        if not box["gone"]:
+            self.store[self.key] = view
+        return view if not box["gone"] else None
+
+    def toggle(self, app, opener):
+        """開いていれば閉じて None、開いていなければ開いて、開いた画面を返す。`app` が None なら開かない。"""
+        if self.store.get(self.key) is not None:
+            self.close()
+            return None
+        if app is None:
+            return None
+        return self.open(app, opener)
+
+    def on_press(self, opener):
+        """`hudicons.add` の `on_press` に渡す関数 `fn(app)`。押すたびに `toggle(app, opener)` を呼ぶ。"""
+        def press(app):
+            self.toggle(app, opener)
+        return press
+
+
+# ------------------------------------------------------------ 品を掴んで置き場へ運ぶ（ドラッグ&ドロップ）
+#: 掴んでから運びはじめと見なす動き（upx。縦横の動きの和）。これより小さい動きは押しただけ。
+DRAG_START = 6.0
+#: 運んでいる品の絵の不透明度。
+GHOST_OPACITY = 0.8
+#: 運んでいる間に置ける置き場の枠を塗る既定の色（金）。
+DRAG_LIT = (0.87, 0.75, 0.35, 1)
+
+_DRAG_CLASSES = {}
+
+
+def drag_started(start, pos, threshold):
+    """押した位置 `start` から `pos` までの縦横の動きの和が `threshold` 以上か（運びはじめたか）。"""
+    return abs(pos[0] - start[0]) + abs(pos[1] - start[1]) >= threshold
+
+
+def drop_choice(hits, accepts, source, home=()):
+    """離した位置で、運んだ品をどうするか。置く置き場の名前、外すなら None、何もしないなら False。
+
+    `hits` は離した位置の下にある置き場の名前、`accepts` は品を置ける置き場の名前。
+    置けない置き場の上で離したときと、`home`（所持品のグリッドなど品の元の場所）から運んで置き場の外で
+    離したときは何もしない。置き場から運んで置き場の外で離したら外す。
+    """
+    accepts = tuple(accepts or ())
+    hits = tuple(hits or ())
+    for name in hits:
+        if name in accepts:
+            return name
+    if hits or source in tuple(home or ()):
+        return False
+    return None
+
+
+def drop_cell(zone_top_left, grid, cell, pos, size):
+    """置き場のマス目の上で離したとき、品を置くマス (列, 上からの段)。
+
+    `zone_top_left` は置き場の左上（ウィンドウの座標）、`grid` は (列の数, 段の数)、`cell` は1マスの px、
+    `pos` は離した位置（ウィンドウの座標）、`size` は品の (幅, 高さ)（マス）。品の真ん中が `pos` に来る置き方で
+    いちばん近いマスに合わせ、置き場からはみ出さないように寄せる。マスの境目ちょうどは、どの列・段でも
+    右・下のマスへ寄せる（`round` は偶数へ丸めるので、0.5 は 0・1.5 は 2 と向きが列ごとに変わる）。
+    """
+    cols, rows = int(grid[0]), int(grid[1])
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    cell = float(cell) if cell else 1.0
+    col = int(math.floor((pos[0] - w * cell / 2.0 - zone_top_left[0]) / cell + 0.5))
+    row = int(math.floor((zone_top_left[1] - (pos[1] + h * cell / 2.0)) / cell + 0.5))
+    return max(0, min(col, cols - w)), max(0, min(row, rows - h))
+
+
+def touch_pos(touch):
+    """タッチの位置（ウィンドウの座標）。掴んだタッチの x・y は親の座標に直されているので、割合から出す。"""
+    from kivy.core.window import Window
+    try:
+        w, h = Window._get_effective_size()
+    except Exception:
+        w, h = Window.size
+    return touch.sx * w, touch.sy * h
+
+
+def hit(widget, pos):
+    """ウィンドウの座標 `pos` がウィジェットの上か。画面に付いていなければ偽。
+
+    `collide_point` は親の座標で見るので、親で直す（マス目の入れ物は、自分の `to_widget` だと中の座標に直る）。
+    """
+    if widget is None or widget.get_root_window() is None:
+        return False
+    parent = widget.parent
+    return widget.collide_point(*(parent.to_widget(*pos) if parent is not None else pos))
+
+
+def _drag_item_class():
+    found = _DRAG_CLASSES.get("item")
+    if found is None:
+        from kivy.uix.floatlayout import FloatLayout
+
+        class DragItem(FloatLayout):
+            """押せて運べる品1つ。押す・動かす・離すを持ち主（`DragDrop`）へ伝える。"""
+            mover = None
+            info = None
+            source = None
+
+            def on_touch_down(self, touch):
+                if self.mover is None or not self.collide_point(*touch.pos):
+                    return False
+                if getattr(touch, "is_mouse_scrolling", False) or getattr(touch, "button", "left") != "left":
+                    return False
+                touch.grab(self)
+                self.mover.press(self, touch_pos(touch))
+                return True
+
+            def on_touch_move(self, touch):
+                if touch.grab_current is not self:
+                    return False
+                self.mover.drag(touch_pos(touch))
+                return True
+
+            def on_touch_up(self, touch):
+                if touch.grab_current is not self:
+                    return False
+                touch.ungrab(self)
+                self.mover.release(touch_pos(touch))
+                return True
+
+        found = _DRAG_CLASSES["item"] = DragItem
+    return found
+
+
+class DragDrop(object):
+    """品を掴んで置き場へ運ぶ（ドラッグ&ドロップ）。画面1枚に1つ持つ。
+
+        mover = panels.DragDrop(kit, ghost=make_ghost, on_press=press, on_drop=drop, home=("grid",))
+        widget = mover.item(info, "grid", size=(w, h))    # 押せて運べる品（FloatLayout。絵は呼び側が載せる）
+        mover.zone("base", widget, color=枠の Color)        # 置き場。運んでいる間、置ける置き場の枠を光らせる
+        mover.clear()                                     # 描き直す前に置き場の登録を消す
+        mover.close()                                     # 画面を閉じるとき（運んでいる絵を外す）
+
+    `info` は呼び側の辞書で、ここが読むのは `accepts`（品を置ける置き場の名前の並び）だけ。空なら押せるが運べない。
+    `on_press(info, source)` は押した瞬間に呼ぶ。`on_drop(info, source, 置き場の名前 or None)` は離したときに
+    呼ぶ（置き場から運んで外で離したら None。置き方は `drop_choice`）。押しただけで動かさなければ `on_drop` は呼ばない。
+    `ghost(info)` は運んでいる間に指の下に出す絵（ウィジェット）を返す。
+    置き場の `color` は Kivy の `Color` の命令で、運んでいる間だけ置ける置き場を `lit`（既定は金）で、ほかは透明に塗る。
+
+    押した瞬間に画面を描き直してよい。Kivy は掴んだタッチの宛先を弱い参照で持つので、離すまで押した品を
+    ここで持っておく（持たないと、動かす・離すが届かない）。
+
+    置き場をマス目で登録すると（`zone(..., cells=(列の数, 段の数, 1マスの px))`）、離した位置のマスも分かる。
+    受け取るには `on_drop` の代わりに `on_drop_at(info, source, 置き場の名前 or None, マス or None)` を渡す。
+    マスは (列, 上からの段) で、品の真ん中が離した位置に来る置き方でいちばん近いマス（`drop_cell`。品の大きさは
+    `info` の `w`・`h`、無ければ 1）。マス目で登録していない置き場と、外したとき（None）はマスも None。
+    `on_drop_at` を渡したときは `on_drop` を呼ばない。
+    """
+
+    def __init__(self, kit, *, ghost, on_press=None, on_drop=None, home=(), lit=DRAG_LIT, start=DRAG_START,
+                 on_drop_at=None):
+        self.kit = kit
+        self.ghost = ghost
+        self.on_press = on_press
+        self.on_drop = on_drop
+        self.on_drop_at = on_drop_at
+        self.home = tuple(home or ())
+        self.lit = lit
+        self.start = start
+        #: 置き場 {名前: (ウィジェット, 枠の Color の命令 or None, 光らせる色)}。
+        self.zones = {}
+        #: マス目で登録した置き場 {名前: (列の数, 段の数, 1マスの px)}。
+        self.grids = {}
+        #: 運んでいる品 {info, source, start, moved, ghost, widget}。押していなければ None。
+        self.state = None
+
+    @property
+    def moving(self):
+        """品を運んでいる最中か（押しただけで動かしていない間は偽）。"""
+        return self.state is not None and self.state["moved"]
+
+    def item(self, info, source, **kwargs):
+        """押せて運べる品の入れ物（`FloatLayout`）。大きさなどは `kwargs` で渡す。"""
+        kwargs.setdefault("size_hint", (None, None))
+        widget = _drag_item_class()(**kwargs)
+        widget.mover, widget.info, widget.source = self, info, source
+        return widget
+
+    def zone(self, name, widget, color=None, lit=None, cells=None):
+        """置き場を登録する。描き直すたびに登録し直す（前の登録は `clear` で消す）。
+
+        `cells` は (列の数, 段の数, 1マスの px)。渡すと、離した位置のマスを `on_drop_at` に渡す。
+        マス目は `widget` の左上から並んでいるものとして数える。
+        """
+        self.zones[name] = (widget, color, lit or self.lit)
+        if cells:
+            self.grids[name] = tuple(cells)
+        else:
+            self.grids.pop(name, None)
+        self.light()
+
+    def clear(self):
+        self.zones = {}
+        self.grids = {}
+
+    def close(self):
+        self.drop_ghost()
+        self.state = None
+
+    def press(self, widget, pos):
+        """品を押した。`pos` はウィンドウの座標。"""
+        self.drop_ghost()
+        self.state = {"info": widget.info, "source": widget.source, "start": tuple(pos), "moved": False,
+                      "ghost": None, "widget": widget}
+        if callable(self.on_press):
+            self.on_press(widget.info, widget.source)
+
+    def drag(self, pos):
+        from kivy.core.window import Window
+        state = self.state
+        if state is None or not (state["info"] or {}).get("accepts"):
+            return
+        if not state["moved"]:
+            if not drag_started(state["start"], pos, self.kit.px(self.start)):
+                return
+            state["moved"] = True
+            ghost = self.ghost(state["info"]) if callable(self.ghost) else None
+            if ghost is not None:
+                ghost.opacity = GHOST_OPACITY
+                Window.add_widget(ghost)
+            state["ghost"] = ghost
+            self.light()
+        if state["ghost"] is not None:
+            state["ghost"].center = pos
+
+    def release(self, pos):
+        state = self.state
+        self.state = None
+        self.drop_ghost(state)
+        self.light()
+        if state is None or not state["moved"]:
+            return
+        hits = [name for name, (widget, _color, _lit) in self.zones.items() if hit(widget, pos)]
+        choice = drop_choice(hits, (state["info"] or {}).get("accepts"), state["source"], self.home)
+        if choice is False:
+            return
+        if callable(self.on_drop_at):
+            self.on_drop_at(state["info"], state["source"], choice, self.cell_at(choice, state["info"], pos))
+        elif callable(self.on_drop):
+            self.on_drop(state["info"], state["source"], choice)
+
+    def cell_at(self, name, info, pos):
+        """マス目で登録した置き場 `name` の上で離したときのマス (列, 上からの段)。マス目でなければ None。"""
+        grid = self.grids.get(name) if name is not None else None
+        entry = self.zones.get(name) if name is not None else None
+        if not grid or entry is None:
+            return None
+        widget = entry[0]
+        cols, rows, cell = grid
+        parent = widget.parent
+        x0, y0 = parent.to_window(*widget.pos) if parent is not None else tuple(widget.pos)
+        info = info or {}
+        size = (int(info.get("w") or 1), int(info.get("h") or 1))
+        return drop_cell((x0, y0 + rows * cell), (cols, rows), cell, pos, size)
+
+    def drop_ghost(self, state=None):
+        state = state or self.state
+        ghost = state.get("ghost") if state else None
+        if ghost is not None and ghost.parent is not None:
+            ghost.parent.remove_widget(ghost)
+
+    def light(self):
+        """運んでいる品を置ける置き場の枠を光らせ、ほかの置き場の枠は消す。"""
+        accepts = tuple((self.state["info"] or {}).get("accepts") or ()) if self.moving else ()
+        for name, (_widget, color, lit) in self.zones.items():
+            if color is not None:
+                color.rgba = lit if name in accepts else (0, 0, 0, 0)
+
+
+# ------------------------------------------------------------ マウスを乗せたときの説明の窓
+#: 説明の窓の幅の上限（画面の幅の割合）と、マウスからの間（upx）。`121_` の人物欄の説明の窓と同じ値。
+TIP_WIDTH = 0.32
+TIP_GAP = 16.0
+TIP_PAD = 12.0
+#: 見張りと説明の窓の置き場（`Window` の属性）。注入し直しても1つだけ残るように、前の世代の見張りを外して結び直す。
+TIP_ATTR = "_instantale_panels_tip"
+
+
+def tip_pos(mouse, size, window, gap):
+    """説明の窓の左下の位置。マウスの右下に出し、はみ出すなら左・上へ回す（画面からははみ出さない）。"""
+    x = mouse[0] + gap
+    if x + size[0] > window[0]:
+        x = mouse[0] - gap - size[0]
+    y = mouse[1] - gap - size[1]
+    if y < 0:
+        y = mouse[1] + gap
+    return max(0.0, min(x, window[0] - size[0])), max(0.0, min(y, window[1] - size[1]))
+
+
+def _tip_state():
+    from kivy.core.window import Window
+    state = getattr(Window, TIP_ATTR, None)
+    if not isinstance(state, dict):
+        state = {"targets": [], "tip": None, "watch": None, "current": None}
+        setattr(Window, TIP_ATTR, state)
+    if state.get("watch") is not _on_mouse:
+        if state.get("watch") is not None:
+            try:
+                Window.unbind(mouse_pos=state["watch"])
+            except Exception:
+                pass
+        Window.bind(mouse_pos=_on_mouse)
+        state["watch"] = _on_mouse
+    return state
+
+
+def hover_tip(kit, widget, text_fn):
+    """`widget` にマウスが乗っている間、`text_fn()` の返す markup の文を説明の窓に出す。
+
+    説明の窓はゲームの画面と同じ黒地と枠で、`kit` の字（ゲームの本文の字）で書く。
+    画面に付いていない間（組んでいる途中・窓を閉じた後）は出さない。`widget` が無くなれば登録も消える。
+    `text_fn` が空を返したら出さない。例外は握って出さない。
+    """
+    import weakref
+    state = _tip_state()
+    # 登録した時点ではまだ画面に付いていないことが多いので、消すのはウィジェットが無くなったものだけ
+    state["targets"] = [entry for entry in state["targets"] if entry[0]() is not None]
+    state["targets"].append((weakref.ref(widget), text_fn, kit.font_name, kit.base))
+
+
+def hide_tip():
+    """説明の窓を消す（窓を閉じるときに呼ぶ。マウスが動かなくても消えるように）。"""
+    try:
+        from kivy.core.window import Window
+    except Exception:
+        return
+    state = getattr(Window, TIP_ATTR, None)
+    if not isinstance(state, dict):
+        return
+    state["current"] = None
+    tip = state.get("tip")
+    if tip is not None and tip.parent is not None:
+        tip.parent.remove_widget(tip)
+
+
+def _alive(widget):
+    return widget is not None and widget.get_root_window() is not None
+
+
+def _on_mouse(_window, pos):
+    try:
+        from kivy.core.window import Window
+        state = getattr(Window, TIP_ATTR, None)
+        if not isinstance(state, dict):
+            return
+        alive = []
+        hit = None
+        for entry in state["targets"]:
+            widget = entry[0]()
+            if widget is None:
+                continue
+            alive.append(entry)
+            if hit is None and _alive(widget) and widget.collide_point(*widget.to_widget(*pos)):
+                hit = entry
+        state["targets"] = alive
+        if hit is None:
+            if state.get("current") is not None:
+                hide_tip()
+            return
+        _show_tip(state, hit, pos)
+    except Exception:
+        hide_tip()
+
+
+def _show_tip(state, entry, pos):
+    from kivy.core.window import Window
+    from kivy.graphics import Color, Rectangle
+    from kivy.uix.floatlayout import FloatLayout
+    from kivy.uix.label import Label
+    tip = state.get("tip")
+    if tip is None:
+        tip = FloatLayout(size_hint=(None, None))
+        with tip.canvas.before:
+            Color(*BG)
+            shade = Rectangle()
+        tip.bind(pos=lambda w, v: setattr(shade, "pos", v), size=lambda w, v: setattr(shade, "size", v))
+        border(tip)
+        tip.label = Label(markup=True, halign="left", valign="top", size_hint=(None, None), color=TEXT)
+        tip.add_widget(tip.label)
+        state["tip"] = tip
+    label = tip.label
+    pad = ui.upx(TIP_PAD)
+    if state.get("current") is not entry[0]:
+        text = entry[1]()
+        if not text:
+            hide_tip()
+            return
+        if entry[2]:
+            label.font_name = entry[2]
+        label.font_size = entry[3] * META
+        width = float(Window.width) * TIP_WIDTH
+        label.text = text
+        label.text_size = (None, None)
+        label.texture_update()
+        width = min(width, label.texture_size[0] + 2 * pad)       # 短い文は幅を詰める
+        label.text_size = (width - 2 * pad, None)
+        label.texture_update()
+        height = label.texture_size[1] + 2 * pad
+        tip.size = (width, height)
+        label.size = (width - 2 * pad, height - 2 * pad)
+        state["current"] = entry[0]
+    if tip.parent is None:
+        Window.add_widget(tip)          # 開いている窓（ModalView）より上に描く
+    tip.pos = tip_pos(pos, tip.size, (Window.width, Window.height), ui.upx(TIP_GAP))
+    label.pos = (tip.x + pad, tip.y + pad)

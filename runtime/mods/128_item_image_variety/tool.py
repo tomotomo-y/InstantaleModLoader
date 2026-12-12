@@ -2,7 +2,7 @@
 """`128_item_image_variety` の設定画面。
 
 設定は2段（一括設定とワールド個別設定。ローダの共通の窓 `modtool.build_world_settings_window`）。
-その後ろに「画像一覧」と「ジャンル内の重み」のタブを足す。画像一覧は分類（元画像1枚ごと）と部位を選ぶと、その絵を並べる。部位は「全て」も選べる。
+その後ろに「画像一覧」と「ジャンル内の重み」のタブを足す。画像一覧は分類と小分類（元の一枚絵）と部位を選ぶと、その絵を並べる。部位は「全て」も選べる。
 画像一覧は見るだけで、何も書かない。キャプション（選ぶときに外見文と比べる英語の一文）は
 `build/*_captions.txt` から読み、絵にマウスを載せると出す。
 ジャンル内の重みは、既定（`genres.json`）と違う値だけを `state/item_image_genres/weights.json` に書く（本体が読み直す）。
@@ -15,18 +15,45 @@ MOD_DIR = os.path.dirname(os.path.abspath(__file__))
 _IML_ROOT = os.environ.get("IML_ROOT") or ""
 for _tools in ([os.path.join(_IML_ROOT, "tools")] if _IML_ROOT else []) + [
         os.path.normpath(os.path.join(MOD_DIR, os.pardir, os.pardir, os.pardir, "tools"))]:
-    if os.path.isfile(os.path.join(_tools, "modtool.py")) and _tools not in sys.path:
-        sys.path.insert(0, _tools)
+    # 見つかった最初の候補で止める（両方を先頭へ足すと、後の3つ上が IML_ROOT より先になる）
+    if os.path.isfile(os.path.join(_tools, "modtool.py")):
+        if _tools not in sys.path:
+            sys.path.insert(0, _tools)
+        break
 import modtool  # noqa: E402
 
-def load_categories(mod_dir=MOD_DIR):
-    """[(分類, 表示名), ...]（`categories.json`。版10 で同じ種類の元画像を1分類にまとめた）。表示名は「まとまり：分類の名前」。"""
+# 画面の文は MOD の表（`lang/<言語>.json`）で引く。言語は `main()` が決める（TECH.md §5.17）。
+modtool.add_loader_path(_IML_ROOT, MOD_DIR)
+from instantale_modloader import i18n  # noqa: E402
+
+t = i18n.translator(__file__)
+
+
+def source_language():
+    """画面が原文（日本語）の言語か。分類と一枚絵の呼び名（データの日本語）を出すかどうかに使う。"""
+    return modtool.label_lang() == modtool.SOURCE_LANG
+
+
+def read_categories(mod_dir=MOD_DIR):
+    """`categories.json` の中身（分類の並び）。読めなければ None。"""
     import json
     try:
         with io.open(os.path.join(mod_dir, "categories.json"), encoding="utf-8") as fh:
-            found = json.load(fh)
+            return json.load(fh)
     except (OSError, ValueError):
+        return None
+
+
+def load_categories(mod_dir=MOD_DIR):
+    """[(分類, 表示名), ...]（`categories.json`。分類は同じ種類の元画像をまとめた単位）。表示名は「まとまり：分類の名前」。
+
+    日本語でない画面では表示名を分類の鍵にする（`mod.json` の分類の設定の英語の表示名と同じ字）。
+    """
+    found = read_categories(mod_dir)
+    if found is None:
         return []
+    if not source_language():
+        return [(c["id"], c["id"]) for c in found]
     out = []
     for c in found:
         # 表示名はまとまりの名前と重ねない（「銃：サイバーパンク」。分類がまとまりそのものなら「中世の武器と防具」）
@@ -39,19 +66,35 @@ def load_categories(mod_dir=MOD_DIR):
 
 #: 部位（ゲームの `item_detail`）の表示名。並びは画面の並び
 FOLDER_LABELS = (
-    ("small_weapon", "小型の武器"), ("medium_weapon", "中型の武器"), ("large_weapon", "大型の武器"),
-    ("long_weapon", "長物"), ("throwable_weapon", "投擲武器"), ("shield", "盾"),
-    ("headgear", "頭"), ("body_armor", "胴鎧"), ("clothing", "服"), ("gauntlets", "手"),
-    ("legwear", "脚と足"), ("accessory", "装身具"),
-    ("food", "食べ物"), ("drink", "飲み物"), ("medicine", "薬"), ("potion", "薬瓶"), ("plant", "植物"), ("mushroom", "きのこ"), ("tool", "道具"),
-    ("relic", "遺物"), ("scrap", "くず"), ("magical_material", "魔法の素材"), ("other_material", "その他の素材"),
-    ("creature_part", "魔物の素材"), ("document", "文書"), ("scroll", "巻物"), ("liquid_material", "液体の素材"), ("treasure", "宝"), ("metal", "金属"), ("gem", "宝石"), ("ore", "鉱石"),
+    ("small_weapon", i18n.mark("小型の武器")), ("medium_weapon", i18n.mark("中型の武器")),
+    ("large_weapon", i18n.mark("大型の武器")),
+    ("long_weapon", i18n.mark("長物")), ("throwable_weapon", i18n.mark("投擲武器")), ("shield", i18n.mark("盾")),
+    ("headgear", i18n.mark("頭")), ("body_armor", i18n.mark("胴鎧")), ("clothing", i18n.mark("服")),
+    ("gauntlets", i18n.mark("手")),
+    ("legwear", i18n.mark("脚と足")), ("accessory", i18n.mark("装身具")),
+    ("food", i18n.mark("食べ物")), ("drink", i18n.mark("飲み物")), ("medicine", i18n.mark("薬")),
+    ("potion", i18n.mark("薬瓶")), ("plant", i18n.mark("植物")), ("mushroom", i18n.mark("きのこ")),
+    ("tool", i18n.mark("道具")),
+    ("relic", i18n.mark("遺物")), ("scrap", i18n.mark("くず")), ("magical_material", i18n.mark("魔法の素材")),
+    ("other_material", i18n.mark("その他の素材")),
+    ("creature_part", i18n.mark("魔物の素材")), ("document", i18n.mark("文書")), ("scroll", i18n.mark("巻物")),
+    ("liquid_material", i18n.mark("液体の素材")), ("treasure", i18n.mark("宝")), ("metal", i18n.mark("金属")),
+    ("gem", i18n.mark("宝石")), ("ore", i18n.mark("鉱石")),
 )
 
 COLUMNS = 10
 
 #: 画像一覧の絵の背景（表示名, 色）。ゲームの中では暗い地やレア度の色の地に載るので、縁の黒やにじみを見比べられるように切り替える
-BACKGROUNDS = (("明るい灰色", "#f0f0f2"), ("黒", "#000000"), ("ゲームの暗い緑", "#1c3a1c"))
+BACKGROUNDS = ((i18n.mark("明るい灰色"), "#f0f0f2"), (i18n.mark("黒"), "#000000"),
+               (i18n.mark("ゲームの暗い緑"), "#1c3a1c"))
+
+#: 足すタブの見出し（組めなかったときの代わりのタブにも同じ字を出す）。
+GALLERY_TITLE = i18n.mark("画像一覧")
+GENRE_TITLE = i18n.mark("ジャンル内の重み")
+
+#: 選択肢と見出しに付ける枚数（「全て」と、分類・小分類・部位の名前）。
+COUNTED = i18n.mark("{label}（{count}枚）")
+ALL_COUNTED = i18n.mark("全て（{count}枚）")
 
 
 def image_root(mod_dir, set_name):
@@ -85,16 +128,16 @@ def list_images(mod_dir, set_name, folder):
 
 def load_sources(mod_dir=MOD_DIR):
     """{分類: [(一枚絵の呼び名, 表示名), ...]}。分類にまとめた元の一枚絵（`categories.json` の `sources`）。
-    表示名は元の分類の名前から頭のまとまりの名前を外したもの（「食料_菓子」→「菓子」）。"""
-    import json
-    try:
-        with io.open(os.path.join(mod_dir, "categories.json"), encoding="utf-8") as fh:
-            found = json.load(fh)
-    except (OSError, ValueError):
+    表示名は元の分類の名前から頭のまとまりの名前を外したもの（「食料_菓子」→「菓子」）。
+    日本語でない画面では一枚絵の呼び名（`sheet`）を表示名にする（分類の表示名と同じく、データの日本語を出さない）。"""
+    found = read_categories(mod_dir)
+    if found is None:
         return {}
     out = {}
+    ja = source_language()
     for c in found:
-        out[c["id"]] = [(src["sheet"], src.get("name", src["sheet"]).split("_", 1)[-1]) for src in c.get("sources", [])]
+        out[c["id"]] = [(src["sheet"], src.get("name", src["sheet"]).split("_", 1)[-1] if ja else src["sheet"])
+                        for src in c.get("sources", [])]
     return out
 
 
@@ -150,25 +193,25 @@ def gallery_tab(tabs, root_dir):
     sources = load_sources()
     sheet_of = key_sheets()
     page = ttk.Frame(tabs, padding=(6, 8, 6, 6))
-    tabs.add(page, text="  画像一覧  ")
-    ttk.Label(page, text="絵にマウスを載せると、選ぶときに比べる説明文が出る",
+    tabs.add(page, text="  {}  ".format(t(GALLERY_TITLE)))
+    ttk.Label(page, text=t("絵にマウスを載せると、選ぶときに比べる説明文が出る"),
               style="Sub.TLabel", wraplength=860, justify="left").pack(anchor="w", pady=(0, 4))
     picker = ttk.Frame(page)
     picker.pack(fill="x", pady=(0, 4))
-    ttk.Label(picker, text="分類", style="Group.TLabel").pack(side="left", padx=(0, 8))
+    ttk.Label(picker, text=t("分類"), style="Group.TLabel").pack(side="left", padx=(0, 8))
     set_box = ttk.Combobox(picker, state="readonly", width=30, height=30,
-                           values=["{}（{}枚）".format(label, sum(c for _f, _l, c in folders))
+                           values=[t(COUNTED, label=label, count=sum(c for _f, _l, c in folders))
                                    for _n, label, folders in sets])
     set_box.pack(side="left")
     # 小分類は分類にまとめた元の一枚絵（「全て」か1枚）
-    ttk.Label(picker, text="小分類", style="Group.TLabel").pack(side="left", padx=(12, 8))
+    ttk.Label(picker, text=t("小分類"), style="Group.TLabel").pack(side="left", padx=(12, 8))
     sub_box = ttk.Combobox(picker, state="readonly", width=24, height=20)
     sub_box.pack(side="left")
-    ttk.Label(picker, text="種類", style="Group.TLabel").pack(side="left", padx=(12, 8))
+    ttk.Label(picker, text=t("種類"), style="Group.TLabel").pack(side="left", padx=(12, 8))
     folder_box = ttk.Combobox(picker, state="readonly", width=18)
     folder_box.pack(side="left")
-    ttk.Label(picker, text="背景", style="Group.TLabel").pack(side="left", padx=(12, 8))
-    bg_box = ttk.Combobox(picker, state="readonly", width=12, values=[name for name, _c in BACKGROUNDS])
+    ttk.Label(picker, text=t("背景"), style="Group.TLabel").pack(side="left", padx=(12, 8))
+    bg_box = ttk.Combobox(picker, state="readonly", width=12, values=[t(name) for name, _c in BACKGROUNDS])
     bg_box.current(0)
     bg_box.pack(side="left")
     bottom = ttk.Frame(page)
@@ -177,7 +220,7 @@ def gallery_tab(tabs, root_dir):
     hint.pack(side="left", fill="x", expand=True)
     body = ttk.Frame(page, padding=(0, 0, 6, 0))
     body.pack(fill="both", expand=True)
-    grid = modtool._scrollable(body)
+    grid = modtool.scrollable(body)
     shown = {"photos": [], "cells": [], "subs": [None], "folders": []}
 
     def background():
@@ -209,8 +252,8 @@ def gallery_tab(tabs, root_dir):
                 counts[sheet_of.get(key)] = counts.get(sheet_of.get(key), 0) + 1
         subs = [(sheet, name) for sheet, name in sources.get(found[0], []) if counts.get(sheet)]
         shown["subs"] = [None] + [sheet for sheet, _n in subs]
-        sub_box.configure(values=["全て（{}枚）".format(sum(c for _f, _l, c in found[2]))]
-                          + ["{}（{}枚）".format(name, counts[sheet]) for sheet, name in subs])
+        sub_box.configure(values=[t(ALL_COUNTED, count=sum(c for _f, _l, c in found[2]))]
+                          + [t(COUNTED, label=name, count=counts[sheet]) for sheet, name in subs])
         sub_box.current(0)
         on_sub()
 
@@ -223,8 +266,8 @@ def gallery_tab(tabs, root_dir):
             n = len(picked_items(found[0], folder))
             if n:
                 shown["folders"].append((folder, flabel, n))
-        folder_box.configure(values=["全て（{}枚）".format(sum(c for _f, _l, c in shown["folders"]))]
-                             + ["{}（{}枚）".format(flabel, count) for _f, flabel, count in shown["folders"]])
+        folder_box.configure(values=[t(ALL_COUNTED, count=sum(c for _f, _l, c in shown["folders"]))]
+                             + [t(COUNTED, label=t(flabel), count=count) for _f, flabel, count in shown["folders"]])
         folder_box.current(0)
         on_folder()
 
@@ -244,7 +287,7 @@ def gallery_tab(tabs, root_dir):
         for folder, flabel, _count in parts:
             items = picked_items(found[0], folder)
             if len(parts) > 1:
-                ttk.Label(grid, text="{}（{}枚）".format(flabel, len(items)), style="Group.TLabel").grid(
+                ttk.Label(grid, text=t(COUNTED, label=t(flabel), count=len(items)), style="Group.TLabel").grid(
                     row=row, column=0, sticky="w", pady=(10 if row else 0, 2))
                 row += 1
             # 部位ごとに枠を分ける（列の幅は枠の中の絵で決まる。盾・胴鎧の 128px と武器の 64px を同じ列に並べない）
@@ -266,14 +309,14 @@ def gallery_tab(tabs, root_dir):
                 cell = tk.Label(frame, image=photo, bg=background(), bd=0, padx=4, pady=4)
                 cells.append(cell)
                 text = "{}  {}".format(key, captions.get(key, ""))
-                cell.bind("<Enter>", lambda _e, t=text: hint.configure(text=t))
+                cell.bind("<Enter>", lambda _e, tip=text: hint.configure(text=tip))
                 cell.bind("<Leave>", lambda _e: hint.configure(text=""))
             shown["cells"] += cells
             shown["parts"].append((cells, widest))
             total += len(cells)
         relayout()
-        hint.configure(text="{} 枚".format(total))
-        # 分類や部位を替えたら一番上から見せる（`_scrollable` の枠は Canvas の中の Frame）
+        hint.configure(text=t("{count} 枚", count=total))
+        # 分類や部位を替えたら一番上から見せる（`scrollable` の枠は Canvas の中の Frame）
         grid.master.yview_moveto(0)
 
     def relayout(_event=None):
@@ -299,7 +342,7 @@ def gallery_tab(tabs, root_dir):
         set_box.current(0)
         on_set()
     else:
-        hint.configure(text="絵が見つかりません: " + os.path.join(MOD_DIR, "images"))
+        hint.configure(text=t("絵が見つかりません: {path}", path=os.path.join(MOD_DIR, "images")))
 
 
 def body_module():
@@ -314,9 +357,9 @@ def body_module():
     return mod
 
 
-def genre_paths():
-    """`(既定の表, 変えた値のファイル)`。"""
-    body = body_module()
+def genre_paths(body=None):
+    """`(既定の表, 変えた値のファイル)`。読み込み済みの本体を渡せば読み直さない（本体は1000行超を実行する）。"""
+    body = body if body is not None else body_module()
     _root, state_dir, _game_dir = modtool.locate(MOD_DIR)
     return os.path.join(MOD_DIR, "genres.json"), os.path.join(state_dir, body.GENRE_WEIGHTS_DIRNAME, body.GENRE_WEIGHTS_FILE)
 
@@ -328,6 +371,15 @@ def genre_defaults():
         data = json.load(fh)
     return ([(g["id"], g["label"]) for g in data["genres"]], data.get("stock") or {},
             {cat: dict(table) for cat, table in (data.get("weights") or {}).items()})
+
+
+def genre_label(gid, label, found):
+    """ジャンルの見出し。日本語の画面は `genres.json` の表示名、ほかは `mod.json` の世界のジャンルの重み
+    （`GENRE_<ID>`）の表示名（`genres.json` は日本語だけを持つ）。宣言が無ければ `genres.json` のまま。"""
+    if source_language():
+        return label
+    decl = found.get("GENRE_" + str(gid).upper())
+    return decl["label"].get(modtool.label_lang()) or label if decl else label
 
 
 def genre_diff(stock, weights, base_stock, base_weights):
@@ -348,20 +400,20 @@ def genre_diff(stock, weights, base_stock, base_weights):
 
 def genre_tab(tabs, root_dir):
     """「ジャンル内の重み」のタブ。分類ごとに、そのジャンルの世界にどれだけ合うか（0〜1）を変える。"""
-    import json
     import tkinter as tk
     from tkinter import messagebox, ttk
 
     body = body_module()
     genres, base_stock, base_weights = genre_defaults()
-    _base_path, user_path = genre_paths()
+    _base_path, user_path = genre_paths(body)
     stock, weights = body.read_genre_weights(MOD_DIR, user_path)
     labels = dict(load_categories())
+    found = modtool.decls(MOD_DIR, root_dir)
 
     page = ttk.Frame(tabs, padding=(6, 8, 6, 6))
-    tabs.add(page, text="  ジャンル内の重み  ")
-    ttk.Label(page, text="分類がそのジャンルの世界にどれだけ合うか（0〜1）。"
-                         "世界ごとのジャンルの重みと掛け合わせて、絵の類似度に足す。保存するとゲームを開いたままでも次の品から効く",
+    tabs.add(page, text="  {}  ".format(t(GENRE_TITLE)))
+    ttk.Label(page, text=t("分類がそのジャンルの世界にどれだけ合うか（0〜1）。"
+                           "世界ごとのジャンルの重みと掛け合わせて、絵の類似度に足す。保存するとゲームを開いたままでも次の品から効く"),
               style="Sub.TLabel", wraplength=860, justify="left").pack(anchor="w", pady=(0, 4))
     bottom = ttk.Frame(page)
     bottom.pack(side="bottom", fill="x", pady=(6, 0))
@@ -369,11 +421,11 @@ def genre_tab(tabs, root_dir):
     status.pack(side="left", fill="x", expand=True)
     body_frame = ttk.Frame(page, padding=(0, 0, 6, 0))
     body_frame.pack(fill="both", expand=True)
-    grid = modtool._scrollable(body_frame)
+    grid = modtool.scrollable(body_frame)
 
-    ttk.Label(grid, text="分類", style="Group.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 12))
-    for j, (_g, glabel) in enumerate(genres):
-        ttk.Label(grid, text=glabel, style="Group.TLabel").grid(row=0, column=j + 1, padx=4)
+    ttk.Label(grid, text=t("分類"), style="Group.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 12))
+    for j, (gid, glabel) in enumerate(genres):
+        ttk.Label(grid, text=genre_label(gid, glabel, found), style="Group.TLabel").grid(row=0, column=j + 1, padx=4)
     cells = {}
 
     def add_row(row, key, label, table):
@@ -384,7 +436,7 @@ def genre_tab(tabs, root_dir):
             box.grid(row=row, column=j + 1, padx=4, pady=1)
             cells[(key, g)] = var
 
-    add_row(1, "", "ゲームの素の絵", stock)
+    add_row(1, "", t("ゲームの素の絵"), stock)
     row = 2
     for cat, _setting in body.IMAGE_SETS:
         add_row(row, cat, labels.get(cat, cat), weights.get(cat, {}))
@@ -406,43 +458,37 @@ def genre_tab(tabs, root_dir):
     def save():
         got = read_cells()
         if got is None:
-            messagebox.showerror("ジャンル内の重み", "0〜1 の数でない欄があります。", parent=page)
+            messagebox.showerror(t(GENRE_TITLE), t("0〜1 の数でない欄があります。"), parent=page)
             return
         diff = genre_diff(got[0], got[1], base_stock, base_weights)
-        # 別のファイルに書いてから差し替える。本体は品を選ぶたびに読み直すので、書きかけを読ませない
-        tmp = user_path + ".tmp"
-        try:
-            os.makedirs(os.path.dirname(user_path), exist_ok=True)
-            with io.open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(diff, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, user_path)
-        except OSError as e:
-            messagebox.showerror("ジャンル内の重み", "保存できませんでした: {}".format(e), parent=page)
+        # 別のファイルに書いてから差し替える（`modtool.write_json`）。本体は品を選ぶたびに読み直すので、書きかけを読ませない
+        if not modtool.write_json(root_dir, user_path, diff):
+            messagebox.showerror(t(GENRE_TITLE), t("保存できませんでした: {path}", path=user_path), parent=page)
             return
-        changed = sum(len(t) for t in diff.get("weights", {}).values()) + len(diff.get("stock", {}))
-        status.configure(text="保存しました（既定と違う値 {} 件）".format(changed))
+        changed = sum(len(table) for table in diff.get("weights", {}).values()) + len(diff.get("stock", {}))
+        status.configure(text=t("保存しました（既定と違う値 {count} 件）", count=changed))
 
     def reset():
         for (key, g), var in cells.items():
             table = base_stock if key == "" else base_weights.get(key, {})
             var.set("{:g}".format(float(table.get(g, 0.0))))
-        status.configure(text="既定の値に戻しました（まだ保存していません）")
+        status.configure(text=t("既定の値に戻しました（まだ保存していません）"))
 
-    ttk.Button(bottom, text="既定に戻す", command=reset).pack(side="right", padx=(6, 0))
-    ttk.Button(bottom, text="重みを保存", command=save).pack(side="right")
+    ttk.Button(bottom, text=t("既定に戻す"), command=reset).pack(side="right", padx=(6, 0))
+    ttk.Button(bottom, text=t("重みを保存"), command=save).pack(side="right")
 
 
 def failed_tab(tabs, title, error):
     """組めなかったタブの代わり。設定のタブは開けるようにする（例外を窓まで通すと窓ごと開かない）。"""
     from tkinter import ttk
     page = ttk.Frame(tabs, padding=(6, 8, 6, 6))
-    tabs.add(page, text="  {}  ".format(title))
-    ttk.Label(page, text="このタブを開けませんでした: {!r}".format(error),
+    tabs.add(page, text="  {}  ".format(t(title)))
+    ttk.Label(page, text=t("このタブを開けませんでした: {error}", error=repr(error)),
               wraplength=860, justify="left").pack(anchor="w")
 
 
 def extra_tabs(tabs, root_dir):
-    for title, build in (("画像一覧", gallery_tab), ("ジャンル内の重み", genre_tab)):
+    for title, build in ((GALLERY_TITLE, gallery_tab), (GENRE_TITLE, genre_tab)):
         try:
             build(tabs, root_dir)
         except Exception as e:
@@ -450,17 +496,18 @@ def extra_tabs(tabs, root_dir):
 
 
 #: 窓の頭の一言。3つの使い方の説明はここに一度だけ置く（分類ごとの欄には枚数だけ）
-BLURB = ("足した絵を、同じ種類の元画像をまとめた分類で使い分ける。"
-         "「素の絵と混ぜる」はゲームの絵と同じ候補に入れ、「似ているときだけ使う」は"
-         "外見文にいちばん似た絵がその分類のときだけ使う。"
-         "ジャンルの重みを世界ごとに置くと、そのジャンルに合う分類の絵が選ばれやすくなる。")
+BLURB = i18n.mark("足した絵を、同じ種類の元画像をまとめた分類で使い分ける。"
+                  "「素の絵と混ぜる」はゲームの絵と同じ候補に入れ、「似ているときだけ使う」は"
+                  "外見文にいちばん似た絵がその分類のときだけ使う。"
+                  "ジャンルの重みを世界ごとに置くと、そのジャンルに合う分類の絵が選ばれやすくなる。")
 
 
 def build_window(mod_dir=MOD_DIR):
-    return modtool.build_world_settings_window(mod_dir, blurb=BLURB, extra_tabs=extra_tabs)
+    return modtool.build_world_settings_window(mod_dir, blurb=t(BLURB), extra_tabs=extra_tabs)
 
 
 def main():
+    modtool.use_game_language(MOD_DIR)
     build_window().mainloop()
 
 

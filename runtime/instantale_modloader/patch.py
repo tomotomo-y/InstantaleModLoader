@@ -46,6 +46,7 @@ from typing import Any, Callable
 
 from . import GAME_TOPLEVEL, log, log_exc, log_unrepeated
 from . import patch_registry as _registry
+from . import state as _state
 
 # 元に戻すための記録。
 # (ラベル, 持ち主, 属性名, 元の値, 元々存在したか) sys に置いているのは
@@ -57,11 +58,7 @@ _UNDO_ATTR = "__instantale_undo__"
 
 
 def _undo_log() -> list[tuple[str, Any, str, Any, bool]]:
-    entries = getattr(sys, _UNDO_ATTR, None)
-    if not isinstance(entries, list):
-        entries = []
-        setattr(sys, _UNDO_ATTR, entries)
-    return entries
+    return _state._process_value(_UNDO_ATTR, list)
 
 # こちらが仕掛けたものに付ける目印。
 # 再注入したときに「自分が前回付けたもの」を見分けるために使う。
@@ -137,7 +134,7 @@ _placements: dict = {}
 
 
 def _place(target: str, installed: Any, func: Callable, kind: str, *, safe: bool,
-           alias_scan: Any, original: Any, hook_module: str | None) -> None:
+           alias_scan: Any, original: Any, hook_module: str | None, create: bool = False) -> None:
     key = (target, _registry.current_mod() or "<loader>", hook_module or "?",
            getattr(func, "__qualname__", None) or "?")
     try:
@@ -147,7 +144,7 @@ def _place(target: str, installed: Any, func: Callable, kind: str, *, safe: bool
     _placements.pop(key, None)       # 当て直しは並びの末尾へ（付け直す順を当てた順に揃える）
     _placements[key] = {"key": key, "target": target, "kind": kind, "func": func,
                         "safe": safe, "alias_scan": alias_scan, "original": original,
-                        "mod": key[1]}
+                        "mod": key[1], "create": create}
 
 
 def placements() -> list[dict]:
@@ -203,11 +200,14 @@ def layer_present(target: str, key: Any, value: Any = _UNSET) -> bool | None:
 
 def reapply(placement: dict) -> bool:
     """控えた当て方でもう一度当てる。当たったら真。呼ぶ側が boot の錠を持つこと。"""
-    decorate = wrap if placement["kind"] == "wrap" else patch
     _registry.begin_mod(placement["mod"])
     try:
-        decorate(placement["target"], alias_scan=placement["alias_scan"], required=False,
+        if placement["kind"] == "wrap":
+            wrap(placement["target"], alias_scan=placement["alias_scan"], required=False,
                  safe=placement["safe"])(placement["func"])
+        else:
+            patch(placement["target"], alias_scan=placement["alias_scan"], required=False,
+                  safe=placement["safe"], create=placement.get("create", False))(placement["func"])
     finally:
         _registry.end_mod()
     return layer_present(placement["target"], placement["key"]) is True
@@ -253,9 +253,16 @@ def owners_ready() -> list[str]:
     ready = []
     for target in sorted(_pending_owners):
         try:
-            if _still_loading(split_target(target)[0]):
+            mod_name = split_target(target)[0]
+            if _still_loading(mod_name):
                 continue
-            resolve(target)
+            owner, name, _value = resolve(target)
+            # `__main__:X` の形（持ち主がモジュール自身）で葉がまだ無いときは、組み上がるまで待つ。
+            # `__main__` は `__spec__._initializing` を持たないので上では分からず、葉が無くても resolve が通る
+            # （クラスが持ち主なら、クラスが生えた時点で ready にしてよい）
+            if (mod_name == "__main__" and owner is sys.modules.get("__main__")
+                    and not hasattr(owner, name) and not _main_is_built()):
+                continue
         except Exception:
             continue
         ready.append(target)
@@ -708,8 +715,24 @@ def set_attr(target: str, value: Any, *, alias_scan: Any = True,
     return original
 
 
+def _stale_caller(target: str, kind: str, generation: str | None) -> bool:
+    """呼んだ側の世代（`generation`）が今の世代でなければ真。包まずに降りる。
+
+    `ctx.wrap` / `ctx.patch` は ctx が作られた boot の世代を渡す。
+    MOD が import の見張りや別スレッドから遅れて包むと、その間に次の boot が世代を切り替えていることがある。
+    そのまま包むと、古い世代の MOD の層に**今の世代の印**が付き、次の boot の `unwrap_ours` も
+    `drop_stale_layers` も剥がさないので、同じ MOD の層が2段に重なる（TECH.md §3.5）。
+    次の boot がその MOD を当て直すので、ここで包まなくても欠けない。
+    """
+    if generation is None or generation == _generation:
+        return False
+    log_unrepeated("skip {} {} from a superseded boot (gen={}, now {})".format(
+        kind, target, generation, _generation))
+    return True
+
+
 def patch(target: str, *, alias_scan: Any = True, required: bool = True,
-          safe: bool = False) -> Callable:
+          safe: bool = False, generation: str | None = None, create: bool = False) -> Callable:
     """対象を丸ごと差し替える。
 
     差し替えた関数には __original__ が付くので、中から元の実装を呼べる。
@@ -723,10 +746,23 @@ def patch(target: str, *, alias_scan: Any = True, required: bool = True,
 
     safe=True にすると、差し替えた関数が例外を投げてもゲームへ流さず、
     元の実装を呼んだ結果を返す（`_guard` を参照）。
+
+    create=True にすると、**名前が無いときだけ**その名前を新設する（ゲームの版によって欠けている関数を補う形）。
+    ゲームがその名前を持っていれば差し替えずに降り、ゲームの関数が使われる。
+    新設は台帳に `patch create` として載り、`UNRESOLVED` にも `WARN` にもしない。
+    前の世代がこの形で新設した層だけが載っているときは、名前が無いものとして新設し直す。
+    別名の張り替えはしない（無かった名前を写し持つモジュールは無い）。持ち主のモジュールが無いときは
+    `required` に従う。
+
+    `generation` は呼んだ側の boot の世代（`ctx.patch` が渡す）。今の世代と違えば差し替えない（`_stale_caller`）。
     """
     def decorator(func: Callable) -> Callable:
+        if _stale_caller(target, "patch", generation):
+            return func
         if _defer_if_not_imported(target, "patch"):
             return func
+        if create:
+            return _create(target, func, safe=safe, required=required, generation=generation)
         try:
             owner, name, old = resolve(target)
         except (LookupError, AttributeError) as exc:
@@ -775,7 +811,8 @@ def patch(target: str, *, alias_scan: Any = True, required: bool = True,
             except Exception:
                 pass
         setattr(installed, PATCH_MARK, target)
-        setattr(installed, GENERATION_MARK, _generation)
+        # 印は呼んだ側の世代。上で降りなかった後に世代が替わっても、古い層として次の boot が剥がす。
+        setattr(installed, GENERATION_MARK, generation or _generation)
         setattr(installed, HOOK_MODULE_MARK, hook_module)
         setattr(installed, SELF_MARK, installed)
         _place(target, installed, func, "patch", safe=safe, alias_scan=alias_scan,
@@ -789,6 +826,57 @@ def patch(target: str, *, alias_scan: Any = True, required: bool = True,
         # こうしておくと、デコレートした名前で mod の中から直接呼べる。
         return func
     return decorator
+
+
+def _created_layer(value: Any) -> bool:
+    """こちらの層だけが重なり、底が None か（`create=True` で新設した名前）。"""
+    depth = 0
+    while value is not None and is_ours(value) and depth < 32:
+        value = getattr(value, "__original__", None)
+        depth += 1
+    return depth > 0 and value is None
+
+
+def _create(target: str, func: Callable, *, safe: bool, required: bool,
+            generation: str | None) -> Callable:
+    """`patch(create=True)` の中身。名前が無いときだけ新設する。返すのは func 自身。"""
+    try:
+        owner, name, _value = resolve(target)
+    except (LookupError, AttributeError) as exc:
+        if (_defer_if_owner_not_ready(target, "patch", exc)
+                or _defer_if_still_loading(target, "patch", str(exc))):
+            return func
+        _registry.record(_registry.UNRESOLVED, target, detail=str(exc))
+        if required:
+            raise
+        log("skip patch {} ({})".format(target, exc), level="WARN")
+        return func
+    current = _current(owner, name)[0]
+    if current is not None and not _created_layer(current):
+        # ゲームが持っている（ゲームの更新で足された）。ゲームの関数を使う。
+        log("patch {} not created: the game has it".format(target))
+        return func
+    if current is None and _defer_if_still_loading(target, "patch", "attribute not found"):
+        return func
+    hook_module = getattr(func, "__module__", None)
+    installed = _guard(func, None, target) if safe else func
+    installed.__original__ = None
+    if installed is not func:
+        try:
+            func.__original__ = None
+        except Exception:
+            pass
+    setattr(installed, PATCH_MARK, target)
+    setattr(installed, GENERATION_MARK, generation or _generation)
+    setattr(installed, HOOK_MODULE_MARK, hook_module)
+    setattr(installed, SELF_MARK, installed)
+    _place(target, installed, func, "patch", safe=safe, alias_scan=False,
+           original=None, hook_module=hook_module, create=True)
+    set_attr(target, installed, alias_scan=False)
+    _registry.record(_registry.APPLIED, target,
+                     detail="patch create safe" if safe else "patch create")
+    log("created {} ({!r}){}".format(target, _short(func), " [safe]" if safe else ""))
+    return func
 
 
 def _guard(func: Callable, old: Callable, target: str) -> Callable:
@@ -927,7 +1015,7 @@ def _short_exc(exc: BaseException, limit: int = 160) -> str:
 
 
 def wrap(target: str, *, alias_scan: Any = True, required: bool = True,
-         safe: bool = False) -> Callable:
+         safe: bool = False, generation: str | None = None) -> Callable:
     """対象を包む。元の関数が第1引数として渡ってくる。
 
         @wrap("llama_cpp_runtime_completion:start")
@@ -944,8 +1032,12 @@ def wrap(target: str, *, alias_scan: Any = True, required: bool = True,
     safe=True にすると、この関数が投げた例外をゲームへ流さず、
     元の動作に落とす（`_guard` を参照）。
     ゲームを落としたくないだけの `try`/`except` を毎回書く代わりに使える。
+
+    `generation` は呼んだ側の boot の世代（`ctx.wrap` が渡す）。今の世代と違えば包まない（`_stale_caller`）。
     """
     def decorator(func: Callable) -> Callable:
+        if _stale_caller(target, "wrap", generation):
+            return func
         if _defer_if_not_imported(target, "wrap"):
             return func
         try:
@@ -999,7 +1091,8 @@ def wrap(target: str, *, alias_scan: Any = True, required: bool = True,
         wrapper.__original__ = old
         wrapper.__wrapper_of__ = target
         setattr(wrapper, PATCH_MARK, target)
-        setattr(wrapper, GENERATION_MARK, _generation)
+        # 印は呼んだ側の世代（`patch` と同じ理由）。
+        setattr(wrapper, GENERATION_MARK, generation or _generation)
         setattr(wrapper, HOOK_MODULE_MARK, getattr(func, "__module__", None))
         setattr(wrapper, SELF_MARK, wrapper)
         _place(target, wrapper, func, "wrap", safe=safe, alias_scan=alias_scan,
@@ -1132,11 +1225,7 @@ _GATE_WRITERS_ATTR = "__instantale_gate_writers__"
 
 
 def _gate_writers() -> dict:
-    found = getattr(sys, _GATE_WRITERS_ATTR, None)
-    if not isinstance(found, dict):
-        found = {}
-        setattr(sys, _GATE_WRITERS_ATTR, found)
-    return found
+    return _state.process_store(_GATE_WRITERS_ATTR, {})
 
 
 def note_gate_writer(name: str, write) -> None:

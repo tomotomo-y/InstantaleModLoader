@@ -15,8 +15,14 @@
 
 勢力が2つ以上書かれていない世界（統一された世界・勢力の話が無い世界）では台帳を作らない（VERIFICATION.md §3.98「勢力は設定に書かれたものだけ」）。
 
-版7: 刺客の会話の始まり（`hunter.py` の `conversation_starter`）のフックは、引数を受け取った形のまま元の関数へ渡し、
-`messages` だけを来た側に合わせて差し替える（名前付きで受けて位置引数に直さない。TECH.md の規則の表）。
+ゲームの関数を包む場面（戦闘の組み立てと終わり・会話の第一声・世界の生成の頼み・ロード・日数）は、
+ローダの窓口（`battles` / `arrivals.opening` / `prompts.window` / `loads` / `durations`）に前後の処理を預ける（TECH.md §3.3.21・§5.18）。
+世界の書き出し（`write_world`）だけは、`orig` の前にファイルがあったかを見て新しい世界を見分けるので自分で包む。
+
+英語表示（TECH.md §5.3）では、会話のプロンプトと要約に足す文（構え・噂・判定・刺客）・世界の生成の【勢力】の段・
+刺客との戦闘の締めの差し替えを英語の文にする。
+台帳を作る・情勢を進めるプロンプトは MOD 自身のものなので日本語のまま、出力の言語の指示だけを足す（`llm.add_language_rule`）。
+答えの読み（一般の呼び名・段の名前・文の区切り・根拠の長さ）は英語の答えも読む（rules.py）。
 """
 
 import json
@@ -25,11 +31,16 @@ import random
 import sys
 import types
 
-from instantale_modloader import choices, durations, frames, hudicons, jobs, llm, loads, modnpc, talk_summary, ui
+from instantale_modloader import (choices, durations, frames, hudicons, i18n, jobs, llm, loads, modnpc, panels, prompts,
+                                  talk_summary, ui)
 from instantale_modloader import state as loader_state
-from instantale_modloader.state import UNKNOWN_WORLD, WorldStore, world_key
+from instantale_modloader.state import UNKNOWN_WORLD, WorldStore
 
 from . import hunter, material, rules, view, window
+
+#: 画面の文の翻訳関数（TECH.md §5.17）。プロンプトに足す文（`RUMOR_NOTE`・`TALK_INSTRUCTION` など）は
+#: 画面の言語でなくプロンプトの言語で引く（`rules.prompt_text`）。
+t = i18n.translator(__file__)
 
 # ---- 設定（既定値は mod.json の "settings" と一致させること。
 #      `tools/check_mods.py` が AST で突き合わせる）------------------------
@@ -64,6 +75,7 @@ SETTING_NAMES = ("ENABLED", "ADD_ORGANIZATIONS", "GAIN_PER_STEP", "LOSS_PER_STEP
                  "HUNTER_WANTED_LOSS")
 
 # ---- 設定にしない定数 ----------------------------------------------------
+#: 窓口に名乗る持ち主の名前の予備（`apply()` の中は `ctx.mod_name` を先に使う）。
 OWNER = "339_town_factions"
 LOG_BASENAME = "town_factions.log"
 #: 周回の控え（世界×主人公）。ワールド個別の設定とは別のフォルダに置く
@@ -71,7 +83,7 @@ LOG_BASENAME = "town_factions.log"
 STATE_DIRNAME = "town_factions_ledger"
 #: ワールド個別の設定（`tools\modtool.py` がフォルダ名から決める名前）。
 SETTINGS_DIRNAME = "town_factions"
-#: 338 の控え（読むだけ。VERIFICATION.md §3.97「控えの形」）。
+#: 338 の控え（読むだけ。VERIFICATION.md §3.97「保存データの形」）。
 INCIDENTS_DIRNAME = "town_incidents"
 STORE_ATTR = "_instantale_town_factions"
 SETTINGS_STORE_ATTR = "_instantale_town_factions_settings"
@@ -80,11 +92,11 @@ MANAGER_STANDING = "mod_town_factions_standing"
 MANAGER_TREND = "mod_town_factions_trend"
 MANAGER_DESIGN = "mod_town_factions_design"
 MANAGER_PEOPLE = "mod_town_factions_people"
-SEND_TARGET = "scripts.llm.llm_manager:send_request"
 # 世界の生成の頼みは `llm_manager_world_generate` から送られる。main_026 から部品ごとに別の関数になり、
-# `llm_manager` だけを包む形では届かなくなった（VERIFICATION.md §3.100）。同じ関数なら二重には包まない（llm.watch_aliases）。
-GENERATE_TARGETS = (SEND_TARGET, "scripts.llm.llm_manager_world_generate:send_request")
-WORLD_MANAGER = "create_world_overview"       # 世界の生成の頼み（概要の有無によらずこの名前。GAME.md §2.27）
+# `llm_manager` だけを包む形では届かなくなった（VERIFICATION.md §3.100）。両方の構造つきの送り口に当てる
+# （ローダの窓口 `prompts.window` の `targets`）。
+GENERATE_TARGETS = llm.send_targets("llm_manager", "llm_manager_world_generate", ns=False)
+WORLD_MANAGER = material.WORLD_MANAGER        # 世界の生成の頼み（概要の有無によらずこの名前。GAME.md §2.27）
 WORLD_SAVE_TARGET = "save_world_json:write_obfuscated_json_file"
 WORLD_FILE = "world_data.json"
 #: ロードの入口（ローダの窓口 `loads`。TECH.md §3.3.21）。
@@ -93,7 +105,6 @@ TIMEOUT = 300
 CHANGE_FIELD = "faction_change"
 REASON_FIELD = "faction_reason"
 RECONCILE_FIELD = "faction_reconcile"
-REASON_CHARS = 80
 #: 画面左下の MOD 用のボタンの一覧に出す行（ローダの `hudicons`）。並びは 338 の「各地の出来事」の後。
 ICON_KEY = "town_factions"
 ICON_FILES = ("icon_flag.png", "icon_flag_hover.png", "icon_flag_click.png")
@@ -102,12 +113,15 @@ ICON_ORDER = 20
 RNG = random.Random()
 #: 住人の立場を1回に聞く人数（街の住人がこれより多ければ分けて聞く）。
 PEOPLE_BATCH = 20
-#: 抽出の並びの件数の上限（ローカル LLM が書き足し続けないように。139 と同じ穴）。ローカルのときだけ付ける。
+#: 抽出の並びの件数の上限（ローカル LLM が書き足し続けないように。139 と同じ穴）。grammar で縛る経路のときだけ付ける。
 LIST_LIMITS = {"factions": 8, "towns": 40, "relations": 28, "standings": 8, "people": PEOPLE_BATCH}
 
-RUMOR_NOTE = "【各地の噂】{rumor}\nこれは各地に広まっている噂で、あなたも耳にしている。"
+# 噂は会話の相手の profile に、判定は会話の要約（`conversation_resolver`）に入る。
+# 足す先のプロンプトの言語の文にする（`rules.prompt_text`。`lang/<言語>.json`。表に無い言語は英語）。
+# 英語の見出しは英語の会話の要約のプロンプトと同じ【…】の形（v1.24.0 までは英語の文をここに別に持っていた）。
+RUMOR_NOTE = i18n.mark("【各地の噂】{rumor}\nこれは各地に広まっている噂で、あなたも耳にしている。")
 
-TALK_INSTRUCTION = """【追加の判定：勢力】
+TALK_INSTRUCTION = i18n.mark("""【追加の判定：勢力】
 {name}は{faction}に属している。{faction}は{kind}{note}
 要約とは別に、この会話での{player}の言動によって、{faction}の者たちから見た{player}の印象がどう動いたかを判定し、
 faction_change に -2〜+2 の整数で答えること。
@@ -117,13 +131,22 @@ faction_change に -2〜+2 の整数で答えること。
 {name}個人の好き嫌いではなく、{faction}の者として見た印象で判断すること。口先だけの媚びでは上げないこと。
 faction_reason には判定の理由を1文で書くこと。
 faction_reconcile は、下に指示が無ければ "false" にすること。
-summary にはこの判定のことを書かないこと。"""
+summary にはこの判定のことを書かないこと。""")
 #: 敵対が外れなくなった勢力の相手と話すときだけ足す（VERIFICATION.md §3.98「手配と敵対の上限」）。
-RECONCILE_INSTRUCTION = """
+RECONCILE_INSTRUCTION = i18n.mark("""
 {faction}の者たちは、{player}を許しがたい敵とみなしている。
 この会話で{player}が、{faction}がその敵意を改めるに足る理由（誤解を解く確かな証し・償い・{faction}のためになした行い・筋の通った説得など）を示し、
 {name}が{faction}の者として本当に納得したと言えるときだけ、faction_reconcile を "true" にすること。
-謝罪や言い訳だけ、口先の約束、媚び、脅しでは "false" にすること。迷ったら "false"。"""
+謝罪や言い訳だけ、口先の約束、媚び、脅しでは "false" にすること。迷ったら "false"。""")
+#: 判定の文に入れる勢力の種類の予備（説明の前の区切りは `NOTE_JOINER`。ほかの言語は文の間の空白）。
+KIND_FALLBACK = i18n.mark("勢力")
+NOTE_JOINER = "。"
+NOTE_JOINER_OTHER = ". "
+#: 片付けた街の出来事の呼び名（来歴の `incident`。画面の「{incident}を解決したことで、」に入る）と、その予備。
+#: 台帳に書く語なので、引く言語は前の版と同じ今のプロンプトの言語。
+INCIDENT_NAME = i18n.mark("{area}の{name}")
+INCIDENT_AREA_FALLBACK = i18n.mark("街")
+INCIDENT_NAME_FALLBACK = i18n.mark("出来事")
 
 
 def json_copy(value):
@@ -132,21 +155,16 @@ def json_copy(value):
 
 
 def _store():
-    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5）。"""
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"worlds": None, "incidents": None, "worker": None, "busy": set(), "failed": set(),
-                 "structures": {}}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5）。足りない鍵と型の変わった鍵は埋め直す（`state.process_store`）。"""
+    return loader_state.process_store(STORE_ATTR, {
+        "worlds": None, "incidents": None, "worker": None, "busy": set(), "failed": set(), "structures": {}})
 
 
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME)
     quiet = ctx.logger(LOG_BASENAME, dedup=True)
+    owner = ctx.mod_name or OWNER
     store = _store()
-    store.setdefault("busy", set())
-    store.setdefault("failed", set())
     if store["worlds"] is None:
         store["worlds"] = loader_state.WorldStore(ctx, STATE_DIRNAME, default=rules.empty_ledger,
                                                   write=write)
@@ -156,6 +174,7 @@ def apply(ctx):
     incidents_store = store["incidents"].rebind(ctx)
 
     # ------------------------------------------------------------ ワールド個別の設定
+    # 書くのは組織を設けて作った世界の ENABLED だけ（`write_world`）。この器は書く側で、読むのは下の `world_settings`。
     settings_store = getattr(sys, SETTINGS_STORE_ATTR, None)
     if not isinstance(settings_store, WorldStore):
         settings_store = WorldStore(ctx, SETTINGS_DIRNAME, default=dict, write=write)
@@ -163,34 +182,21 @@ def apply(ctx):
     else:
         settings_store.rebind(ctx, write)
     # 注入のたびにモジュールは作り直され、一括設定を注入してからここへ来る（TECH.md §3.8）。
-    base_settings = {name: globals()[name] for name in SETTING_NAMES}
-
-    def refresh_world(app):
-        """いまの世界の個別設定を読み直して反映する（332 と同じ形）。"""
-        record = {}
-        try:
-            current = world_key(app) if app is not None else UNKNOWN_WORLD
-            if isinstance(current, str) and current != UNKNOWN_WORLD:
-                loaded = settings_store.load(current, fresh=True)
-                record = loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            ctx.log_exc("town factions: cannot read world settings")
-        for name in SETTING_NAMES:
-            default = base_settings[name]
-            value = record.get(name, default)
-            globals()[name] = value if type(value) is type(default) else default
+    # 読み手はローダの `state.WorldSettings`（型の照合と読み直しの決まりはそちら）。
+    world_settings = loader_state.WorldSettings(ctx, SETTINGS_DIRNAME, SETTING_NAMES, globals(), write=write)
 
     def enabled(app):
-        refresh_world(app)
+        """いまの世界の個別設定をモジュールの定数へ反映してから、有効かを返す。"""
+        world_settings.refresh(app, globals())
         return bool(ENABLED)
 
     # ------------------------------------------------------------ 型（構造化出力）
     def structure(name):
         """抽出・判定・情勢の返却型。作れなければ None。"""
-        local = llm.is_local_runtime()
+        grammar = llm.is_grammar_runtime()
         known = store["structures"].get(name)
         module = llm.manager()
-        if known is not None and known[0] is module and known[2] == local:
+        if known is not None and known[0] is module and known[2] == grammar:
             return known[1]
         factory = getattr(module, "create_model", None) if module is not None else None
         if not callable(factory):
@@ -203,8 +209,9 @@ def apply(ctx):
             Annotated = None
 
         def listed(item, key):
-            # 件数の上限は grammar で縛るローカルだけに付ける（139 と同じ穴。クラウドの型の対応は測っていない）。
-            if local and callable(field) and Annotated is not None:
+            # 件数の上限は grammar で縛る経路（内蔵の llama.cpp と OpenAI 互換サーバー）だけに付ける
+            # （139 と同じ穴。クラウドの型の対応は測っていない）。
+            if grammar and callable(field) and Annotated is not None:
                 return (Annotated[list[item], field(max_length=LIST_LIMITS[key])], ...)
             return (list[item], ...)
 
@@ -245,7 +252,7 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("town factions: cannot build the structure {!r}".format(name))
             return None
-        store["structures"][name] = (module, made, local)
+        store["structures"][name] = (module, made, grammar)
         return made
 
     def ask(manager_name, messages, kind):
@@ -253,7 +260,8 @@ def apply(ctx):
         if shape is None:
             write("{}: no structure (the LLM is not ready)".format(kind))
             return None
-        answer = llm.ask(ctx, manager_name, messages, timeout=TIMEOUT, structure=shape,
+        # プロンプトは日本語のまま、出力の言語の指示だけを足す（日本語表示では何も足さない。TECH.md §5.3）
+        answer = llm.ask(ctx, manager_name, llm.add_language_rule(messages), timeout=TIMEOUT, structure=shape,
                          label="town factions", write=write)
         return answer if isinstance(answer, dict) else None
 
@@ -325,7 +333,8 @@ def apply(ctx):
                 return
             ledger = rules.build_designed_ledger(
                 designed, [t[0] for t in towns], day=day,
-                peaceful=llm.truthy(extracted.get("peaceful"), unknown=False))
+                peaceful=llm.truthy(extracted.get("peaceful"), unknown=False),
+                town_names={t[0]: t[1] for t in towns})
             ledger["organize_asked"] = True
             write("build: {} designed {} organization(s)".format(key, len(ledger["factions"])))
         if ledger["status"] == rules.READY:
@@ -485,11 +494,13 @@ def apply(ctx):
                 write("trend: day {} no relation between {} and {}".format(day, a, b))
                 return
             rules.apply_trend(ledger, a, b, plan, day=day)
-            rumor = str(answer.get("rumor") or "").strip()[:200]
+            # 噂は台帳と画面には全文。プロンプトに入れるときだけ切る（`rules.rumor_for_prompt`）。
+            # 理由は台帳だけに残る（画面にもプロンプトにも出さない）
+            rumor = str(answer.get("rumor") or "").strip()
             rules.add_event(ledger, {"day": day, "a": a, "b": b, "direction": direction,
                                      "before": plan["before"], "after": plan["after"],
                                      "rumor": rumor,
-                                     "reason": str(answer.get("reason") or "").strip()[:200]})
+                                     "reason": str(answer.get("reason") or "").strip()})
             worlds.save(key)
         if rumor:
             hudicons.notify(ICON_KEY, playthrough=key)
@@ -605,14 +616,17 @@ def apply(ctx):
         if not ledger or ledger.get("status") != rules.READY:
             return None
         npc_id = str(info.get("npc_id") or "")
+        # 足す文の言語はローダが渡すリクエストの言語（包んだ会話の関数のモジュールの言語）。
+        # 前の版のローダには無いので今のプロンプトの言語
+        lang = info.get("lang")
         player = talk_summary.player_name(app)
         lines = []
         faction_id, role = faction_for(app, ledger, npc_id)
-        mission = hunter_note(app, ledger, npc_id, player)
+        mission = hunter_note(app, ledger, npc_id, player, lang)
         if mission:
             lines.append(mission)
         if faction_id:
-            stance = rules.stance_text(ledger, faction_id, player, role)
+            stance = rules.stance_text(ledger, faction_id, player, role, lang)
             if stance:
                 lines.append(stance)
                 quiet("stance: {} ({}) {} {} -> {}".format(
@@ -621,15 +635,16 @@ def apply(ctx):
         latest = (ledger.get("events") or [])[-1:]
         if latest and latest[0].get("rumor") and day is not None \
                 and 0 <= day - (latest[0].get("day") or 0) <= RUMOR_DAYS:
-            lines.append(RUMOR_NOTE.format(rumor=latest[0]["rumor"]))
+            lines.append(rules.prompt_text(RUMOR_NOTE, lang).format(
+                rumor=rules.rumor_for_prompt(latest[0]["rumor"], lang)))
         return "\n\n".join(lines) or None
 
     modnpc.install(ctx, write=write)
-    modnpc.register(OWNER, modnpc.ANY, notes=notes, write=write)
+    modnpc.register(owner, modnpc.ANY, notes=notes, write=write)
 
     # ------------------------------------------------------------ 勢力の刺客（hunter.py）
     hunter_note = hunter.install(types.SimpleNamespace(
-        ctx=ctx, write=write, worlds=worlds, ensure=ensure, rules=rules, owner=OWNER, rng=RNG,
+        ctx=ctx, write=write, worlds=worlds, ensure=ensure, rules=rules, owner=owner, rng=RNG,
         cfg=lambda: {name: globals()[name] for name in SETTING_NAMES},
         notify=lambda key: hudicons.notify(ICON_KEY, playthrough=key)))
 
@@ -649,13 +664,18 @@ def apply(ctx):
         if faction is None:
             return None
         talk["faction"] = faction_id
-        text = TALK_INSTRUCTION.format(
+        # 要約のプロンプトの言語の文（`rules.prompt_text`）。説明の前の区切りは、日本語のほかは文の間の空白。
+        # 言語はローダが渡す要約のプロンプトの言語（`talk["lang"]`）。無ければ今のプロンプトの言語
+        lang = rules.prompt_lang(talk.get("lang"))
+        joiner = NOTE_JOINER if lang == "ja" else NOTE_JOINER_OTHER
+        text = rules.prompt_text(TALK_INSTRUCTION, lang).format(
             name=talk["name"], player=talk["player"], faction=faction["name"],
-            kind=faction.get("kind") or "勢力", note="。" + faction["note"] if faction.get("note") else "。")
+            kind=faction.get("kind") or rules.prompt_text(KIND_FALLBACK, lang),
+            note=joiner + faction["note"] if faction.get("note") else joiner.strip() or joiner)
         talk["locked"] = rules.is_locked(ledger, faction_id)
         if talk["locked"]:
-            text += RECONCILE_INSTRUCTION.format(name=talk["name"], player=talk["player"],
-                                                 faction=faction["name"])
+            text += rules.prompt_text(RECONCILE_INSTRUCTION, lang).format(
+                name=talk["name"], player=talk["player"], faction=faction["name"])
         return text
 
     def settle(talk, answer):
@@ -667,7 +687,8 @@ def apply(ctx):
                                                           talk["status"]))
             return
         step = rules.to_int(answer.get(CHANGE_FIELD), -2, 2)
-        reason = str(answer.get(REASON_FIELD) or "").strip()[:REASON_CHARS]
+        # 理由の行き先は勢力の画面の来歴の「理由」の行だけ（行は中身に合わせて伸びる）なので切らない
+        reason = str(answer.get(REASON_FIELD) or "").strip()
         if step is None:
             write("judge: {} ({}) unreadable change {!r}".format(
                 talk["name"], talk["npc_id"], answer.get(CHANGE_FIELD)))
@@ -706,7 +727,7 @@ def apply(ctx):
             reason))
 
     talk_summary.install(ctx, write)
-    talk_summary.ride(OWNER, ctx, begin, settle,
+    talk_summary.ride(owner, ctx, begin, settle,
                       {CHANGE_FIELD: int, REASON_FIELD: str, RECONCILE_FIELD: str})
 
     # ------------------------------------------------------------ 日数が進んだ後
@@ -733,10 +754,11 @@ def apply(ctx):
             moves = rules.plan_gain(ledger, faction_id, INCIDENT_GAIN, "incident",
                                     ceiling=rules.gain_ceiling(ledger, faction_id, laws))
             rules.apply_moves(ledger, moves)
-            name = str((event.get("text") or {}).get("name") or "出来事")
+            name = str((event.get("text") or {}).get("name") or rules.prompt_text(INCIDENT_NAME_FALLBACK))
             _written, changed = rules.record_moves(
                 ledger, moves, day=ui.game_day(app), kind=rules.INCIDENT,
-                incident="{}の{}".format(event.get("area_name") or "街", name))
+                incident=rules.prompt_text(INCIDENT_NAME).format(
+                    area=event.get("area_name") or rules.prompt_text(INCIDENT_AREA_FALLBACK), name=name))
             if changed:
                 hudicons.notify(ICON_KEY, playthrough=key)
             write("incident: {} in {} solved by the player: {}".format(
@@ -779,21 +801,16 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("town factions: after elapse_days failed")
 
-    durations.on_days(OWNER, ctx, after=days_end, write=write)
+    durations.on_days(owner, ctx, after=days_end, write=write)
 
     # ------------------------------------------------------------ 勢力と情勢の窓
     # 絵のパスは apply() の間に組む（`ctx.mod_dir` はフックの中では読めない）。
     icon_dir = getattr(ctx, "mod_dir", None) or os.path.dirname(os.path.abspath(__file__))
     icon_images = tuple(os.path.join(icon_dir, name) for name in ICON_FILES)
 
-    def close_view():
-        current = store.get("view")
-        store["view"] = None
-        if current is not None:
-            try:
-                current.dismiss()
-            except Exception:
-                ctx.log_exc("town factions: could not close the window")
+    # 画面は `store["view"]` に1枚だけ持ち、もう一度押したら閉じる（ローダの `panels.Toggle`）。
+    view_toggle = panels.Toggle(store, "view", log_exc=lambda text: ctx.log_exc("town factions: " + text))
+    close_view = view_toggle.close
 
     def view_model(app):
         key = worlds.playthrough(app)
@@ -804,19 +821,11 @@ def apply(ctx):
         return view.build(ledger, day=ui.game_day(app), here=ui.area_id_of(ui.current_area(app)),
                           area_names=names, laws=ui.lawfulness_by_area(getattr(app, "player", None)))
 
-    def toggle_view(app):
-        if store.get("view") is not None:
-            close_view()
-            return
-        if app is None:
-            return
-        ensure(app)
-        try:
-            store["view"] = window.open_window(app, view_model(app), write=write,
-                                               on_dismiss=lambda: store.update({"view": None}))
-        except Exception:
-            store["view"] = None
-            ctx.log_exc("town factions: could not open the window")
+    def open_view(app, on_dismiss):
+        ensure(app)                     # 台帳が無ければ作り始めてから開く
+        return window.open_window(app, view_model(app), write=write, on_dismiss=on_dismiss)
+
+    toggle_view = view_toggle.on_press(open_view)
 
     def listed(app):
         """一覧に「勢力と情勢」の行を出すか（いまの世界で有効か）。ローダが並べるたびに聞く。
@@ -836,7 +845,8 @@ def apply(ctx):
             store["listed"] = known
         return known[1]
 
-    hudicons.add(ctx, ICON_KEY, toggle_view, images=icon_images, order=ICON_ORDER, label=window.TITLE,
+    # 行の名前は関数で渡し、一覧を開くたびに今の言語で引き直させる
+    hudicons.add(ctx, ICON_KEY, toggle_view, images=icon_images, order=ICON_ORDER, label=lambda: t(window.TITLE),
                  write=write, visible=listed)
 
     # ------------------------------------------------------------ ロード
@@ -853,7 +863,7 @@ def apply(ctx):
         except Exception:
             ctx.log_exc("town factions: cannot check the ledger after loading")
 
-    loads.on(OWNER, ctx, LOAD_KINDS, after=on_load, write=write)
+    loads.on(owner, ctx, LOAD_KINDS, after=on_load, write=write)
 
     def refresh_choice_buttons(app, _buttons):
         """読み込みの包みが読み込みを拾えなかったときの保険。
@@ -868,46 +878,42 @@ def apply(ctx):
         store["checked"] = key
         ensure(app)
 
-    choices.provide(ctx, None, refresh=refresh_choice_buttons, owner=OWNER)
+    choices.provide(ctx, None, refresh=refresh_choice_buttons, owner=owner)
 
     # ------------------------------------------------------------ 世界を作るとき
-    def install_generate(target):
-        @ctx.wrap(target, required=False)
-        def send_request(orig, *args, **kwargs):
-            """世界の生成の頼みに【勢力】の段を足す（設定を入れているときだけ）。"""
-            manager_name = args[0] if args else kwargs.get("manager_name")
-            if manager_name == WORLD_MANAGER:
-                # 印は世界を作るたびに付け直す（前の生成が途中で止まった印を、次に書く世界へ持ち越さない）
-                store["organized"] = False
-            if not ORGANIZE_NEW_WORLDS or manager_name != WORLD_MANAGER:
-                return orig(*args, **kwargs)
-            try:
-                message = args[1] if len(args) > 1 else kwargs.get("message")
-                changed = False
-                if isinstance(message, list):
-                    copied = []
-                    for turn in message:
-                        text = turn.get("content") if isinstance(turn, dict) else None
-                        added = material.with_world_organizations(text) \
-                            if isinstance(turn, dict) and turn.get("role") == "user" else None
-                        if added is not None and not changed:
-                            turn, changed = dict(turn, content=added), True
-                        copied.append(turn)
-                    if changed:
-                        if len(args) > 1:
-                            args = (args[0], copied) + tuple(args[2:])
-                        else:
-                            kwargs = dict(kwargs, message=copied)
-                        store["organized"] = True
-                        write("generate: asked the world generation for 2-4 organizations")
-                if not changed:
-                    write("generate: WARN the world generation prompt had no place for the "
-                          "organizations (left untouched)")
-            except Exception:
-                ctx.log_exc("town factions: cannot add the organizations to the world generation")
-            return orig(*args, **kwargs)
+    # 世界の生成の頼みはローダの窓口（`prompts.window`。TECH.md §5.18）。足す先の目印と段はプロンプトの言語で引く。
+    # 前の版は送り口の窓口（`llm.on_request`）で日本語の目印だけを見ていて、英語の頼みには足さなかった。
+    # 窓口は `on_request` と同じ段（`late` でない）なので、同じ頼みに書き足すほかの MOD との前後は前と同じ
+    generate = prompts.window(owner, ctx, WORLD_MANAGER, write=write, targets=GENERATE_TARGETS)
 
-    llm.watch_aliases(ctx, list(GENERATE_TARGETS), install_generate, label="town factions")
+    @generate.edit
+    def generate_request(p):
+        """世界の生成の頼みに【勢力】の段を足す（設定を入れているときだけ）。
+
+        足すのは最初に段を足せた user の発言1件だけ（前の版の `llm.edit_turn` と同じ。窓口は写しを書き換える）。
+        """
+        # 印は世界を作るたびに付け直す（前の生成が途中で止まった印を、次に書く世界へ持ち越さない）
+        store["organized"] = False
+        if not ORGANIZE_NEW_WORLDS:
+            return
+        try:
+            done = False
+            for index, turn in enumerate(p.messages):
+                if not isinstance(turn, dict) or turn.get("role") != "user":
+                    continue
+                added = material.with_world_organizations(p.content(index), p.lang)
+                if added is not None and p.set(index, added):
+                    done = True
+                    break
+        except Exception:
+            ctx.log_exc("town factions: cannot add the organizations to the world generation")
+            return
+        if not done:
+            write("generate: WARN the world generation prompt had no place for the "
+                  "organizations (left untouched; {})".format(p.lang))
+            return
+        store["organized"] = True
+        write("generate: asked the world generation for 2-4 organizations ({})".format(p.lang))
 
     @ctx.wrap(WORLD_SAVE_TARGET, required=False, safe=True)
     def write_world(orig, *args, **kwargs):

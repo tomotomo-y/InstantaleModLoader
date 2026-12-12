@@ -188,6 +188,12 @@ def main():
         _World.generate_character = lambda self, cid: cid
         check(P.owners_ready() == ["__main__:World.generate_character"],
               "生えたら解決できるようになる: {}".format(P.owners_ready()))
+        # 持ち主が `__main__` そのもので葉がまだ無い形（`await_module("__main__", X)`）は、
+        # 組み上がるまで ready にしない（`__main__` は `__spec__._initializing` を持たない）
+        P._pending_owners.add("__main__:module_level_not_yet")
+        check("__main__:module_level_not_yet" not in P.owners_ready(),
+              "__main__ の葉が無いうちは組み上がるまで ready にしない: {}".format(P.owners_ready()))
+        P._pending_owners.discard("__main__:module_level_not_yet")
 
         # 組み上がった後の持ち主の打ち間違いは保留にしない。
         # 1時間待って skipped に落ちると、ゲーム更新を疑う UNRESOLVED に出ない。
@@ -380,6 +386,38 @@ def main():
     finally:
         sys.modules.pop(cloud_mod, None)
 
+    print("=== 型を grammar で縛る経路（内蔵の llama.cpp と OpenAI 互換サーバー） ===")
+    def config_at(name, inference, provider):
+        path = os.path.join(out_dir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"ai_setting": {"llm_inference": inference,
+                                       "cloud_model_setting": {"cloud_llm_provider": provider}}}, fh)
+        return path
+
+    any_server = config_at("cfg_any.json", LLM.CLOUD_API_KEY, LLM.ANY_SERVER_PROVIDER)
+    claude = config_at("cfg_claude.json", LLM.CLOUD_API_KEY, "Claude API")
+    local = config_at("cfg_local.json", "local", "Claude API")
+    missing = os.path.join(out_dir, "cfg_missing.json")
+    no_inference = os.path.join(out_dir, "cfg_no_inference.json")
+    with open(no_inference, "w", encoding="utf-8") as fh:
+        json.dump({"ai_setting": {"cloud_model_setting": {"cloud_llm_provider": "Claude API"}}}, fh)
+    check(LLM.is_grammar_runtime(any_server) and LLM.is_grammar_runtime(local),
+          "LLM を呼ぶ前は config.json で決める（互換サーバー・ローカルは True）")
+    check(not LLM.is_grammar_runtime(claude) and not LLM.is_grammar_runtime(missing),
+          "クラウド・読めない config.json は False（上限を付けない側）")
+    check(not LLM.is_grammar_runtime(no_inference),
+          "llm_inference の項が無い config.json も False（上限を付けない側）")
+    for name, expected in ((LLM.ANY_SERVER_REQUEST_MODULE, True), (LLM.LOCAL_REQUEST_MODULE, True),
+                           (LLM.REQUEST_MODULE_PREFIX + "claude", False)):
+        sys.modules[name] = types.ModuleType(name)
+        try:
+            check(LLM.is_grammar_runtime(any_server if not expected else claude) is expected,
+                  "送信モジュールが載れば config.json より優先: {} -> {}".format(name, expected))
+            check(LLM.is_any_server_runtime() is (name == LLM.ANY_SERVER_REQUEST_MODULE),
+                  "互換サーバーの送信モジュールだけで is_any_server_runtime: {}".format(name))
+        finally:
+            sys.modules.pop(name, None)
+
     print("=== 画面を開くまで来ないモジュールは段階適用の待ちに数えない ===")
     # 世界の一括生成のモジュールは「開始／再開」を押すまで import されない。
     # 待ちに数えると GUI が「段階適用の途中」と言い続け、1時間で諦めると後から開いた画面で当たらない。
@@ -551,8 +589,8 @@ def main():
         got = LLM.ask(ctx, "mod_q", [{"role": "user", "content": "x"}],
                       timeout=12.5, max_tokens=64)
         check(got == "答え", "戻り値がそのまま返る: {!r}".format(got))
-        check(seen and seen[0][3] == 12.5,
-              "timeout を必ず渡す（既定は無期限なので省略させない）: {}".format(seen))
+        check(seen and seen[0][3] is None and seen[0][2] == 64,
+              "timeout は送り口へ渡さない（守るプロバイダで打ち切られないように。VERIFICATION.md §3.101）: {}".format(seen))
         check(seen and isinstance(seen[0][1], list),
               "message はリストで渡す（素の文字列は TypeError になる）")
 
@@ -657,6 +695,10 @@ def main():
         check(False, "on_ready の例外が漏れた: {!r}".format(exc))
     check(ctx.on_ready(boom, key="boom") is False,
           "例外で終わった処理は積み直さない（毎回失敗し続けない）")
+
+    late = []
+    check(ctx.on_ready(lambda: late.append("late"), key="late") is True and late == ["late"],
+          "この世代の分を流し終えた後に積んだものは、その場で流す: {}".format(late))
 
     print("=== on_ready: 登録と実行済みの関係 ===")
     # 「積んだが、流す前に次の boot が来た」= 遅延当て直しの最中に起きうる並び。
@@ -1183,6 +1225,9 @@ def main():
           "文字列から拾う（GUI の入力欄も手書きの JSON も同じ経路）")
     check(C.coerce(decls["COUNT"], "99")[0] is False, "上限を外れた値は撥ねる")
     check(C.coerce(decls["MODE"], "z")[0] is False, "選択肢の外は撥ねる")
+    numbered = {"type": "choice", "values": [1, 2, 3], "default": 1}
+    check(C.coerce(numbered, "2") == (True, 2, ""),
+          "数の選択肢に文字列の数が来たら選択肢の型（int）に戻す")
     check(C.coerce(decls["ON"], "false") == (True, False, ""), "真偽値は文字列でも読む")
     check(C.coerce(decls["RATE"], None) == (True, None, ""),
           "allow_null なら null を通す（CHANCE_OVERRIDE の形）")
@@ -1602,6 +1647,49 @@ def main():
     check(reverted == 3 and victim.legacy is legacy_target,
           "剥がした後の revert_all も失敗せず全部戻す: {}".format(reverted))
 
+    print("=== 無い名前だけを新設する（patch(create=True)）===")
+    P.set_generation("gen_create")
+    R.begin_mod("151_create.py")
+    try:
+        @P.patch("fakegame:filled", create=True)
+        def filled():
+            return "first"
+
+        game_func = victim.present = lambda: "game"
+
+        @P.patch("fakegame:present", create=True)
+        def present():
+            return "ours"
+    finally:
+        R.end_mod()
+    check(victim.filled() == "first" and victim.filled.__original__ is None, "無い名前は新設する")
+    check(victim.present is game_func, "ゲームが持つ名前は差し替えない")
+    applied = [e for e in R.entries(R.APPLIED) if e[1] == "fakegame:filled"]
+    check(applied and applied[-1][3] == "patch create" and applied[-1][2] == "151_create.py",
+          "台帳に patch create として MOD の名前で載る: {}".format(applied))
+    check(not [e for e in R.unresolved() if e[1] in ("fakegame:filled", "fakegame:present")],
+          "新設も見送りも UNRESOLVED にしない")
+    check(not [e for e in R.entries(R.APPLIED) if e[1] == "fakegame:present"],
+          "見送った名前は当てたことにしない")
+    placed = [p for p in P.placements() if p["target"] == "fakegame:filled"]
+    check(placed and placed[-1]["create"] is True, "控えに create が残る（付け直しも新設の形で当てる）")
+
+    P.set_generation("gen_create2")                # 次の boot が同じ MOD を当て直す
+
+    @P.patch("fakegame:filled", create=True)
+    def filled_again():
+        return "second"
+    check(victim.filled() == "second" and victim.filled.__original__ is None,
+          "前の世代が新設した層だけなら、無い名前として新設し直す（前の層を包まない）")
+    del victim.present
+
+    P.set_generation("gen_create3")                # 次の boot は MOD を切った
+    dropped = P.drop_stale_layers()
+    check(not hasattr(victim, "filled") and "fakegame:filled" in dropped,
+          "切った MOD が新設した名前は消す: {}".format(dropped))
+    P.revert_all()
+    check(not hasattr(victim, "filled"), "revert_all の後も名前は残らない")
+
     print("=== 印を写し取ったゲームの包みはこちらの層と見なさない（is_ours）===")
     # main_026 の言語の包み（`localized_request`）は `functools.wraps` で、包んだ関数の `__dict__` を写す。
     # こちらの包みを包むと、印も `__original__` も写る（VERIFICATION.md §3.100）。
@@ -1761,6 +1849,55 @@ def main():
             ml._state.pop("generation", None)
         else:
             ml._state["generation"] = saved_generation
+
+    print("=== 用済みの boot の ctx は包まない（層が2段に重ならない）===")
+    # 古い boot の MOD が import の見張りや別スレッドから遅れて包むと、その間に次の boot が
+    # 世代を切り替えていることがある。そのまま包むと古い層に今の世代の印が付き、
+    # 次の boot の当て直しで剥がされずに同じ MOD の層が2段に残っていた。
+    saved_generation = ml._state.get("generation")
+    stale_game = types.ModuleType("fakegame_stale")
+    stale_game.draw = lambda x: x
+    sys.modules["fakegame_stale"] = stale_game
+    try:
+        ml._state["generation"] = "gen-old"
+        P.set_generation("gen-old")
+        old_ctx = ml.ModContext(out_dir, os.path.join(_ROOT, "runtime"))
+        ml._state["generation"] = "gen-new"
+        P.set_generation("gen-new")
+        new_ctx = ml.ModContext(out_dir, os.path.join(_ROOT, "runtime"))
+
+        @new_ctx.wrap("fakegame_stale:draw")
+        def _new_layer(orig, x):
+            return orig(x) + 1
+
+        @old_ctx.wrap("fakegame_stale:draw")      # 切り替わった後に古い boot が包みに来た
+        def _old_layer(orig, x):
+            return orig(x) + 100
+
+        check(stale_game.draw(0) == 1,
+              "古い boot の ctx の wrap は包まない（今の世代の層だけが効く）: {}".format(stale_game.draw(0)))
+
+        @old_ctx.patch("fakegame_stale:draw", required=False)
+        def _old_patch(x):
+            return -1
+
+        check(stale_game.draw(0) == 1, "古い boot の ctx の patch も差し替えない")
+        check(getattr(stale_game.draw, P.GENERATION_MARK, None) == "gen-new",
+              "今の世代の層には今の世代の印")
+
+        # 世代を渡さない呼び方（ローダの当て直し `reapply`）は今まで通り今の世代で包む。
+        @P.wrap("fakegame_stale:draw")
+        def _loader_layer(orig, x):
+            return orig(x) + 10
+
+        check(stale_game.draw(0) == 11, "世代を渡さない wrap は今の世代として重ねる")
+    finally:
+        sys.modules.pop("fakegame_stale", None)
+        if saved_generation is None:
+            ml._state.pop("generation", None)
+        else:
+            ml._state["generation"] = saved_generation
+        P.set_generation("gen1")
 
     print("=== 書き込み先（out/ と state/） ===")
     # 役割で場所を分けているので、混ざっていないことと、

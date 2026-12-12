@@ -208,6 +208,56 @@ try:
 except TypeError:
     check("visible は関数だけ", True)
 
+print("[塗り直し] 材料が変わったときだけ並べ直す")
+reset()
+asked = {"on": True, "count": 0}
+
+
+def counted_visible(app):
+    asked["count"] += 1
+    return asked["on"]
+
+
+hudicons.add(ctx, "339_town_factions", lambda app: None, visible=counted_visible)
+hud = FakeHud()
+HUD[0] = hud
+asked["count"] = 0
+hudicons.arrange(hud)
+check("並べ直し1回で visible を聞くのは1回（点の判定で聞き直さない）", asked["count"] == 1, asked)
+real_arrange = hudicons._arrange
+ran = []
+hudicons._arrange = lambda *args: (ran.append(1), real_arrange(*args))
+try:
+    asked["count"] = 0
+    hudicons._arrange_if_changed(hud)
+    check("前の様子が無ければ並べる", len(ran) == 1, ran)
+    hudicons._arrange_if_changed(hud)
+    hudicons._arrange_if_changed(hud)
+    check("変わらなければ並べ直さない", len(ran) == 1, ran)
+    check("visible は塗り直しごとに1回だけ聞く", asked["count"] == 3, asked)
+    hud.icon_button_layout.width = 500.0
+    hudicons._arrange_if_changed(hud)
+    check("列の幅が変われば並べ直す", len(ran) == 2, ran)
+    hud.icon_buttons[0].pos_hint = {"x": 0.5, "y": 0.03}
+    hudicons._arrange_if_changed(hud)
+    check("ボタンが外から動かされたら並べ直す", len(ran) == 3 and hud.icon_buttons[0].pos_hint["x"] != 0.5,
+          (ran, hud.icon_buttons[0].pos_hint))
+    hudicons.notify("339_town_factions")
+    hudicons._arrange_if_changed(hud)
+    check("知らせの印が変われば並べ直す（点を描き直す）", len(ran) == 4, ran)
+    asked["on"] = False
+    hudicons._arrange_if_changed(hud)
+    check("出さなくなれば並べ直してボタンを外す", len(ran) == 5
+          and len(hud.icon_button_layout.children) == 4, (ran, len(hud.icon_button_layout.children)))
+    hudicons._arrange_if_changed(hud)
+    check("外した後も変わらなければ並べ直さない", len(ran) == 5, ran)
+    asked["on"] = True
+    hudicons._arrange_if_changed(hud)
+    check("また出すようになれば並べ直す", len(ran) == 6 and len(hud.icon_button_layout.children) == 5,
+          (ran, len(hud.icon_button_layout.children)))
+finally:
+    hudicons._arrange = real_arrange
+
 print("[知らせ] 周回ごとの印")
 reset()
 PLAYTHROUGH = ["世界A×主人公"]
@@ -263,6 +313,33 @@ hudicons.arrange(hud)
 hudicons.remove_all()
 check("ローダを外すと登録を空にしてボタンも外す", not hudicons._store()["icons"]
       and len(hud.icon_button_layout.children) == 4)
+
+print("[関数の名前]")
+reset()
+current = {"text": "各地の出来事"}
+hudicons.add(ctx, "338_town_incidents", lambda app: None, label=lambda: current["text"])
+entry = hudicons._store()["icons"]["338_town_incidents"]
+check("関数の label は登録の時に1回引いて控える", entry["label"] == "各地の出来事", entry)
+current["text"] = "Incidents"
+check("出すたびに引き直す", hudicons.label_text(entry) == "Incidents" and entry["label"] == "Incidents", entry)
+
+
+def broken():
+    raise RuntimeError("boom")
+
+
+entry["label_fn"] = broken
+check("投げたら最後に得られた文字列", hudicons.label_text(entry) == "Incidents")
+entry["label_fn"] = lambda: 42
+check("文字列以外なら最後に得られた文字列", hudicons.label_text(entry) == "Incidents")
+hudicons.add(ctx, "339_town_factions", lambda app: None, label=broken)
+entry = hudicons._store()["icons"]["339_town_factions"]
+check("一度も得られなければ空文字列", hudicons.label_text(entry) == "" and entry["label"] == "", entry)
+hudicons.add(ctx, "zz_plain", lambda app: None, label="勢力と情勢")
+check("文字列の label は今までどおり", hudicons.label_text(hudicons._store()["icons"]["zz_plain"]) == "勢力と情勢")
+hudicons.add(ctx, "zz_none", lambda app: None)
+check("label が無ければ key", hudicons.label_text(hudicons._store()["icons"]["zz_none"]) == "zz_none")
+reset()
 
 print("[枠]")
 width, height = hudicons.list_size(2, 40, 2, 8, 120.0, 28, 200, 60)

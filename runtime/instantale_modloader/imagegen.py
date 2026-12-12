@@ -18,15 +18,14 @@ MOD は関数の名前だけを渡し、どの方式かは意識しない:
 方式が読めない・知らない方式なら4つとも包む（入っていない方式は保留のまま待つだけ）。
 方式を切り替えるとゲームは再起動するので、注入のときに1回読めば足りる。
 
-後半は、描き直すときの描き方（txt2img / img2img / txt2img→img2img）を MOD どうしで分け合う窓口（TECH.md §3.3.24）。
+後半は、描き直すときの描き方（txt2img / img2img / txt2img→img2img）を MOD どうしで分け合う窓口（TECH.md §3.3.24）と、
+場所の絵を MOD の都合で裏から描く口（`draw_background`。TECH.md §5.11）。
 """
-import io
-import json
 import os
 import sys
 import threading
 
-from . import saves
+from . import frames, llm, prompts, saves, state, window_call, window_entries, window_put
 
 #: `sd_backend.name` → `image_generation.` の下のパッケージ名。
 FAMILIES = {
@@ -38,6 +37,8 @@ FAMILIES = {
 
 #: 人物・敵・モンスターの絵を描くモジュール。
 CREATURE_FORMAT = "image_generation.{}.image_generation_creature"
+#: 場所の絵（背景）を描くモジュール。
+BACKGROUND_FORMAT = "image_generation.{}.image_generation_background"
 
 #: `backend` の既定の引数（「config.json から読む」）。None は「読めなかった」の意味で使う。
 _READ = object()
@@ -45,13 +46,30 @@ _READ = object()
 
 def backend(path=None):
     """ゲームが選んでいる画像生成の方式（`sd_backend.name`）。読めなければ None。"""
-    path = path or os.path.join(saves.data_dir(), "config.json")
+    setting = saves._game_ai_setting(path)
     try:
-        with io.open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data["ai_setting"]["local_model_setting"]["sd_backend"]["name"]
+        return setting["local_model_setting"]["sd_backend"]["name"]
     except Exception:
         return None
+
+
+#: 種類ごとの、`config.json` の `sd_backend` の画質の欄（GAME.md §2.33）。
+QUALITY_KEYS = {"portrait": "character_generation_quality",
+                "enemy": "monster_generation_quality",
+                "background": "background_generation_quality"}
+
+
+def quality(kind="portrait", path=None):
+    """ゲームの画質の設定（`highres_faster` など）。種類は `portrait` / `enemy` / `background`。読めなければ None。
+
+    呼ぶたびに `config.json` を読み直す（方式と違って、注入のときの値を持ち続けない）。
+    """
+    setting = saves._game_ai_setting(path)
+    try:
+        got = setting["local_model_setting"]["sd_backend"][QUALITY_KEYS[kind]]
+    except Exception:
+        return None
+    return got if isinstance(got, str) and got else None
 
 
 def _resolve(name):
@@ -137,26 +155,12 @@ _DRAWING = threading.local()
 
 
 def _method_store():
-    store = getattr(sys, METHODS_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"providers": {}, "errors": []}
-        setattr(sys, METHODS_ATTR, store)
-    return store
-
-
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
+    return state.process_store(METHODS_ATTR, {"providers": {}, "errors": []})
 
 
 def declare_methods(owner, ctx, fn):
-    """`owner` が出せる描き方を返す関数を登録する。同じ持ち主の登録は差し替える。"""
-    _method_store()["providers"][str(owner)] = (ctx, fn)
+    """`owner` が出せる描き方を返す関数を登録する。同じ持ち主の登録は差し替える（新しい登録として後ろへ）。"""
+    window_put(_method_store()["providers"], owner, (ctx, fn))
 
 
 def withdraw_methods(owner):
@@ -171,14 +175,10 @@ def methods(kind):
     """
     store = _method_store()
     found = set()
-    for owner, (ctx, fn) in list(store["providers"].items()):
-        if not _alive(ctx):
-            continue
-        try:
-            found.update(str(method) for method in (fn(kind) or ()))
-        except Exception as exc:
-            store["errors"].append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-            del store["errors"][:-20]
+    for owner, (_ctx, fn) in window_entries(store["providers"]):
+        ok, got = window_call(store, owner, lambda: [str(method) for method in (fn(kind) or ())])
+        if ok:
+            found.update(got)
     return ["txt2img"] + [method for method in METHODS[1:] if method in found]
 
 
@@ -202,3 +202,93 @@ class drawing_method(object):
 def method_now():
     """このスレッドで選ばれている描き方。選ばれていなければ None。"""
     return getattr(_DRAWING, "method", None)
+
+
+# ---------------------------------------------------------------- 場所の絵を裏で描く
+#
+# ゲームが場所の絵を描くのは、主人公がそこへ着いた時。行く前に見せたい MOD（依頼の掲示板など）は、
+# 同じ手順（生成 AI にプロンプトを作らせ、場所の名前のフォルダへ描く）を裏のスレッドから呼ぶ。
+# ゲームは次からその絵を使うので、描く枚数は増えない。
+#
+#     apply() の中         imagegen.take_turns(ctx)
+#     裏のスレッドの中     path = imagegen.draw_background(世界の名前, エリアの名前, 場所の名前)
+
+TURN_ATTR = "_instantale_imagegen_turn"
+#: 1枚を描く間、順番を持つ入口（その中で縮小や減色まで済む）。
+BACKGROUND_ENTRANCE = "generate_background_image"
+CREATURE_ENTRANCES = ("generate_character_image", "generate_character_image_from_enemy",
+                      "generate_enemy_image", "generate_enemy_image_from_character")
+#: 背景のプロンプトを作る頼みの名前。
+BACKGROUND_PROMPT = "background_image_creator"
+
+
+def _turn():
+    """描く順番の錠と、いちばん新しく描いた背景 `((世界, 場所), 戻り値)`。プロセスに1つ。"""
+    return state.process_store(TURN_ATTR, {"lock": threading.RLock(), "last": None})
+
+
+def background_module(name=_READ):
+    """読み込まれている方の `image_generation_background`。どれも読み込まれていなければ None。"""
+    for family in families(name):
+        module = sys.modules.get(BACKGROUND_FORMAT.format(family))
+        if module is not None:
+            return module
+    return None
+
+
+def take_turns(ctx, name=_READ):
+    """ゲームと MOD の描画を1枚ずつにする。`draw_background` を使う MOD が `apply()` の中で呼ぶ。
+
+    描く部品（モデルと GPU）は1つなので、裏で描いている間にゲームが次の絵を描き始めると重なる。
+    ゲームの描画は別スレッドで走り、ここで待っても画面は止まらない。
+    何本の MOD が呼んでもよい（同じスレッドの中では錠を重ねて取れる）。
+    """
+    def creature(orig, *args, **kwargs):
+        with _turn()["lock"]:
+            return orig(*args, **kwargs)
+
+    def background(orig, *args, **kwargs):
+        turn = _turn()
+        key = (frames.arg(args, kwargs, "world_name", 0), frames.arg(args, kwargs, "location", 1))
+        before = turn["last"]                   # 待つ前に描けていた分。これは使い回さない（再生成のボタン）
+        with turn["lock"]:
+            last = turn["last"]
+            if last is not None and last is not before and last[0] == key:
+                return last[1]                  # 待っている間に同じ場所が描けた
+            turn["last"] = None
+            got = orig(*args, **kwargs)
+            turn["last"] = (key, got)
+            return got
+
+    for family in families(name):
+        ctx.wrap("{}:{}".format(BACKGROUND_FORMAT.format(family), BACKGROUND_ENTRANCE), required=False)(background)
+    for func in CREATURE_ENTRANCES:
+        wrap_creature(ctx, func, name, required=False)(creature)
+
+
+def draw_background(world_name, area_name, location_name, area_description=None, location_description=""):
+    """場所の絵を1枚描き、できたファイルのパスを返す。描けなければ None。**裏のスレッドで呼ぶ**（10秒ほどかかる）。
+
+    ゲームの関数を2つ続けて呼ぶ（プロンプトを作る生成 AI への頼み1回と、描画1回）。
+    絵は、ゲームが着いた時に描くのと同じ `worlds\\<世界>\\backgrounds\\<場所の名前>` に置かれる。
+    説明の既定値は、ゲームが依頼の行き先の入口を描くときに渡している値。
+    その場所の絵がもう在れば、描かずにそのパスを返す（順番を待つ間や、プロンプトを待つ間にゲームが描いた分も）。
+    生成 AI・画像生成の例外はそのまま投げる。
+    """
+    make = getattr(llm.prompt_module(), prompts.function_of(BACKGROUND_PROMPT), None)
+    draw = getattr(background_module(), BACKGROUND_ENTRANCE, None)
+    if not callable(make) or not callable(draw):
+        return None
+    ready = os.path.join(saves.worlds_dir(), str(world_name), "backgrounds", str(location_name), "image.png")
+    with _turn()["lock"]:                       # 描いている途中のファイルを見ないよう、順番を持ってから確かめる
+        if os.path.isfile(ready):
+            return ready
+    got = llm.as_dict(make(area_name, area_description, location_name, location_description)) or {}
+    words = got.get("prompt")
+    if isinstance(words, (list, tuple)):
+        words = ", ".join(str(word).strip() for word in words if str(word).strip())
+    if not isinstance(words, str) or not words.strip():
+        return None
+    with _turn()["lock"]:                       # プロンプトを待っている間に、ゲームが描いたかもしれない
+        path = ready if os.path.isfile(ready) else draw(world_name, location_name, words)
+    return path if isinstance(path, str) and path else None

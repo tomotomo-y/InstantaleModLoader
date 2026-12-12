@@ -4,25 +4,23 @@
 - 店に着いたら（`MovePhaseManager.move_phase` の後、選択肢が組み上がって手が空いてから）、
   店主の性格・関係・感情・好感度・会話の回数・人生ログを渡して、裏で LLM に応じ方を1回頼む
 - 手配中の土地では、手配を数える MOD（`336_crime_overhaul`）がローダの窓口 `wanted` に置いた率（店の値の圧）を
-  引き受けて、怯える・動じない・足元を見るを決める。窓口に率が無ければ平時として、自分の率で負ける・普段どおり・ふっかける
-- 売買を押したとき（`ShoppingStartManagerRemake.execute`。ワーカースレッド）に判定が済んでいなければ、
-  待機表示を出して待つ。頼んでいない店主（店の中でロードした等）はその場で頼む
+  引き受けて、怯える・動じない・足元を見るを決める。窓口に率が無ければ平時として、自分の率で優遇する・普段どおり・ふっかける
+- 売買を押したとき（`ShoppingStartManagerRemake.execute`。ワーカースレッド。ローダの窓口 `shopping` の前の処理）に
+  判定が済んでいなければ、待機表示を出して待つ。頼んでいない店主（店の中でロードした等）はその場で頼む
 - 判定は店主ごとに控え（`state\\shopkeeper_attitude\\<世界×主人公>.json`）、場面・好感度（手配中は手配度も）が変わるか、
   使い回す日数が過ぎるまで使う。日数を過ぎた控えは書くときに消す
 - 値段はローダの関所（`prices.adjust`）へ一時の段として置く。保存の直前には外れる（セーブへ焼き付けない）
 - 判定が無い（LLM が答えない・主が MOD の人物）ときは、手配中は好感度の線、平時は普段どおり
 """
-import os
-import sys
 import threading
 
-from instantale_modloader import arrivals, llm, prices, ui, wanted
+from instantale_modloader import arrivals, llm, modnpc, npcs, prices, shop_info, shopping, ui, wanted
 from instantale_modloader import state as loader_state
 
 from . import attitude
 
 USUAL_ENABLED = True   # 手配されていない土地でも、店主の応じ方で値段が動く
-USUAL_PCT = 10         # 平時に負ける・ふっかけるときの率（%）
+USUAL_PCT = 10         # 平時に優遇する・ふっかけるときの率（%）
 SELL = True            # 売値も動かす（切ると買値だけ）
 NOTICE = True          # 売買を押したときに1行出す
 JUDGE_DAYS = 30        # 同じ店主の応じ方を使い回す日数
@@ -32,10 +30,9 @@ LOG_BASENAME = "shopkeeper_attitude.log"
 STATE_DIRNAME = "shopkeeper_attitude"
 STORE_ATTR = "_instantale_shopkeeper_attitude"
 MARK = "mod_shopkeeper_attitude"
-SHOP_TARGET = "__main__:ShoppingStartManagerRemake.execute"
-#: 店の選択肢の印（`340_shop_lineup` が宿屋と鍛冶屋に足すのも同じ）と、MOD の人物の id の頭。
+#: 店の選択肢の印（`340_shop_lineup` が宿屋と鍛冶屋に足すのも同じ）。原文。英語の世界の施設は鍵を
+#: ゲームの訳（`Trade`）で持つので、探すのはローダの `ui.choice_key`（TECH.md §5.17）。
 SHOP_CHOICE = "売買する"
-MOD_NPC_PREFIX = "mod:"
 #: 品の値段の鍵（ローダの関所が渡す。`買価` は店の品、`売価` は売りに出した品）。
 BUY_KEY = "買価"
 SELL_KEY = "売価"
@@ -45,39 +42,24 @@ ASK_TIMEOUT = 60.0
 ASK_MAX_TOKENS = 500
 #: 売買を押した後に判定を待つ上限（秒）。過ぎたら判定が無い扱いで開く（届いた判定は次から使う）。
 WAIT_SECONDS = 180.0
-#: 頼みに載せるプロフィールと人生の記録の上限（字）。
-PROFILE_LIMIT = 300
-LIFE_LOG_LIMIT = 1500
-LIFE_LOG_MODULE = "scripts.llm.context_manager"
+#: 頼みに載せるプロフィールと人生の記録の上限（字）。None は切らない（版2。ゲームの欄と、ゲームがまとめ直す記録。VERIFICATION.md §3.95）。
+PROFILE_LIMIT = None
+LIFE_LOG_LIMIT = None
 
 
 def _store():
-    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5）。"""
-    store = getattr(sys, STORE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {"worlds": None}
-        setattr(sys, STORE_ATTR, store)
-    return store
+    """世代をまたぐ入れ物。プロセスに1つ（TECH.md §3.5。足りない鍵の埋め方はローダの `state.process_store`）。"""
+    return loader_state.process_store(STORE_ATTR, {"worlds": None})
 
 
-def life_log_text(app, character, limit):
-    """ゲーム自身の作り方の人生の記録（`context_manager.get_life_log_text`）を、頼みに載せる文にする。読めなければ空。"""
-    module = sys.modules.get(LIFE_LOG_MODULE)
-    build = getattr(module, "get_life_log_text", None)
-    try:
-        value = build(app, character) if callable(build) else None
-    except Exception:
-        value = None
-    if not value:
-        return ""
-    text = str(value)
-    return text if len(text) <= limit else text[:limit] + "…"
+#: ゲーム自身の作り方の人生の記録（`context_manager.get_life_log_text`）を頼みに載せる文にする（ローダの語彙）。
+life_log_text = npcs.life_log_text
 
 
 def apply(ctx):
     write = ctx.logger(LOG_BASENAME)
     screen = ui.Screen(ctx, write, tag="shopkeeper attitude", mark=MARK)
-    owner = os.path.basename(getattr(ctx, "mod_dir", "") or "") or "341_shopkeeper_attitude"
+    owner = ctx.mod_name or "341_shopkeeper_attitude"
     store = _store()
     if store["worlds"] is None:
         store["worlds"] = loader_state.WorldStore(ctx, STATE_DIRNAME, write=write)
@@ -89,27 +71,16 @@ def apply(ctx):
     wanted.take_shop_pressure(owner, ctx)
 
     # -------------------------------------------------- いまの店
-    def current_facility(app):
-        location = getattr(getattr(app, "player", None), "location", None)
-        if isinstance(location, (str, int)):
-            facility, _node = ui.find_facility(ui.current_area(app), str(location))
-            return facility
-        return location
-
-    def keeper_of(app):
-        """いま居る施設の `(主の id, 主)`。主がいなければ `(None, None)`。"""
-        owner_id = getattr(current_facility(app), "owner", None)
-        if owner_id is None:
-            return None, None
-        return str(owner_id), ui.character_of(app, str(owner_id))
+    # いま居る施設の `(主の id, 主)`。主がいなければ `(None, None)`（ローダの語彙）。
+    keeper_of = ui.facility_owner
 
     def judgeable_shop(app):
         """判定を頼む店なら `(主の id, 主)`。店でない・主が MOD の人物なら None。"""
-        choices = getattr(current_facility(app), "choices", None)
-        if not isinstance(choices, dict) or SHOP_CHOICE not in choices:
+        choices = getattr(ui.current_facility(app), "choices", None)
+        if not isinstance(choices, dict) or ui.choice_key(choices, SHOP_CHOICE) is None:
             return None
         keeper_id, keeper = keeper_of(app)
-        if keeper is None or keeper_id.startswith(MOD_NPC_PREFIX):
+        if keeper is None or modnpc.is_mod_npc(keeper_id):
             return None
         return keeper_id, keeper
 
@@ -135,7 +106,7 @@ def apply(ctx):
         """使える控えの判定。無ければ None。"""
         with worlds.lock:
             entry = worlds.load(worlds.playthrough(app)).get(keeper_id)
-        if attitude.fresh(entry, mode, lawfulness_here(app), attitude.affinity_of(keeper),
+        if attitude.fresh(entry, mode, lawfulness_here(app), npcs.affinity_value(keeper),
                           ui.game_day(app), JUDGE_DAYS):
             return entry
         return None
@@ -160,13 +131,11 @@ def apply(ctx):
     def ask(app, mode, keeper_id, keeper):
         """LLM に応じ方を頼み、控える。答えが無ければ None。ワーカースレッドで呼ぶ。"""
         player = getattr(app, "player", None)
-        relationship = getattr(keeper, "relationship", None)
-        row = relationship.get("player") if isinstance(relationship, dict) else None
-        row = row if isinstance(row, dict) else {}
-        affinity = attitude.affinity_of(keeper)
+        row = npcs.player_row(keeper) or {}
+        affinity = npcs.affinity_value(keeper)
         lawfulness = lawfulness_here(app)
         text = attitude.prompt(
-            mode, area=getattr(ui.current_area(app), "name", None), player=getattr(player, "name", None),
+            mode, area=ui.area_name(app, ui.current_area(app), limit=None), player=ui.player_name(app),
             player_profile=attitude.clean(getattr(player, "profile", None), PROFILE_LIMIT),
             lawfulness=lawfulness, weight=wanted.weight_of(lawfulness),
             keeper=getattr(keeper, "name", None),
@@ -176,10 +145,11 @@ def apply(ctx):
             count=row.get("conversation_count"), life_log=life_log_text(app, keeper, LIFE_LOG_LIMIT))
         structure = llm.create_structure(ctx, "ModShopkeeperAttitude", dict(attitude.FIELDS),
                                          label="shopkeeper attitude")
-        data = llm.ask(ctx, MANAGER_NAME, [{"role": "user", "content": text}],
+        # 頼みは日本語のまま、日本語表示でないときだけ出力の言語の指示を足す（TECH.md §5.3）
+        data = llm.ask(ctx, MANAGER_NAME, llm.add_language_rule([{"role": "user", "content": text}]),
                        timeout=ASK_TIMEOUT, structure=structure, max_tokens=ASK_MAX_TOKENS,
                        label="shopkeeper attitude", write=write)
-        parsed = attitude.parse(data)
+        parsed = attitude.parse(data, llm.prompt_language())
         if parsed is None:
             write("no usable answer for {} ({!r})".format(keeper_id, data))
             return None
@@ -238,7 +208,7 @@ def apply(ctx):
             entry = stored_entry(app, mode, keeper_id, keeper)
             if entry is not None:
                 return entry["stance"], entry
-        return attitude.fallback(mode, attitude.affinity_of(keeper), FRIEND_AFFINITY), None
+        return attitude.fallback(mode, npcs.affinity_value(keeper), FRIEND_AFFINITY), None
 
     # -------------------------------------------------- 値段
     def layer(item, key, price):
@@ -252,8 +222,23 @@ def apply(ctx):
         value, _entry = stance_here(app, mode)
         return attitude.price(BUY_KEY, SELL_KEY, key, price, rate, value, SELL)
 
+    def stance_now(app):
+        """売買の画面に出す応じ方（ローダの窓口 `shop_info`）。値段を動かさない場面なら None。"""
+        mode, _rate = scene(app)
+        if mode is None:
+            return None
+        value, entry = stance_here(app, mode)
+        return {"tone": attitude.NEUTRAL - value, "label": attitude.t(attitude.STANCE_LABELS[mode][value]),
+                "line": (entry or {}).get("line") or ""}
+
+    def price_note(_item, _key):
+        """値段の内訳に出す見出しと理由（ローダの `prices.breakdown`）。"""
+        found = stance_now(ui.find_app())
+        return attitude.t(attitude.PRICE_HEAD), (found or {}).get("label") or ""
+
     prices.install(ctx, write)
-    prices.adjust(owner, layer, temporary=True, write=write)
+    prices.adjust(owner, layer, temporary=True, write=write, note=price_note)
+    shop_info.provide(shop_info.STANCE, owner, ctx, stance_now)
 
     # -------------------------------------------------- 入口
     def arrive(call):
@@ -276,16 +261,14 @@ def apply(ctx):
         if shop is not None:
             start(app, mode, shop[0], shop[1])
 
-    @ctx.wrap(SHOP_TARGET, required=False, safe=True)
-    def shop_start(orig, self, *args, **kwargs):
-        """売買を押した時（ワーカースレッド）。応じ方が決まるのを待ち、1行知らせてから開く。"""
-        try:
-            app = getattr(self, "app", None) or ui.find_app()
-            if app is not None:
-                tell(app)
-        except Exception:
-            ctx.log_exc("shopkeeper attitude: cannot tell the attitude")
-        return orig(self, *args, **kwargs)
+    def shop_start(call):
+        """売買を押した時（ワーカースレッド。ローダの窓口 `shopping.ENTER` の前の処理）。
+        応じ方が決まるのを待ち、1行知らせてから開く（`orig` を待たせてよい窓口）。"""
+        if call.app is not None:
+            tell(call.app)
+
+    # 売買を押した場面はローダの窓口が1枚だけ包む（TECH.md §3.3.21）。
+    shopping.on(owner, ctx, (shopping.ENTER,), before=shop_start, write=write)
 
     def tell(app):
         mode, rate = scene(app)
@@ -297,11 +280,11 @@ def apply(ctx):
         if entry is None:
             how = "fallback"
         keeper_id, keeper = keeper_of(app)
-        name = getattr(keeper, "name", None) or "店主"
+        name = getattr(keeper, "name", None) or attitude.KEEPER_FALLBACK
         pct = int(round(rate * 100))
         write("shop [{}] lawfulness {} keeper {} ({}) {} [{}] affinity {} -> {}".format(
             mode, lawfulness_here(app), name, keeper_id, attitude.NAMES[mode][value], how,
-            attitude.affinity_of(keeper), attitude.rate_text(value, pct, SELL) or "normal prices"))
+            npcs.affinity_value(keeper), attitude.rate_text(value, pct, SELL) or "normal prices"))
         line = ""
         if entry is not None and not entry.get("told") and entry.get("line"):
             # 平時の普段どおりは知らせない（店に入るたびに1文が出ると煩い）。手配中は動じないことも知らせる。

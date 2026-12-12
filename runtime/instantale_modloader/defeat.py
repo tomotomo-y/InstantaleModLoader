@@ -32,7 +32,8 @@
 import sys
 import time
 
-from . import log, log_exc, ui
+from . import WINDOW_ERRORS_KEEP, _log_line, frames, log_exc, state, ui
+from . import window_call, window_entries, window_put
 
 END_MANAGER_CLS = "BattleEndManager"
 ESCAPED_END_TYPE = "escaped"
@@ -52,41 +53,24 @@ _GATE_ATTR = "_instantale_defeat_gate"
 
 
 def _state():
-    state = getattr(sys, _STATE_ATTR, None)
-    if not isinstance(state, dict):
-        state = {"owners": {}, "errors": [], "removed_player": None, "surrendering": False,
-                 "surrendered_at": None, }
-        setattr(sys, _STATE_ATTR, state)
-    return state
+    return state.process_store(_STATE_ATTR, {"owners": {}, "errors": [], "removed_player": None,
+                                             "surrendering": False, "surrendered_at": None})
 
 
-def _write(text):
-    """窓口の記録は `modloader.log` へ（どの MOD が先に包んだかで行き先を変えない）。"""
-    try:
-        log(text, level="WARN" if text.startswith("WARN") else "INFO")
-    except Exception:
-        pass
+#: 窓口の記録は `modloader.log` へ（どの MOD が先に包んだかで行き先を変えない。`_log_line`）。
+_write = _log_line
 
 
 def _error(owner, exc):
+    """登録の関数が投げた例外を `errors` の末尾に残す（`window_call` と同じ形）。"""
     errors = _state()["errors"]
     errors.append("{}: {}: {}".format(owner, type(exc).__name__, exc))
-    del errors[:-20]
-
-
-def _alive(ctx):
-    superseded = getattr(ctx, "superseded", None)
-    if not callable(superseded):
-        return True
-    try:
-        return not superseded()
-    except Exception:
-        return True
+    del errors[:-WINDOW_ERRORS_KEEP]
 
 
 def declare(owner, ctx, decide):
-    """倒れた戦闘を引き受けるかを決める関数を登録する。同じ持ち主の登録は差し替える。"""
-    _state()["owners"][str(owner)] = (ctx, decide)
+    """倒れた戦闘を引き受けるかを決める関数を登録する。同じ持ち主の登録は差し替える（新しい登録として後ろへ）。"""
+    window_put(_state()["owners"], owner, (ctx, decide))
 
 
 def withdraw(owner):
@@ -101,20 +85,15 @@ def surrendering():
 def fallen(app):
     """主人公の体力が 0 以下か。"""
     hp = getattr(getattr(app, "player", None), "current_hp", None)
-    return isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 0
+    return frames.is_number(hp) and hp <= 0
 
 
 def _claim(app):
     """`(持ち主, 答え)`。どの登録も引き受けなければ `(None, None)`。"""
-    for owner, (ctx, decide) in list(_state()["owners"].items()):
-        if not _alive(ctx):
-            continue
-        try:
-            answer = decide(app)
-        except Exception as exc:
-            _error(owner, exc)
-            continue
-        if isinstance(answer, dict):
+    store = _state()
+    for owner, (_ctx, decide) in window_entries(store["owners"]):
+        ok, answer = window_call(store, owner, decide, app)
+        if ok and isinstance(answer, dict):
             return owner, answer
     return None, None
 
@@ -142,14 +121,19 @@ def _prepare_escape(app):
 
 
 def _ensure_player_back(app):
-    """ゲームが主人公を一覧へ戻さなかったときだけ、控えた値で戻す。"""
+    """ゲームが主人公を一覧へ戻さなかったときだけ、控えた値で戻す。
+
+    ゲームが戻したときも末尾に入るので、先頭へ並べ直す（`ui.player_to_front`）。
+    """
     state = _state()
     party = getattr(app, "party", None)
     removed, state["removed_player"] = state["removed_player"], None
     if not isinstance(party, dict):
         return
     if PLAYER_KEY in party:
-        _write("defeat: the player is back in the party")
+        moved = ui.player_to_front(app)
+        _write("defeat: the player is back in the party{}".format(
+            " (moved to the front)" if moved else ""))
         return
     if removed is None:
         _write("WARN defeat: the player is not in the party and cannot be put back")
@@ -157,6 +141,22 @@ def _ensure_player_back(app):
     # 戻し方は `ui.put_back_party`（`107_` / `147_` / `334_` と同じ1つ。主人公は一覧の先頭へ）。
     ui.put_back_party(app, [(PLAYER_KEY, removed)])
     _write("WARN defeat: the game did not bring the player back; put back by hand")
+
+
+def _undo_escape(app, enemies, saved_enemies, had_escaped_player):
+    """逃走の準備（`_prepare_escape`）を戻す。終わり方を起こせなかったときに呼ぶ。
+
+    戻さずにゲーム自身の判定へ任せると、敵の居ない一覧（勝ちとして扱われうる）と、
+    主人公の居ない一覧のまま判定が進む。
+    """
+    if isinstance(enemies, dict) and saved_enemies and getattr(app, "current_enemy_dict", None) is enemies:
+        enemies.clear()
+        enemies.update(saved_enemies)
+    escaped = getattr(app, "escaped_member_in_battle", None)
+    if not had_escaped_player and isinstance(escaped, dict):
+        escaped.pop(PLAYER_KEY, None)
+    _ensure_player_back(app)
+    _write("defeat: the escape ending failed; put the enemies and the player back")
 
 
 def _surrender(app, owner, answer):
@@ -174,6 +174,10 @@ def _surrender(app, owner, answer):
     # 落ちても何をしようとしていたかが残るよう、起こす前に書く。
     _write("defeat: ending the battle as an escape for {}".format(owner))
     state["surrendered_at"] = time.monotonic()
+    enemies = getattr(app, "current_enemy_dict", None)
+    saved_enemies = dict(enemies) if isinstance(enemies, dict) else None
+    escaped = getattr(app, "escaped_member_in_battle", None)
+    had_escaped_player = isinstance(escaped, dict) and PLAYER_KEY in escaped
     try:
         _prepare_escape(app)
     except Exception:
@@ -183,6 +187,10 @@ def _surrender(app, owner, answer):
         manager.execute("")
     except Exception:
         log_exc("defeat: the escape ending failed")
+        try:
+            _undo_escape(app, enemies, saved_enemies, had_escaped_player)
+        except Exception:
+            log_exc("defeat: cannot undo the escape")
         return False
     finally:
         state["surrendering"] = False

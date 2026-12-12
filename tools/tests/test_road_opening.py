@@ -37,7 +37,7 @@ if RUNTIME_DIR not in sys.path:
     sys.path.insert(0, RUNTIME_DIR)
 
 import instantale_modloader as ml                      # noqa: E402
-from instantale_modloader import choices              # noqa: E402
+from instantale_modloader import arrivals, choices, quest_ends   # noqa: E402
 
 
 def find_mod(suffix):
@@ -369,7 +369,8 @@ class InstantaleApp:
     def on_button_press(self, button_index):
         """ゲーム本来の押下。地図の枠が `'next'` ならページ送り（`206_` の記録。GAME.md §2.2）。"""
         mapping = getattr(self, "display_button_map", None)
-        if isinstance(mapping, list) and 0 <= button_index < len(mapping)                 and not isinstance(mapping[button_index], int):
+        if (isinstance(mapping, list) and 0 <= button_index < len(mapping)
+                and not isinstance(mapping[button_index], int)):
             self.pages += 1
             return None
         entry = self.buttons[button_index]
@@ -477,6 +478,8 @@ class FakeCtx:
         return path
 
     _mod = None
+    # 窓口に名乗る持ち主の名前（本物は apply() の間だけフォルダ名）。偽物は mod_dir を持たないので None。
+    mod_name = None
 
     def logger(self, name, **kw):
         return ml.ModContext.logger(self, name, **kw)
@@ -718,10 +721,41 @@ fake_app2 = types.SimpleNamespace(save_data_dict={"areas": {21: {"size": "City"}
 check("save_data_dict wins and int keys are matched", module.size_of(fake_app2, Area("21", "v", None, [])) == "city")
 check("fmt survives unknown names", module.fmt("{a}/{typo}", a="x") == "x/{typo}")
 
+# 注入のたびに apply の中で回していた自己検証（固定の入力）をここへ移した（TECH.md §6.1）。
+_sample = {"0": Area("0", "a", "town", ["1", "4"]), "1": Area("1", "b", "village", ["0", "2"]),
+           "2": Area("2", "c", "town", ["1"]), "4": Area("4", "d", "village", ["0"]),
+           "9": Area("9", "e", "dungeon", []), "21": Area("21", "f", "village", [])}
+_graph = module.build_graph(_sample)
+check("self check: BFS hops on the sample",
+      module.hops_between(_graph, "0", "2") == 1 and module.hops_between(_graph, "2", "4") == 2
+      and module.hops_between(_graph, "0", "1") == 0 and module.hops_between(_graph, "0", "21") is None)
+check("self check: price for 2 hops",
+      module.price_for(2) == int(module.PRICE_BASE) + 2 * int(module.PRICE_PER_HOP))
+check("self check: difficulty with both levels unknown",
+      module.difficulty_for(None, None, 0)
+      == module.MIN_DIFFICULTY + max(0, int(module.DIFFICULTY_OFFSET)))
+_world_only = types.SimpleNamespace(world_dict={"areas": {"5": {"size": "town"}}})
+check("self check: size from world_dict and from the attribute",
+      module.is_town(_world_only, Area("5", "g", None, []), {"town"})
+      and not module.is_town(_world_only, Area("6", "h", None, []), {"town"})
+      and module.is_town(_world_only, Area("9", "i", "city", []), {"city"}))
+check("self check: fmt keeps an unknown name", module.fmt("{a}と{typo}", a="砦") == "砦と{typo}")
+check("size_of retries with the table key when the area's own id misses",
+      module.size_of(_world_only, Area("x", "j", None, []), "5") == "town")
+check("ordered_bucket puts the three keys first and keeps unknown keys",
+      list(module.ordered_bucket({"extra": 1, "pending": None, "roads": [{"a": 1}]}))
+      == ["roads", "commissions", "pending", "extra"]
+      and module.ordered_bucket(None) == {"roads": [], "commissions": [], "pending": None})
+
 # ================================================================ 一覧
 print("[一覧]")
 module, ctx, app, classes = setup()
-check("self check passed", any("verified:" in m for _l, m in ctx.logs), ctx.logs[-3:])
+check("the fixed-input self check no longer runs at injection (moved to this test)",
+      not any("verified:" in m or "VERIFY FAILED" in m for _l, m in ctx.logs), ctx.logs[-3:])
+check("the retire and the move setup go through the loader's windows",
+      quest_ends.retire_owners() == ["road_opening"]
+      and "road_opening" in arrivals.owners(arrivals.AREA_SETUP),
+      (quest_ends.retire_owners(), arrivals.owners(arrivals.AREA_SETUP)))
 open_list(app, classes)
 check("search button before やめる",
       texts(app)[-2:] == ["新たな道を探す", "やめる"], texts(app))
@@ -760,6 +794,32 @@ check("no means screen opened by the page turn", "means:" not in read_log().spli
 app.display_button_map = None
 press(app, "やめる")
 check("やめる is the game's harmless button", app.harmless == 1)
+
+# ================================================================ 英語の画面
+print("[英語の画面]")
+from instantale_modloader import i18n as _i18n  # noqa: E402
+with _i18n.override("en"):
+    module, ctx, app, classes = setup()
+    open_list(app, classes)
+    check("en: search button is translated", "Find a new road" in texts(app), texts(app))
+    press(app, "Find a new road")
+    check("en: candidate label is translated",
+          any(n.startswith("陽光の砦 (3,000G / Difficulty ") for n in texts(app)), texts(app))
+    press(app, "黄金の砂漠")
+    check("en: means labels are translated",
+          texts(app)[0] == "Pay to commission it (4,000G / 14 days)"
+          and texts(app)[1].startswith("Open it yourself (Difficulty "), texts(app))
+    app.player.gold = 3999
+    press(app, "Pay to commission")
+    check("en: refusal line fills the amounts",
+          "(You can't afford 4,000G. You have 3,999G)" in app.texts, app.texts)
+    check("en: fallback place names are translated, real names are not",
+          module.shown_place(module.TOWN_FALLBACK) == "that town"
+          and module.shown_place("黄金の砂漠") == "黄金の砂漠")
+    module, ctx, app, classes = setup(configure=lambda m: setattr(m, "SEARCH_LABEL", "道を探す"))
+    open_list(app, classes)
+    check("en: a rewritten setting is shown as written", "道を探す" in texts(app), texts(app))
+check("ja: fallback place names stay as written", module.shown_place(module.TOWN_FALLBACK) == "その街")
 
 # ================================================================ お金
 print("[お金]")
@@ -875,6 +935,12 @@ check("PAY_DAYS=0: opened at once, charged once", app.player.gold == 1000
 check("PAY_DAYS=0: announce and achievement", any("道が開かれた" in t for t in app.texts)
       and app.player.area_history["0"]["achievements"][-1].endswith("新しい道が開かれた。"))
 check("PAY_DAYS=0: list reopened with the road", "黄金の砂漠" in texts(app), texts(app))
+check("achievement text follows the prompt language (English world gets English)",
+      module.prompt_text(module.ACHIEVEMENT_TEXT, module.DEFAULT_ACHIEVEMENT_TEXT, "en")
+      == "A new road linking {a} and {b} was opened."
+      and module.prompt_text(module.ACHIEVEMENT_TEXT, module.DEFAULT_ACHIEVEMENT_TEXT, "ja")
+      == module.ACHIEVEMENT_TEXT
+      and module.prompt_text("自分の{a}", module.DEFAULT_ACHIEVEMENT_TEXT, "en") == "自分の{a}")
 
 # ================================================================ ロード
 print("[ロード]")
@@ -1133,6 +1199,56 @@ check("keyword call: arguments passed on as received (not turned positional)",
                                                           "settlement_structure_description",
                                                           "world_overview"])],
       getattr(app_kw, "generated_shapes", None))
+
+# ================================================================ 英語の世界
+# プロンプトの断片と依頼概要の一文は世界の言語で足し、伏せる文は表に行のある文の訳の形でも探す。
+print("[english world]")
+mod_en = module_kw
+ja_brief = mod_en.road_brief("霧の要塞都市", "港町", 12)
+check("english: japanese brief unchanged (also with lang='ja')",
+      ja_brief == mod_en.road_brief("霧の要塞都市", "港町", 12, lang="ja") and "【この依頼の性質" in ja_brief
+      and "「霧の要塞都市」から「港町」へ通じる" in ja_brief, ja_brief[:120])
+en_brief = mod_en.road_brief("Fogkeep", "Harbor", 12, lang="en")
+check("english: brief in english with the places and the danger level",
+      "【Nature of This Quest" in en_brief and "\"Fogkeep\" to \"Harbor\"" in en_brief
+      and "danger level of this journey is 12" in en_brief
+      and not any("぀" <= ch <= "ヿ" for ch in en_brief), en_brief[:160])
+with _i18n.override("en"):
+    fallback_brief = mod_en.road_brief(None, mod_en.TARGET_FALLBACK, 3)
+check("english: fallback names are english (default names are translated)",
+      "\"the starting point\"" in fallback_brief and mod_en.TARGET_FALLBACK not in fallback_brief,
+      fallback_brief[:200])
+check("english: japanese arrival line unchanged",
+      mod_en.arrival_note("ja") == (mod_en.ARRIVAL_NOTE, mod_en.ARRIVAL_NOTE_MARK))
+en_note, en_mark = mod_en.arrival_note("en")
+# 表に無い言語は英語の一文と文（lang/ の表の落とし先。TECH.md §5.17。前の版は日本語だった）
+check("unlisted language: arrival line and brief fall back to english",
+      mod_en.arrival_note("ru") == (en_note, en_mark)
+      and mod_en.road_brief("Fogkeep", "Harbor", 12, lang="zh-Hant") == en_brief)
+en_line = en_note.format(origin="Fogkeep", target="Harbor")
+check("english: arrival line in english with its mark",
+      en_line.strip().startswith(en_mark) and "\"Fogkeep\"" in en_line and "\"Harbor\"" in en_line, en_line)
+check("english: both marks are searched when removing",
+      set(mod_en.arrival_note_marks()) == {mod_en.ARRIVAL_NOTE_MARK, en_mark})
+saved_languages = sys.modules.get("scripts.languages")
+walk_en = "You set out on foot. It's going to be a long journey..."
+sys.modules["scripts.languages"] = types.SimpleNamespace(
+    language="en", tr=lambda text: walk_en if text == "徒歩で目指す。長旅だ..." else text,
+    translate_dict={"徒歩で目指す。長旅だ...": {"ja": "徒歩で目指す。長旅だ...", "en": walk_en}}, pattern_dict=[])
+_i18n.reset()
+try:
+    check("english: the game's english walking line is muted", mod_en.is_muted_move_text(walk_en))
+    check("english: the japanese line is muted too", mod_en.is_muted_move_text("徒歩で目指す。長旅だ..."))
+    check("english: other lines are not muted", not mod_en.is_muted_move_text("You arrived."))
+finally:
+    if saved_languages is None:
+        sys.modules.pop("scripts.languages", None)
+    else:
+        sys.modules["scripts.languages"] = saved_languages
+    _i18n.reset()
+check("japanese world: same clues as before",
+      mod_en.is_muted_move_text("徒歩で目指す。長旅だ...") and mod_en.is_muted_move_text("馬車で目指す")
+      and not mod_en.is_muted_move_text("辿り着いた。") and not mod_en.is_muted_move_text(None))
 
 print()
 if failures:
